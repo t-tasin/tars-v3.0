@@ -1,0 +1,21 @@
+# Private planning documents live in a separate private repository
+/.private/
+/CLAUDE.md
+/docs
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Python
+__pycache__/
+.venv/
+
+# Model files
+*.gguf
+
+.DS_Store
