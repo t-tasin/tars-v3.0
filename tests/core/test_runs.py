@@ -1,0 +1,161 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+
+from tars.core.bus import EventBus
+from tars.core.events_query import events_after
+from tars.core.models import RunRow, RunStageRow
+from tars.core.runs import RunNotActiveError, RunRecorder
+from tests.db.helpers import execute
+
+
+@pytest.fixture
+def recorder(db, bus) -> RunRecorder:
+    return RunRecorder(db, bus)
+
+
+async def _run(db, run_id) -> RunRow:
+    async with db.session() as session:
+        return await session.get(RunRow, run_id)
+
+
+async def _stages(db, run_id) -> list[RunStageRow]:
+    async with db.session() as session:
+        result = await session.execute(
+            select(RunStageRow).where(RunStageRow.run_id == run_id).order_by(RunStageRow.started_at)
+        )
+        return list(result.scalars())
+
+
+async def _insert_llm_call(db_as, run_id, usd: str) -> None:
+    await execute(
+        db_as("tars_gateway"),
+        "INSERT INTO llm_calls(run_id, purpose, provider, model, usd, price_version, trace_id,"
+        " status) VALUES (:run, 'test', 'p', 'm', :usd, 'v1', :trace, 'ok')",
+        run=run_id,
+        usd=Decimal(usd),
+        trace="b" * 32,
+    )
+
+
+async def test_start_run_writes_a_running_row_and_emits_run_started(recorder, db):  # OBS-05
+    run = await recorder.start_run("demo", "test", subject_ref="item-1", config_hash="abc")
+
+    row = await _run(db, run)
+    assert (row.agent, row.kind, row.subject_ref, row.config_hash) == (
+        "demo",
+        "test",
+        "item-1",
+        "abc",
+    )
+    assert row.status == "running" and row.ended_at is None
+    assert row.total_usd == Decimal(0)
+    [(_, event)] = await events_after(db, after_seq=None, run_id=run)
+    assert event.type == "run.started"
+    assert event.payload == {"agent": "demo", "kind": "test"}
+
+
+async def test_stage_context_records_transitions_and_events(recorder, db):  # OBS-05
+    run = await recorder.start_run("demo", "test")
+    before = datetime.now(UTC)
+
+    async with recorder.stage(run, "fetch"):
+        pass
+
+    [stage] = await _stages(db, run)
+    assert stage.stage == "fetch" and stage.status == "succeeded"
+    assert stage.started_at >= before.replace(microsecond=0)
+    assert stage.ended_at is not None and stage.ended_at >= stage.started_at
+    assert stage.stop_reason is None
+    events = await events_after(db, after_seq=None, run_id=run)
+    assert [e.type for _, e in events] == ["run.started", "run.stage_started", "run.stage_finished"]
+    started, finished = events[1][1], events[2][1]
+    assert started.payload == {"stage": "fetch"}
+    assert finished.payload["stage"] == "fetch" and finished.payload["status"] == "succeeded"
+    assert started.trace_id == finished.trace_id == stage.trace_id
+    assert events[1][0] < events[2][0]
+
+
+async def test_stage_is_running_while_the_block_executes(recorder, db):  # OBS-05
+    run = await recorder.start_run("demo", "test")
+
+    async with recorder.stage(run, "work"):
+        [stage] = await _stages(db, run)
+        assert stage.status == "running" and stage.ended_at is None
+
+
+async def test_failed_stage_records_stop_reason(recorder, db):  # OBS-05
+    run = await recorder.start_run("demo", "test")
+
+    with pytest.raises(ValueError, match="bad input"):
+        async with recorder.stage(run, "parse"):
+            raise ValueError("bad input")
+
+    [stage] = await _stages(db, run)
+    assert stage.status == "failed" and stage.stop_reason == "ValueError"
+    assert stage.ended_at is not None
+    events = await events_after(db, after_seq=None, run_id=run)
+    finished = events[-1][1]
+    assert finished.type == "run.stage_finished"
+    assert finished.payload["status"] == "failed"
+    assert finished.payload["stop_reason"] == "ValueError"
+
+
+async def test_stages_run_in_sequence_are_recorded_in_order(recorder, db):  # OBS-05
+    run = await recorder.start_run("demo", "test")
+
+    for name in ("one", "two", "three"):
+        async with recorder.stage(run, name):
+            pass
+
+    assert [s.stage for s in await _stages(db, run)] == ["one", "two", "three"]
+
+
+@pytest.mark.parametrize("role", ["tars_pipeline", "tars_evals"])
+async def test_finish_run_sets_status_end_time_and_total_from_llm_calls(db_as, redis, role):
+    recorder = RunRecorder(db_as(role), EventBus(redis, db_as(role)))
+    run = await recorder.start_run("demo", "test")
+    await _insert_llm_call(db_as, run, "0.100000")
+    await _insert_llm_call(db_as, run, "0.000001")
+    await _insert_llm_call(db_as, uuid4(), "5")  # another run's spend is not counted
+
+    await recorder.finish_run(run, "succeeded")
+
+    row = await _run(db_as(role), run)
+    assert row.status == "succeeded" and row.ended_at is not None
+    assert row.total_usd == Decimal("0.100001")
+    events = await events_after(db_as(role), after_seq=None, run_id=run)
+    finished = events[-1][1]
+    assert finished.type == "run.finished"
+    assert finished.payload == {"status": "succeeded", "total_usd": "0.100001", "stop_reason": None}
+
+
+async def test_finish_run_with_no_llm_calls_totals_zero(recorder, db):
+    run = await recorder.start_run("demo", "test")
+
+    await recorder.finish_run(run, "stopped", stop_reason="kill_switch")
+
+    row = await _run(db, run)
+    assert row.status == "stopped" and row.total_usd == Decimal(0)
+    finished = (await events_after(db, after_seq=None, run_id=run))[-1][1]
+    assert finished.payload["stop_reason"] == "kill_switch"
+
+
+async def test_finish_run_twice_is_refused_and_emits_one_event(recorder, db):
+    run = await recorder.start_run("demo", "test")
+    await recorder.finish_run(run, "failed", stop_reason="boom")
+
+    with pytest.raises(RunNotActiveError):
+        await recorder.finish_run(run, "succeeded")
+
+    assert (await _run(db, run)).status == "failed"
+    types = [e.type for _, e in await events_after(db, after_seq=None, run_id=run)]
+    assert types.count("run.finished") == 1
+
+
+async def test_finish_unknown_run_is_refused(recorder):
+    with pytest.raises(RunNotActiveError):
+        await recorder.finish_run(uuid4(), "succeeded")
