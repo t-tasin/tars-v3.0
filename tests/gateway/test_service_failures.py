@@ -9,11 +9,24 @@ import pytest
 from sqlalchemy.exc import DBAPIError
 
 from tars.core.events_query import events_after
-from tars.gateway.errors import LedgerBusy, LedgerUnavailable, ProviderError, RunIdRequired
+from tars.gateway.errors import (
+    GatewayInternalError,
+    LedgerBusy,
+    LedgerUnavailable,
+    ProviderError,
+    RunIdRequired,
+)
 from tars.gateway.providers.base import ProviderResult
 from tars.ledger.errors import CycleChanged
 from tars.ledger.spend import cycle_spend
-from tests.gateway.helpers import all_calls, open_reservations, req, reservations, result
+from tests.gateway.helpers import (
+    TRIAGE_SCHEMA,
+    all_calls,
+    open_reservations,
+    req,
+    reservations,
+    result,
+)
 from tests.ledger.helpers import FIRST_START
 
 D = Decimal
@@ -39,10 +52,14 @@ class Blocking:
 class LedgerProxy:
     """The real ledger, with chosen operations failing or waiting."""
 
-    def __init__(self, inner, *, reserve=None, settle=None, gate=None) -> None:
+    def __init__(
+        self, inner, *, reserve=None, settle=None, gate=None, release=None, release_gate=None
+    ) -> None:
         self._inner = inner
         self.reserve_error = reserve
         self.settle_error = settle
+        self.release_error = release
+        self.release_gate = release_gate
         self.gate = gate
         self.entered = asyncio.Event()
         self.reserve_calls = 0
@@ -66,6 +83,10 @@ class LedgerProxy:
         return await self._inner.settle(*a)
 
     async def release(self, *a):
+        if self.release_gate is not None:
+            await self.release_gate.wait()
+        if self.release_error is not None:
+            raise self.release_error
         return await self._inner.release(*a)
 
 
@@ -286,13 +307,156 @@ async def test_a_deadlock_while_settling_is_retried(build_gateway, ledger, fake,
     assert [x[1] for x in await reservations(gw_db)] == ["settled"]
 
 
-async def test_a_lost_row_after_a_paid_call_still_settles_it(gw, fake, gw_db, monkeypatch):
+class Gate:
+    """Lets a test hold a coroutine at a chosen point and release it."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.open = asyncio.Event()
+
+    async def wait(self) -> None:
+        self.entered.set()
+        await self.open.wait()
+
+
+async def settled_at(db, usd: str):
+    (r,) = await reservations(db)
+    assert r[1] == "settled" and r[3] == D(usd), r
+    return r
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, RecursionError, MemoryError])
+async def test_a_failure_inside_output_checking_still_records_and_settles_the_call(
+    gw, fake, gw_db, monkeypatch, failure
+):
+    def broken(*a):
+        raise failure("SECRET")
+
+    monkeypatch.setattr("tars.gateway.service.check_output", broken)
+    fake.script = [result('{"category":"bug"}', tokens_in=1000, tokens_out=500)]
+    with pytest.raises(GatewayInternalError):
+        await gw.call(req(alias="fix-cheap", output_schema=TRIAGE_SCHEMA))
+    await settled_at(gw_db, "0.002")
+    (row,) = await all_calls(gw_db)
+    assert (row.status, row.usd, row.tokens_in, row.tokens_out) == (
+        "validation_error", D("0.002"), 1000, 500,
+    )  # fmt: skip
+
+
+async def test_a_failure_while_recording_still_settles_the_call(gw, fake, gw_db, monkeypatch):
     async def broken(db, row):
-        raise RuntimeError("database gone")
+        raise RuntimeError("SECRET-database")
 
     monkeypatch.setattr("tars.gateway.service.record_call", broken)
-    fake.script = [result("answer")]
-    with pytest.raises(Exception) as e:  # noqa: PT011 - the class is checked on the next line
+    fake.script = [result("answer", tokens_in=1000, tokens_out=500)]
+    with pytest.raises(GatewayInternalError):
         await gw.call(req(alias="fix-cheap"))
-    assert type(e.value).__name__ == "GatewayInternalError"
-    assert [x[1] for x in await reservations(gw_db)] == ["settled"]
+    await settled_at(gw_db, "0.002")
+    assert await all_calls(gw_db) == []  # the row could not be written; the money is accounted
+
+
+async def test_a_transient_failure_while_recording_is_retried_once(gw, fake, gw_db, monkeypatch):
+    from tars.ledger.recorder import record_call as real
+
+    failures = []
+
+    async def flaky(db, row):
+        if not failures:
+            failures.append(1)
+            raise RuntimeError("transient")
+        return await real(db, row)
+
+    monkeypatch.setattr("tars.gateway.service.record_call", flaky)
+    fake.script = [result("answer", tokens_in=1000, tokens_out=500)]
+    out = await gw.call(req(alias="fix-cheap"))
+    await settled_at(gw_db, "0.002")
+    (row,) = await all_calls(gw_db)
+    assert row.id == out.call_id
+
+
+async def test_cancelled_after_the_provider_returned_the_call_is_still_recorded_and_settled(
+    build_gateway, fake, gw_db, monkeypatch
+):
+    from tars.ledger.recorder import record_call as real
+
+    gate = Gate()
+
+    async def held(db, row):
+        await gate.wait()
+        return await real(db, row)
+
+    monkeypatch.setattr("tars.gateway.service.record_call", held)
+    gw = build_gateway()
+    fake.script = [result("answer", tokens_in=1000, tokens_out=500)]
+    task = asyncio.create_task(gw.call(req(alias="fix-cheap")))
+    await gate.entered.wait()  # the provider has answered; the row is being written
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gate.open.set()
+    await gw.aclose()
+    await settled_at(gw_db, "0.002")
+    (row,) = await all_calls(gw_db)
+    assert row.status == "ok" and row.usd == D("0.002")
+
+
+async def test_the_cost_error_branch_keeps_the_money_reserved(gw, fake, gw_db, monkeypatch):
+    from tars.gateway.config import PriceTable, PriceTableError
+
+    def broken(self, model, usage, *, batch):
+        raise PriceTableError("no")
+
+    monkeypatch.setattr(PriceTable, "cost", broken)
+    fake.script = [result("answer")]
+    with pytest.raises(GatewayInternalError):
+        await gw.call(req(alias="fix-cheap"))
+    assert [r[1] for r in await reservations(gw_db)] == ["open"]
+    (row,) = await all_calls(gw_db)
+    assert (row.status, row.usd) == ("cost_error", 0)
+
+
+async def test_a_settlement_above_the_reservation_is_recorded_whole_and_alerted(
+    gw, fake, gw_db, db_as
+):
+    from tars.core.events_query import events_after
+
+    fake.script = [result("answer", tokens_in=10, tokens_out=1_000_000)]
+    out = await gw.call(req(alias="fix-cheap", max_tokens=1, max_cost_usd=D("1")))
+    ((_, state, reserved, settled),) = await reservations(gw_db)
+    assert state == "settled" and settled == D("2.00001") and reserved < settled
+    (row,) = await all_calls(gw_db)
+    assert row.usd == D("2.00001") and out.usd == D("2.00001")  # never clipped to the reservation
+    kinds = [
+        e.payload["kind"]
+        for _, e in await events_after(db_as("tars_readapi"), 0)
+        if e.type == "alert.raised"
+    ]
+    assert kinds == ["settlement_exceeded_reservation"]
+
+
+async def test_a_release_that_fails_leaves_the_reservation_open_and_the_error_typed(
+    build_gateway, ledger, fake, gw_db, log_entries
+):
+    fake.script = [ProviderError(retryable=True, not_billed=True)]
+    gw = build_gateway(ledger=LedgerProxy(ledger, release=RuntimeError("SECRET-release")))
+    with pytest.raises(ProviderError):
+        await gw.call(req(alias="fix-cheap"))
+    assert [r[1] for r in await reservations(gw_db)] == ["open"]
+    assert "gateway.release_failed" in repr(log_entries) and "SECRET" not in repr(log_entries)
+
+
+async def test_aclose_waits_for_a_release_that_a_cancellation_interrupted(
+    build_gateway, ledger, fake, gw_db
+):
+    gate = Gate()
+    proxy = LedgerProxy(ledger, release_gate=gate)
+    fake.script = [ProviderError(retryable=True, not_billed=True)]
+    gw = build_gateway(ledger=proxy)
+    task = asyncio.create_task(gw.call(req(alias="fix-cheap")))
+    await gate.entered.wait()  # the provider refused and the release is under way
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gate.open.set()
+    await gw.aclose()
+    assert [r[1] for r in await reservations(gw_db)] == ["released"]

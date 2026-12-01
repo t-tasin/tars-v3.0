@@ -85,6 +85,7 @@ log = get_logger(__name__)
 
 _RETRYABLE_SQLSTATES = frozenset({"40P01", "40001"})  # deadlock, serialization failure
 _SETTLE_ATTEMPTS = 3
+_RECORD_ATTEMPTS = 2
 _MAX_SCHEMA_ERRORS = 10
 _SAFE_KEY = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
@@ -391,18 +392,50 @@ class Gateway:
         except Exception as exc:
             raise await self._failed(c, exc, reservation) from None
 
-        output, errors = (None, [])
-        if validator is not None:
-            output, errors = check_output(validator, result.text, preq.max_tokens)
-        status = "ok" if not errors else ("schema_failed" if last else "schema_invalid")
+        # The provider answered and its usage is trusted: from here the call is always
+        # recorded and its reservation always settled, even if this caller is cancelled, so
+        # the rest runs as its own task that the caller's cancellation cannot interrupt.
+        done = self._spawn(
+            self._finish(c, preq, validator, last, result, usage, usd, tier, reservation)
+        )
+        return await asyncio.shield(done)
+
+    async def _finish(
+        self,
+        c: _Ctx,
+        preq: ProviderRequest,
+        validator: Any,
+        last: bool,
+        result: ProviderResult,
+        usage: Usage,
+        usd: Decimal,
+        tier: str,
+        reservation: Reservation | None,
+    ) -> _Attempt:
+        """Check the output, record the call, settle, announce: each exactly once, in this
+        order, whatever the check does. `_record`, `_settle` and `_announce` do not raise, so
+        a failure in the check is the only thing left to raise, after the money is accounted."""
+        output: dict[str, Any] | None = None
+        errors: list[str] = []
+        failure: gerr.GatewayError | None = None
+        try:
+            if validator is not None:
+                output, errors = check_output(validator, result.text, preq.max_tokens)
+            status = "ok" if not errors else ("schema_failed" if last else "schema_invalid")
+        except Exception as exc:  # never raw: recorded by type, surfaced as the typed error
+            log.error("gateway.output_check_failed", error=describe_error(exc))
+            status, failure = "validation_error", gerr.GatewayInternalError()
         call_id, recorded = await self._record(
             c, status, result=result, usage=usage, usd=usd, tier=tier, reservation=reservation
         )
         if reservation is not None:
             await self._settle(reservation, usd)
+        if recorded is not None:
+            await self._announce(c, call_id, status, usage, usd, tier, reservation)
+        if failure is not None:
+            raise failure
         if recorded is None:
             raise gerr.GatewayInternalError  # the paid call is settled, but its row is lost
-        await self._announce(c, call_id, status, usage, usd, tier, reservation)
         return _Attempt(call_id, result, usage, usd, output, errors)
 
     # ------------------------------------------------------------------ pricing
@@ -478,9 +511,7 @@ class Gateway:
                     purpose=c.purpose, run_id=c.run_id, amount_usd=worst
                 )
 
-        task = asyncio.ensure_future(go())
-        self._background.add(task)
-        task.add_done_callback(self._background.discard)
+        task = self._spawn(go())
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -492,10 +523,12 @@ class Gateway:
             return
         self._spawn(self._release(task.result()))
 
-    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+    def _spawn[T](self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+        """Run `coro` as a task the gateway keeps track of, so `aclose` waits for it."""
         task = asyncio.get_running_loop().create_task(coro)
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+        return task
 
     async def _release(self, reservation: Reservation) -> None:
         try:
@@ -541,7 +574,7 @@ class Gateway:
             error = gerr.ProviderError(retryable=False)
         if reservation is not None:
             if released:
-                await asyncio.shield(self._release(reservation))
+                await asyncio.shield(self._spawn(self._release(reservation)))
             else:
                 # billing unknown: the money stays reserved and counted until it is settled
                 status = status if status != "provider_error" else "provider_uncertain"
@@ -588,11 +621,17 @@ class Gateway:
             escalated_from=str(c.escalated_from) if c.escalated_from else None,
             budget_line=c.line,
         )
-        try:
-            return await record_call(self._db, row), row
-        except Exception as exc:
-            log.error("gateway.call_not_recorded", status=status, error=describe_error(exc))
-            return UUID(int=0), None
+        for attempt in range(_RECORD_ATTEMPTS):
+            try:
+                return await record_call(self._db, row), row
+            except Exception as exc:
+                log.error(
+                    "gateway.call_not_recorded",
+                    status=status,
+                    attempt=attempt + 1,
+                    error=describe_error(exc),
+                )
+        return UUID(int=0), None
 
     async def _announce(
         self,
