@@ -161,3 +161,35 @@ async def test_the_same_call_without_a_creation_time_matches_its_stored_row(db_a
 async def test_a_call_id_is_generated_when_none_is_given(db_as):
     gateway = db_as("tars_gateway")
     assert await record_call(gateway, record()) != await record_call(gateway, record())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"trace_id": "short-trace"},  # the column pads it to 32 characters
+        {"tokens_per_second": float("nan")},
+        {"created_at": datetime(2031, 3, 1, 12, 0, 0)},  # no time zone: not compared
+        {"created_at": datetime(2031, 3, 1, 12, 0, 0, tzinfo=UTC)},
+    ],
+    ids=["padded-trace", "nan-speed", "naive-time", "aware-time"],
+)
+async def test_recording_the_same_call_again_is_never_a_false_conflict(db_as, change):
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    row = record(**change)
+    await record_call(gateway, row, call_id=call_id)
+    assert await record_call(gateway, row, call_id=call_id) == call_id
+    assert await execute(gateway, "SELECT count(*) FROM llm_calls") == [(1,)]
+
+
+async def test_a_different_creation_time_is_still_a_conflict(db_as):
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    row = record(created_at=datetime(2031, 3, 1, 12, 0, 0, tzinfo=UTC))
+    await record_call(gateway, row, call_id=call_id)
+    with pytest.raises(CallIdConflict):
+        await record_call(
+            gateway,
+            record(**{**row.__dict__, "created_at": datetime(2031, 3, 1, 12, 0, 1, tzinfo=UTC)}),
+            call_id=call_id,
+        )

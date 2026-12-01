@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -55,8 +56,8 @@ async def record_call(db: Database, row: LlmCallRecord, call_id: UUID | None = N
 
     A caller that may retry gives the identifier itself: an insert whose id already exists is
     ignored, so a retry after a lost acknowledgement adds no second row. The existing row must
-    be the same call (every value equal, the creation time only if one is given), otherwise
-    `CallIdConflict` is raised and the existing row is kept."""
+    be the same call (every value equal, the creation time only if one with a time zone is
+    given), otherwise `CallIdConflict` is raised and the existing row is kept."""
     if isinstance(row.usd, bool) or not isinstance(row.usd, Decimal):
         raise InvalidAmount("a call's cost must be a Decimal")
     try:
@@ -79,6 +80,9 @@ async def record_call(db: Database, row: LlmCallRecord, call_id: UUID | None = N
         values["created_at"] = row.created_at
     call_id = call_id or uuid4()
     values.update(usd=usd, price_version=row.price_version or LOCAL_PRICE_VERSION)
+    # Compared on a retry: every value written, except a creation time without a time zone,
+    # whose stored instant depends on how the connection reads it.
+    compared = [n for n in values if not (n == "created_at" and values[n].tzinfo is None)]
     statement = (
         insert(LlmCallRow)
         .values(id=call_id, **values)
@@ -89,12 +93,25 @@ async def record_call(db: Database, row: LlmCallRecord, call_id: UUID | None = N
         inserted = (await session.execute(statement)).scalar_one_or_none()
         await session.commit()
         if inserted is None:  # the id exists: it must hold this very call
-            names = sorted(values)
+            names = sorted(compared)
             stored = (
                 await session.execute(
                     select(*(getattr(LlmCallRow, n) for n in names)).where(LlmCallRow.id == call_id)
                 )
             ).one()
-            if dict(zip(names, stored, strict=True)) != values:
+            if any(
+                _comparable(n, a) != _comparable(n, b)
+                for n, a, b in zip(names, stored, (values[n] for n in names), strict=True)
+            ):
                 raise CallIdConflict(call_id)
     return call_id
+
+
+def _comparable(name: str, value: object) -> object:
+    """A value as the database stores it, so a stored row compares equal to the call that
+    wrote it: `trace_id` is CHAR(32) (padded with blanks) and a NaN speed equals itself."""
+    if name == "trace_id" and isinstance(value, str):
+        return value.rstrip(" ")
+    if isinstance(value, float) and math.isnan(value):
+        return "NaN"
+    return value
