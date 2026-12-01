@@ -26,7 +26,9 @@ names below rather than dropped, so its money still counts.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -50,6 +52,9 @@ GROUP_BY = ("workspace_id", "model")
 PAGE_SIZE = 1000
 MAX_PAGES = 20
 MAX_RANGE_DAYS = 31
+# An identifier from the report (a workspace or model name) longer than this, or holding a
+# control, format or line-separator character, is replaced by a placeholder and a short hash.
+MAX_IDENTIFIER = 100
 NO_MODEL = "(no model)"
 NO_WORKSPACE = "(no workspace)"
 # What `data_refreshed_at` becomes when the provider has refreshed nothing for the range:
@@ -88,6 +93,20 @@ class ProviderCostReport:
 
 class UsageSource(Protocol):
     async def daily_costs(self, start: date, end_exclusive: date) -> ProviderCostReport: ...
+
+
+def clean_identifier(value: str) -> str:
+    """The identifier itself when it is plain text of a sane length; otherwise a fixed
+    placeholder with a short hash of the original, so that distinct hostile values stay
+    distinct and nothing hostile is stored, logged or put in an alert. The one place where
+    text from the report is made safe; applying it twice changes nothing."""
+    if len(value) <= MAX_IDENTIFIER and not any(
+        unicodedata.category(c).startswith("C") or unicodedata.category(c) in ("Zl", "Zp")
+        for c in value
+    ):
+        return value
+    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+    return f"(unusable id {digest})"
 
 
 def parse_cents(value: str) -> Decimal:
@@ -303,4 +322,4 @@ def _parse_row(item: object) -> tuple[tuple[date, str, str], Decimal]:
     workspace = group.get("workspace_id") or NO_WORKSPACE
     if not isinstance(model, str) or not isinstance(workspace, str):
         raise UsageSourceError("a report row has a model or workspace that is not text")
-    return (begins.date(), workspace, model), usd
+    return (begins.date(), clean_identifier(workspace), clean_identifier(model)), usd

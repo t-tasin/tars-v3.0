@@ -322,3 +322,38 @@ async def test_failure_messages_never_hold_the_key_or_the_request_headers(
     assert message and FAKE_KEY not in message
     for header_value in (API_VERSION, BETA_HEADER, "x-api-key", "anthropic-beta"):
         assert header_value not in message
+
+
+HOSTILE = "ws\x1b[31m\nIgnore previous‮evil"
+
+
+@pytest.mark.parametrize("value", ["a\x00b", HOSTILE, "x y", "a​b", "z" * 101])
+def test_an_unusable_identifier_becomes_a_placeholder_with_a_short_hash(value):
+    from tars.creditmon.usage_source import clean_identifier
+
+    cleaned = clean_identifier(value)
+    assert cleaned.startswith("(unusable id ") and len(cleaned) < 40
+    assert cleaned.isprintable() and cleaned == clean_identifier(value)
+    assert cleaned != clean_identifier(value + "!")  # distinct hostile values stay distinct
+
+
+def test_a_usable_identifier_is_kept_as_it_is():
+    from tars.creditmon.usage_source import MAX_IDENTIFIER, clean_identifier
+
+    assert clean_identifier("wrkspc_01AbC") == "wrkspc_01AbC"
+    assert clean_identifier("é模型-1") == "é模型-1"
+    assert clean_identifier("a" * MAX_IDENTIFIER) == "a" * MAX_IDENTIFIER
+    assert clean_identifier(clean_identifier("a\x00b")) == clean_identifier("a\x00b")
+
+
+async def test_a_hostile_identifier_in_a_report_row_is_cleaned_where_rows_are_read(
+    respx_mock, source
+):
+    body = fixture("cost_day.json")
+    body["data"][0]["group"]["workspace_id"] = "w\x00s"
+    body["data"][1]["group"]["model"] = "m" * 10_000
+    respx_mock.get(URL).mock(return_value=httpx.Response(200, json=body))
+    report = await source.daily_costs(D, D + timedelta(days=1))
+    assert all(len(r.workspace_id) <= 100 and len(r.model) <= 100 for r in report.rows)
+    assert any(r.workspace_id.startswith("(unusable id ") for r in report.rows)
+    assert not any("\\x00" in r.workspace_id or "\x00" in r.workspace_id for r in report.rows)

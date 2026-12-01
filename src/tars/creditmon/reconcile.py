@@ -12,6 +12,7 @@ comparison, so a stored figure compares equal to the one it was stored from.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -23,8 +24,13 @@ from tars.core.db import Database
 from tars.core.errors import describe_error
 from tars.core.logging import get_logger
 from tars.core.models import UsageReconciliationRow
-from tars.creditmon.alerts import raise_alert, raise_alert_once
-from tars.creditmon.usage_source import NEVER_REFRESHED, ProviderDailyCost, UsageSource
+from tars.creditmon.alerts import exclusive, raise_alert
+from tars.creditmon.usage_source import (
+    NEVER_REFRESHED,
+    ProviderDailyCost,
+    UsageSource,
+    clean_identifier,
+)
 from tars.gateway.config import round_up_micro
 
 log = get_logger(__name__)
@@ -95,11 +101,12 @@ async def reconcile_window(
     # on its own; every other line is stored and judged as usual.
     provider: dict[tuple[date, str, str], Decimal] = {}
     negatives: list[ProviderDailyCost] = [
-        n for n in report.negative_lines if first_day <= n.day < today
+        _cleaned(n) for n in report.negative_lines if first_day <= n.day < today
     ]
     for item in report.rows:
         if not first_day <= item.day < today:
             continue
+        item = _cleaned(item)
         if item.usd < 0:
             negatives.append(item)
             continue
@@ -166,18 +173,6 @@ async def reconcile_window(
             rows.append(row)
         await session.commit()
 
-    for n in negatives:
-        try:
-            await raise_alert_once(
-                db, bus, "provider_negative_amount", _negative_payload(n), now=now
-            )
-        except Exception as exc:  # no record is kept, so the next run raises it again
-            log.warning(
-                "reconcile.alert_not_published",
-                kind="provider_negative_amount",
-                error=describe_error(exc),
-            )
-
     for item in pending:
         kind = "reconciliation_gap" if item.kind == "gap" else "spend_outside_tars_workspace"
         try:
@@ -197,20 +192,86 @@ async def reconcile_window(
         for row in rows:
             if (row.day, row.model, row.workspace_id) == item.key:
                 row.alerted = True
+    await _alert_negatives(db, bus, negatives, first_day, now)
+    await _alert_negatives(db, bus, negatives, first_day, now)
     return rows
 
 
-_MAX_ID = 100
+MAX_INDIVIDUAL_NEGATIVE_ALERTS = 20
+_NEGATIVE = "provider_negative_amount"
+_NEGATIVE_SUMMARY = "provider_negative_amount_summary"
+
+
+def _cleaned(line: ProviderDailyCost) -> ProviderDailyCost:
+    return ProviderDailyCost(
+        line.day, clean_identifier(line.workspace_id), clean_identifier(line.model), line.usd
+    )
 
 
 def _negative_payload(line: ProviderDailyCost) -> dict[str, str]:
-    """Only identifiers (cut to a safe length) and the amount: nothing else from the provider."""
+    """Only identifiers (already cleaned and bounded) and the amount: nothing else from the
+    provider."""
     return {
         "day": line.day.isoformat(),
-        "workspace_id": line.workspace_id[:_MAX_ID],
-        "model": line.model[:_MAX_ID],
+        "workspace_id": line.workspace_id,
+        "model": line.model,
         "amount": format(line.usd, "f"),
     }
+
+
+async def _alert_negatives(
+    db: Database,
+    bus: EventBus,
+    negatives: list[ProviderDailyCost],
+    first_day: date,
+    now: datetime,
+) -> None:
+    """Alert on negative lines after the gap alerts, in bounded number.
+
+    The largest credits (most negative first) get an alert each, at most
+    `MAX_INDIVIDUAL_NEGATIVE_ALERTS`; the rest of the run's lines get one summary with their
+    count and total. The split depends only on the report, so reading the same report again
+    finds every alert already recorded and raises nothing. Which alerts exist is read in two
+    queries for the whole run, under one lock so that two monitors do not both write them."""
+    if not negatives:
+        return
+    ordered = sorted(negatives, key=lambda n: (n.usd, n.day, n.workspace_id, n.model))
+    top = ordered[:MAX_INDIVIDUAL_NEGATIVE_ALERTS]
+    rest = ordered[MAX_INDIVIDUAL_NEGATIVE_ALERTS:]
+    wanted: list[dict[str, str]] = [_negative_payload(n) | {"kind": _NEGATIVE} for n in top]
+    if rest:
+        total = sum((n.usd for n in rest), _ZERO)
+        wanted.append(
+            {"kind": _NEGATIVE_SUMMARY, "count": str(len(rest)), "total": format(total, "f")}
+        )
+    try:
+        async with exclusive(db, "provider-negative-alerts"):
+            async with db.session() as session:
+                recorded = {
+                    json.dumps(payload, sort_keys=True)
+                    for (payload,) in await session.execute(
+                        _RECORDED_NEGATIVE_SQL, {"first": first_day.isoformat()}
+                    )
+                }
+            for payload in wanted:
+                if json.dumps(payload, sort_keys=True) in recorded:
+                    continue
+                kind = payload["kind"]
+                await raise_alert(
+                    bus, kind, {k: v for k, v in payload.items() if k != "kind"}, created_at=now
+                )
+    except Exception as exc:  # nothing marks these as done, so the next run tries again
+        log.warning("reconcile.alert_not_published", kind=_NEGATIVE, error=describe_error(exc))
+
+
+_RECORDED_NEGATIVE_SQL = text(
+    """
+SELECT payload FROM events
+ WHERE type = 'alert.raised'
+   AND payload ->> 'kind' IN ('provider_negative_amount', 'provider_negative_amount_summary')
+   AND (payload ->> 'day' IS NULL OR payload ->> 'day' >= :first)
+"""
+)
 
 
 def _payload(ours: bool, row: UsageReconciliationRow) -> dict[str, str]:

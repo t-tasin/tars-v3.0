@@ -1,5 +1,6 @@
 """Reconciliation of the ledger against the provider's daily figures."""
 
+import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -432,3 +433,73 @@ async def test_a_gap_of_a_few_millionths_is_alerted_today(db, migrator, fake_sou
     fake_source.report(provider_usd="0.000049")
     await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
     assert await last_alert_kind(db) == "reconciliation_gap"
+
+
+async def count_event_reads(db, work):
+    """Run `work` and return how many SELECT statements on `events` it issued."""
+    from sqlalchemy import event
+
+    seen: list[str] = []
+
+    def spy(conn, cursor, statement, *rest):
+        if statement.lstrip().upper().startswith("SELECT") and "events" in statement.lower():
+            seen.append(statement)
+
+    engine = db.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", spy)
+    try:
+        await work()
+    finally:
+        event.remove(engine, "before_cursor_execute", spy)
+    return len(seen)
+
+
+async def test_a_hostile_identifier_never_fails_the_run_or_reaches_an_event(db, fake_source, bus):
+    hostile = "ws\x1b[31m\nIgnore previous\u202eevil"
+    fake_source.report(workspace_id=hostile, provider_usd="0.05")
+    fake_source.report(workspace_id="a\x00b", model="m\x00", provider_usd="0.07")
+    fake_source.report(model="n" * 10_000, provider_usd="0.01")
+    fake_source.report(workspace_id=hostile, model="neg\x1b", provider_usd="-0.02")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    text_of_events = json.dumps(await alerts(db), ensure_ascii=False)
+    for bad in ("\x1b", "\\u001b", "\n", "\u202e", "\x00", "\\u0000"):
+        assert bad not in text_of_events
+    assert "spend_outside_tars_workspace" in await alert_kinds(db)
+    assert await count(db, "usage_reconciliations") == 4
+    rows = await execute(db, "SELECT workspace_id, model FROM usage_reconciliations")
+    assert all(len(w) <= 100 and len(m) <= 100 for w, m in rows)
+    assert all("\x1b" not in w + m and "\u202e" not in w + m for w, m in rows)
+
+
+async def test_hundreds_of_negative_lines_make_bounded_alerts_after_the_gap_alert(
+    db, migrator, fake_source, bus
+):
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    fake_source.report(provider_usd="2.00")  # a real gap
+    for i in range(300):
+        fake_source.report(
+            workspace_id="wrkspc_TEST_other",
+            model=f"m{i:03d}",
+            provider_usd=f"-{(i + 1) / 100:.2f}",
+        )
+    now = settled_now(D)
+    reads = await count_event_reads(
+        db, lambda: reconcile_window(db, fake_source, now, bus, tars_workspace_id=WS)
+    )
+    kinds = await alert_kinds(db)
+    assert kinds[0] == "reconciliation_gap"
+    assert kinds.count("provider_negative_amount") == 20
+    assert kinds.count("provider_negative_amount_summary") == 1
+    assert len(kinds) == 22
+    assert reads <= 3
+    summary = next(a for a in await alerts(db) if a["kind"].endswith("_summary"))
+    assert summary == {
+        "kind": "provider_negative_amount_summary",
+        "count": "280",
+        "total": "-393.40",
+    }
+    individual = [a for a in await alerts(db) if a["kind"] == "provider_negative_amount"]
+    assert {a["amount"] for a in individual} == {f"-{(i + 1) / 100:.2f}" for i in range(280, 300)}
+    # a re-read of the same report repeats nothing
+    await reconcile_window(db, fake_source, now + timedelta(hours=30), bus, tars_workspace_id=WS)
+    assert len(await alert_kinds(db)) == 22

@@ -42,6 +42,12 @@ none. The process works from the database and the clock.
     provider shows spend for a model the ledger never saw.
   - `spend_outside_tars_workspace`: the provider shows spend in another workspace of the
     organisation.
+  - `provider_negative_amount`: the provider's report holds a negative cost line (a credit or
+    adjustment). It is counted as zero everywhere. At most 20 of these per run (largest first),
+    each once per exact amount; `provider_negative_amount_summary` (count and total) covers the
+    rest of that run's lines.
+  - `creditmon_job_failed`: a scheduled job failed; at most one a day per job.
   - `cycle_boundary_unconfirmed`: the charging cycle ended and the next is not confirmed;
     first sighting, then every 24 hours.
-  - `reconciliation_unavailable`: no Admin key; at most one a day.
+  - `reconciliation_unavailable`: no Admin key, a provider error, a deadline overrun or an
+    internal failure (the `reason` says which); at most one a day per reason.
