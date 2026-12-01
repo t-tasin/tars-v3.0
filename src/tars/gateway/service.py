@@ -62,7 +62,7 @@ from tars.gateway.providers.base import (
 )
 from tars.gateway.providers.llamacpp import check_local_url
 from tars.gateway.recording import Recorder
-from tars.gateway.schema_check import build_validator, check_output
+from tars.gateway.schema_check import build_validator, check_output, renderable
 from tars.gateway.schemas import EmbedRequest, EmbedResponse, GatewayRequest, GatewayResponse
 from tars.ledger.budget import UnknownPurpose, purpose_matches
 from tars.ledger.recorder import record_call
@@ -285,7 +285,7 @@ class Gateway:
                     return GatewayResponse(
                         call_id=done.call_id,
                         output=done.output,
-                        text=None if validator is not None else done.result.text,
+                        text=None if validator is not None else renderable(done.result.text),
                         usage=done.usage,
                         usd=round_up_micro(done.usd),
                         model=target.model,

@@ -381,3 +381,44 @@ def test_a_schema_whose_weight_is_mostly_required_names_is_refused_past_the_work
     values = MAX_VALIDATION_WORK // validator.nodes + 1
     out = json.dumps({f"k{i}": i for i in range(values)})
     assert check_output(validator, out, 128_000) == (None, ["output is too large for the schema"])
+
+
+# ---- outputs that validate but could not be returned
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"a": "\\ud800"}',
+        '{"a": "x\\udfffy"}',
+        '{"a": 1e999}',
+        '{"a": -1e999}',
+        '{"a": [1, 2e400]}',
+        '{"a": NaN}',
+        '{"a": Infinity}',
+    ],
+    ids=["high-surrogate", "low-surrogate", "huge", "negative-huge", "nested-huge", "nan", "inf"],
+)
+def test_an_output_that_cannot_be_rendered_as_strict_json_is_invalid(text):
+    validator = build_validator({"type": "object"})
+    data, errors = check_output(validator, text, 1000)
+    assert data is None and errors
+
+
+def test_an_output_with_ordinary_numbers_and_text_is_still_accepted():
+    validator = build_validator({"type": "object"})
+    text = '{"a": 1.5e10, "b": "caf\\u00e9 \\ud83d\\ude00", "c": -0.0}'
+    assert check_output(validator, text, 1000)[0] is not None
+
+
+async def test_an_unreturnable_first_output_gets_the_single_retry(gw, fake):
+    fake.script = [result('{"a": 1e999}'), result('{"a": 1}')]
+    out = await gw.call(req(alias="fix-cheap", output_schema={"type": "object"}))
+    assert out.output == {"a": 1} and len(fake.requests) == 2
+
+
+async def test_plain_text_with_a_lone_surrogate_is_returned_renderable(gw, fake):
+    fake.script = [result("ok \ud800 done")]
+    out = await gw.call(req(alias="fix-cheap"))
+    out.model_dump_json().encode("utf-8")  # does not raise
+    assert out.text is not None and "ok" in out.text and "\ud800" not in out.text

@@ -14,6 +14,7 @@ gateway fetch anything, run for long, or recurse without bound. This module
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -224,6 +225,18 @@ def _reject_constant(name: str) -> Any:
     raise ValueError(name)
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # "1e999" parses to infinity
+        raise ValueError(text)
+    return value
+
+
+def renderable(text: str) -> str:
+    """`text` with anything that cannot be written as UTF-8 (a lone surrogate) replaced."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def check_output(
     validator: Any, text: str, max_tokens: int
 ) -> tuple[dict[str, Any] | None, list[str]]:
@@ -237,7 +250,7 @@ def check_output(
         if _too_deep(text):
             return None, ["output is nested too deeply"]
         try:
-            data = json.loads(text, parse_constant=_reject_constant)
+            data = json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
         except ValueError:
             return None, ["output is not valid JSON"]
         if not isinstance(data, dict):
@@ -246,6 +259,11 @@ def check_output(
             return None, ["output is too large for the schema"]
         found = sorted(validator.iter_errors(data), key=lambda e: [str(p) for p in e.path])
         if not found:
+            # the value must be returnable: strict JSON (no NaN or infinity) in valid UTF-8
+            try:
+                json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
+            except ValueError:  # includes UnicodeEncodeError
+                return None, ["output cannot be returned as JSON"]
             return data, []
         return None, [
             f"{_safe_path(e.absolute_path)}: {e.validator} constraint failed"
