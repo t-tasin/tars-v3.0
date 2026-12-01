@@ -105,9 +105,18 @@ async def set_effective_spend(db: Database, amount: Decimal, at: datetime) -> No
         s=FIRST_START,
         t=at,
     )
-    await execute(db, "UPDATE budget_cycles SET spent_usd = spent_usd + :a", a=amount)
     await execute(
-        db, "UPDATE budget_lines SET spent_usd = spent_usd + :a WHERE line='agents'", a=amount
+        db,
+        "UPDATE budget_cycles SET spent_usd = spent_usd + :a WHERE cycle_start = :s",
+        a=amount,
+        s=FIRST_START,
+    )
+    await execute(
+        db,
+        "UPDATE budget_lines SET spent_usd = spent_usd + :a"
+        " WHERE line='agents' AND cycle_start = :s",
+        a=amount,
+        s=FIRST_START,
     )
 
 

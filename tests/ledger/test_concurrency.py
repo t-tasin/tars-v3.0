@@ -42,17 +42,21 @@ def unexpected(results, allowed: type[Exception] | tuple[type[Exception], ...]):
 
 
 async def assert_books_balance(migrator) -> None:
-    """Reserved and spent on the cycle and on every line equal what the reservation rows say."""
+    """Reserved and spent on every cycle and every line equal what the reservation rows say."""
     reserved_open = "coalesce(sum(reserved_usd) FILTER (WHERE state IN ('open','orphaned')), 0)"
     settled = "coalesce(sum(settled_usd) FILTER (WHERE state = 'settled'), 0)"
-    cycle = await cycle_row(migrator, FIRST_START)
-    totals = await execute(migrator, f"SELECT {reserved_open}, {settled} FROM budget_reservations")
-    assert (cycle[3], cycle[4]) == totals[0]
-    for line, rsv, spent in await execute(
+    for start, rsv, spent in await execute(
         migrator,
-        f"SELECT line, {reserved_open}, {settled} FROM budget_reservations GROUP BY line",
+        f"SELECT cycle_start, {reserved_open}, {settled} FROM budget_reservations"
+        " GROUP BY cycle_start",
     ):
-        assert (await line_row(migrator, line))[1:] == (rsv, spent), line
+        assert (await cycle_row(migrator, start))[3:5] == (rsv, spent)
+    for start, line, rsv, spent in await execute(
+        migrator,
+        f"SELECT cycle_start, line, {reserved_open}, {settled} FROM budget_reservations"
+        " GROUP BY cycle_start, line",
+    ):
+        assert (await line_row(migrator, line, start))[1:] == (rsv, spent), line
 
 
 async def test_parallel_reservations_never_overspend(ledger, ledgers, migrator):  # COST-04
@@ -220,4 +224,37 @@ async def test_cross_line_reservations_never_cross_the_hard_stop(
     assert unexpected(results, (HardStopReached, BudgetExhausted)) == []
     cycle = await cycle_row(migrator, FIRST_START)
     assert D("96") + cycle[3] <= D("97")
+    await assert_books_balance(migrator)
+
+
+async def test_reservations_and_settlements_racing_across_the_boundary_respect_the_hard_stop(
+    ledger, ledgers, migrator, clock, db_as
+):  # COST-10
+    from tars.ledger.reservations import ensure_cycle
+    from tars.ledger.spend import cycle_spend
+    from tests.db.helpers import dt
+    from tests.ledger.helpers import confirm_pending
+
+    clock.set("2031-04-04T23:59Z")
+    old = [await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D(1)) for _ in range(4)]
+    clock.set("2031-04-05T00:01Z")
+    await ensure_cycle(migrator, cycle_sql="test_clock", clock=clock)
+    await confirm_pending(migrator)
+    await set_effective_spend(migrator, D(90), clock())  # on the successor's first day
+    # the 4.00 still open on the old cycle counts against the successor from the start
+    results = await run_all(
+        ledgers[i % 10].reserve(purpose=SMOKE, run_id=None, amount_usd=D("0.30")) for i in range(30)
+    )
+    assert len(winners(results)) == 10  # 90 + 4 open + 3.00 = 97.00
+    assert unexpected(results, HardStopReached) == []
+    # now the old reservations settle while more reservations race them: nothing more fits
+    ops = [ledgers[i].settle(r.id, D(1)) for i, r in enumerate(old)]
+    ops += [
+        ledgers[i % 10].reserve(purpose=SMOKE, run_id=None, amount_usd=D("0.01")) for i in range(20)
+    ]
+    results = await run_all(ops)
+    assert unexpected(results, HardStopReached) == []
+    assert winners(results) == []
+    figure = await cycle_spend(db_as("tars_readapi"), dt("2031-04-05T00:00Z"))
+    assert figure.effective_usd == D(97)
     await assert_books_balance(migrator)

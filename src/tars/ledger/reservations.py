@@ -198,7 +198,7 @@ class Ledger:
         agent = agent_of(purpose)
         caps = self._budget.agent_caps.get(agent)
         if run_cap_usd is not None:
-            _money(run_cap_usd, what="run cap", allow_zero=False)
+            run_cap_usd = _money(run_cap_usd, what="run cap", allow_zero=False)
         if run_id is None and caps is not None and caps.per_run_usd is not None:
             raise RunIdRequired(purpose)
         now = self._clock().astimezone(UTC)
@@ -213,15 +213,34 @@ class Ledger:
             if not separate_cycle_call:
                 cycle_start = await _call_ensure(s, self._cycle_sql, self._clock)
 
-            cycle = (
+            # The cycle whose days contain "now" is the one where this spend will land. It is
+            # the charging cycle in every normal case; if the two differ (a confirmation
+            # landed between the two reads) both hard stops must hold, and both rows are
+            # locked in ascending order so the lock order stays fixed.
+            if self._cycle_sql == "test_clock":
+                now_sql, now_params = ":now", {"now": self._clock()}
+            else:
+                now_sql, now_params = "now()", {}
+            current = (
                 await s.execute(
                     text(
-                        "SELECT credit_usd, hard_stop_usd FROM budget_cycles"
-                        " WHERE cycle_start = :s FOR UPDATE"
+                        "SELECT max(cycle_start) FROM budget_cycles"
+                        f" WHERE confirmed AND cycle_start <= {now_sql}"
                     ),
-                    {"s": cycle_start},
+                    now_params,
                 )
-            ).one()
+            ).scalar_one()
+            checked = [cycle_start] if current in (None, cycle_start) else [cycle_start, current]
+            locked = {
+                row[0]: (Decimal(row[1]), Decimal(row[2]))
+                for row in await s.execute(
+                    text(
+                        "SELECT cycle_start, credit_usd, hard_stop_usd FROM budget_cycles"
+                        " WHERE cycle_start IN (:a, :b) ORDER BY cycle_start FOR UPDATE"
+                    ),
+                    {"a": checked[0], "b": checked[-1]},
+                )
+            }
             line_row = (
                 await s.execute(
                     text(
@@ -232,31 +251,33 @@ class Ledger:
                 )
             ).one_or_none()
             # every read below happens with the cycle and line rows held
-            raises = {
-                key: Decimal(total)
-                for key, total in (
-                    await s.execute(
-                        text(
-                            "SELECT line, sum(amount_usd) FROM budget_cap_raises"
-                            " WHERE cycle_start = :s GROUP BY line"
-                        ),
-                        {"s": cycle_start},
-                    )
+            raises: dict[tuple[datetime, str | None], Decimal] = {
+                (start, key): Decimal(total)
+                for start, key, total in await s.execute(
+                    text(
+                        "SELECT cycle_start, line, sum(amount_usd) FROM budget_cap_raises"
+                        " WHERE cycle_start IN (:a, :b) GROUP BY cycle_start, line"
+                    ),
+                    {"a": checked[0], "b": checked[-1]},
                 )
             }
-            spend = await cycle_spend_in(s, cycle_start)
 
             refusal: LedgerError | None = None
             with localcontext(EXACT_CONTEXT):
-                credit, hard_stop = Decimal(cycle[0]), Decimal(cycle[1])
-                ceiling = min(hard_stop + raises.get(None, Decimal(0)), credit)
-                if spend.effective_usd + amount > ceiling:
-                    refusal = HardStopReached(cycle_start, spend.effective_usd, ceiling)
+                for start in checked:
+                    spend = await cycle_spend_in(s, start)
+                    credit, hard_stop = locked[start]
+                    ceiling = min(hard_stop + raises.get((start, None), Decimal(0)), credit)
+                    if spend.effective_usd + amount > ceiling:
+                        refusal = HardStopReached(start, spend.effective_usd, ceiling)
+                        break
+                if refusal is not None:
+                    pass
                 elif line_row is None:
                     refusal = BudgetExhausted("line", line, amount, Decimal(0))
                 else:
                     cap, reserved, spent = (Decimal(v) for v in line_row)
-                    available = cap + raises.get(line, Decimal(0)) - reserved - spent
+                    available = cap + raises.get((cycle_start, line), Decimal(0)) - reserved - spent
                     if amount > available:
                         refusal = BudgetExhausted("line", line, amount, max(available, Decimal(0)))
             if refusal is None:

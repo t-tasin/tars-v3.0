@@ -10,9 +10,11 @@ money still reserved:
   whichever cycle it was reserved against (spend is by day, not by the reserving cycle).
 - `provider_day`: the provider's dollar figure for that date summed over every workspace
   and model (the credit belongs to the whole organisation).
-- `open_reserved`: reserved amounts still open or orphaned that belong to this cycle or
-  were made on one of its days. A reservation is open or settled, never both, so it is
-  never counted twice inside one cycle's figure.
+- `open_reserved`: reserved amounts still open or orphaned that (a) belong to this cycle,
+  (b) were made on one of its days, or (c) when the cycle has no confirmed successor,
+  belong to any earlier cycle (such a reservation can only settle on a day of this cycle's
+  range). One row is counted once however many of these hold, and a reservation is open or
+  settled, never both, so it is never counted twice inside one cycle's figure.
 
 A cycle's days start at its start date. They end at the start of the next *confirmed*
 cycle; until the owner confirms one, the cycle keeps counting days past its nominal end,
@@ -73,6 +75,7 @@ SELECT coalesce(sum(l_usd), 0), coalesce(sum(p_usd), 0), coalesce(sum(greatest(l
        (SELECT coalesce(sum(r.reserved_usd), 0) FROM budget_reservations r, c
          WHERE r.state IN ('open', 'orphaned')
            AND (r.cycle_start = :start
+                OR (c.end_day IS NULL AND r.cycle_start < :start)
                 OR ((r.created_at AT TIME ZONE 'UTC')::date >= c.first_day
                     AND (c.end_day IS NULL
                          OR (r.created_at AT TIME ZONE 'UTC')::date < c.end_day))))
