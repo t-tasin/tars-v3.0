@@ -205,7 +205,7 @@ class Worker:
             await session.commit()
         return None if claimed is None else (claimed[0], claimed[1], claimed[2])
 
-    async def _persist_result(self, result: JobResult, attempts: int) -> bool:
+    async def _persist_result(self, job_id: UUID, result: JobResult, attempts: int) -> bool:
         """Record the result if, and only if, the row is still held by the claim that
         produced it (`dispatched`, with the same attempt number). False means the claim was
         superseded or the job already reached a terminal state; the row is left alone.
@@ -221,7 +221,7 @@ class Worker:
         stmt = (
             update(JobRow)
             .where(
-                JobRow.id == result.job_id,
+                JobRow.id == job_id,
                 JobRow.status == "dispatched",
                 JobRow.attempts == attempts,
             )
@@ -269,7 +269,7 @@ class Worker:
     async def _finish(self, job_id: UUID, attempts: int, result: JobResult, run_id: UUID | None):
         """Persist a result under the claim's fence; True if it was recorded and published."""
         try:
-            recorded = await self._persist_result(result, attempts)
+            recorded = await self._persist_result(job_id, result, attempts)
         except Exception as exc:
             # The row stays `dispatched`; the reaper re-queues it after the visibility timeout.
             log.warning("job.persist_failed", job_id=str(job_id), error_type=describe_error(exc))
@@ -304,28 +304,40 @@ class Worker:
             await self._finish(job_id, attempts, result, run_id)
             return result
 
-        await self._bus.publish(
-            Event(
-                type="job.dispatched",
-                source="worker",
-                run_id=job.run_id,
-                payload={"job_id": str(job.id), "purpose": job.purpose},
+        try:
+            await self._bus.publish(
+                Event(
+                    type="job.dispatched",
+                    source="worker",
+                    run_id=job.run_id,
+                    payload={"job_id": str(job_id), "purpose": job.purpose},
+                )
             )
-        )
+        except Exception as exc:  # the event is informational: the job still runs
+            log.warning(
+                "job.dispatch_event_failed", job_id=str(job_id), error_type=describe_error(exc)
+            )
 
-        lease = asyncio.create_task(self._renew_lease(job.id, attempts), name=f"lease-{job.id}")
+        lease = asyncio.create_task(self._renew_lease(job_id, attempts), name=f"lease-{job_id}")
         try:
             result = await self._executor.execute_job(job)
         except Exception as exc:  # an executor failure becomes a failed job, not a dead worker
-            log.warning("job.executor_error", job_id=str(job.id), error_type=describe_error(exc))
+            log.warning("job.executor_error", job_id=str(job_id), error_type=describe_error(exc))
             result = JobResult(
-                job_id=job.id, status="failed", output="", error_type=describe_error(exc)
+                job_id=job_id, status="failed", output="", error_type=describe_error(exc)
             )
         finally:
             lease.cancel()
             await asyncio.gather(lease, return_exceptions=True)
 
-        if not await self._finish(job.id, attempts, result, job.run_id):
+        if result.job_id != job_id:
+            # Every write and event belongs to the claimed job, whatever the executor returned.
+            log.warning("job.result_job_mismatch", job_id=str(job_id))
+            result = JobResult(
+                job_id=job_id, status="failed", output="", error_type="result_job_mismatch"
+            )
+
+        if not await self._finish(job_id, attempts, result, run_id):
             return result
 
         if self._on_result is not None:
@@ -333,7 +345,7 @@ class Worker:
                 await self._on_result(job, result)
             except Exception as exc:
                 log.warning(
-                    "worker.on_result_failed", job_id=str(job.id), error_type=describe_error(exc)
+                    "worker.on_result_failed", job_id=str(job_id), error_type=describe_error(exc)
                 )
 
         return result

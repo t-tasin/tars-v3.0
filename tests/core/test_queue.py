@@ -475,7 +475,7 @@ async def test_a_persist_failure_leaves_the_row_dispatched(redis, worker_bus, ga
     executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
     worker = make_worker(redis, worker_bus, gateway, executor)
 
-    async def broken(result: JobResult, attempts: int) -> bool:
+    async def broken(job_id: UUID, result: JobResult, attempts: int) -> bool:
         raise OSError("database went away")
 
     monkeypatch.setattr(worker, "_persist_result", broken)
@@ -873,3 +873,64 @@ async def test_worker_and_reaper_work_with_a_client_that_decodes_responses(
         assert (await worker.run_once(timeout=1.0)).job_id == job.id
     finally:
         await text_redis.aclose()
+
+
+async def test_a_failed_dispatch_event_does_not_stop_the_job_running(
+    redis, worker_bus, gateway, monkeypatch, log_entries
+):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
+    worker = make_worker(redis, worker_bus, gateway, executor)
+    real_publish = worker_bus.publish
+    failures: list[str] = []
+
+    async def flaky(event):
+        if event.type == "job.dispatched" and not failures:
+            failures.append(event.type)
+            raise OSError("bus unavailable")
+        return await real_publish(event)
+
+    monkeypatch.setattr(worker_bus, "publish", flaky)
+
+    result = await worker.run_once(timeout=1.0)
+
+    assert failures == ["job.dispatched"]
+    assert result is not None and result.status == "succeeded"
+    assert len(executor.calls) == 1
+    row = await _row(gateway, job.id)
+    assert row.status == "succeeded" and row.attempts == 1
+    assert any(e["event"] == "job.dispatch_event_failed" for e in log_entries)
+    assert "job.completed" in await _types_for(gateway, job.run_id)
+
+
+async def test_a_result_for_another_job_fails_the_claimed_job_and_spares_the_other(
+    redis, worker_bus, gateway
+):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    other = JobSpec(purpose="test.unit", prompt="other", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    await enqueue(redis, gateway, other)
+    # The other job is held by some other claim with the same attempt count.
+    await execute(
+        gateway, "UPDATE jobs SET status='dispatched', attempts=1 WHERE id=:id", id=other.id
+    )
+    await redis.lrem(QUEUE_KEY, 0, str(other.id))
+    seen: list[tuple[JobSpec, JobResult]] = []
+
+    async def finisher(spec: JobSpec, result: JobResult) -> None:
+        seen.append((spec, result))
+
+    executor = FakeExecutor(lambda j: JobResult(job_id=other.id, status="succeeded", output="x"))
+    worker = make_worker(redis, worker_bus, gateway, executor, on_result=finisher)
+
+    result = await worker.run_once(timeout=1.0)
+
+    assert result is not None and result.job_id == job.id and result.status == "failed"
+    row = await _row(gateway, job.id)
+    assert row.status == "failed" and row.result["error_type"] == "result_job_mismatch"
+    untouched = await _row(gateway, other.id)
+    assert untouched.status == "dispatched" and untouched.result is None
+    assert "job.failed" in await _types_for(gateway, job.run_id)
+    assert await _types_for(gateway, other.run_id) == []
+    assert [(spec.id, res.job_id) for spec, res in seen] == [(job.id, job.id)]
