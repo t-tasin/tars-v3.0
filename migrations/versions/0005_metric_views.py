@@ -7,6 +7,12 @@ read role is granted the views themselves.
 
 Days are UTC days. Money stays NUMERIC; ratios are NULL, not zero, where their denominator is.
 
+`metric_ledger_provider_delta` has two sets of figures. `delta` and `delta_ratio` are net: the
+organisation's totals per day and model, where a gap in one workspace can cancel an opposite
+gap in another. `gross_delta` (the sum of the absolute gaps of each workspace row) and
+`gross_delta_ratio` show gaps that cancel. A ratio is NULL when the provider total is zero but
+the gap is not: that is a breach, not a missing value.
+
 Revision ID: 0005
 Revises: 0004
 """
@@ -47,6 +53,10 @@ VIEWS: dict[str, str] = {
                CASE WHEN sum(provider_usd) = 0
                     THEN CASE WHEN sum(ledger_usd) = 0 THEN 0 END
                     ELSE abs(sum(delta)) / sum(provider_usd) END AS delta_ratio,
+               sum(abs(delta)) AS gross_delta,
+               CASE WHEN sum(provider_usd) = 0
+                    THEN CASE WHEN sum(abs(delta)) = 0 THEN 0 END
+                    ELSE sum(abs(delta)) / sum(provider_usd) END AS gross_delta_ratio,
                bool_and(settled) AS settled, max(revisions) AS revisions
           FROM usage_reconciliations
          GROUP BY day, model""",
