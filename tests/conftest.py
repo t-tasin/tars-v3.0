@@ -1,4 +1,19 @@
+import asyncio
+import secrets
+from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+
+import asyncpg
 import pytest
+from alembic import command
+from alembic.config import Config
+from testcontainers.community.postgres import PostgresContainer
+
+from tars.core.db import Database, alembic_config_path
+from tests.db.helpers import ALL_ROLES, EXPECTED_TABLES
+
+DB_NAME = "tars"
 
 HOST_MARKERS = ("host", "host_muscle")
 
@@ -24,3 +39,122 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if any(item.get_closest_marker(m) for m in HOST_MARKERS):
             item.add_marker(skip)
+
+
+@dataclass(frozen=True)
+class PgInstance:
+    """A throwaway PostgreSQL server with the migrator role and an empty database."""
+
+    host: str
+    port: int
+    admin_password: str
+    database: str = DB_NAME
+
+    def _dsn(self, user: str, password: str, database: str) -> str:
+        return f"postgresql://{user}:{password}@{self.host}:{self.port}/{database}"
+
+    @property
+    def admin_dsn(self) -> str:
+        """Superuser connection to the application database (test setup and inspection only)."""
+        return self._dsn("postgres", self.admin_password, self.database)
+
+    def role_dsn(self, role: str) -> str:
+        return self._dsn(role, f"test-{role}", self.database)
+
+    def alembic(self, command_name: str, revision: str) -> None:
+        """Run an alembic command as the migrator role (in a thread: env.py starts its own loop)."""
+        cfg = Config(str(alembic_config_path()))
+        cfg.set_main_option("sqlalchemy.url", self.role_dsn("tars_migrator").replace("%", "%%"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(getattr(command, command_name), cfg, revision).result()
+
+
+async def _admin(dsn: str, *statements: str) -> None:
+    conn = await asyncpg.connect(dsn)
+    try:
+        for statement in statements:
+            await conn.execute(statement)
+    finally:
+        await conn.close()
+
+
+@pytest.fixture(scope="session")
+def pg_container() -> Iterator[PgInstance]:
+    """A postgres:17 container; the migrator owns an empty database named tars."""
+    password = secrets.token_hex(8)
+    with PostgresContainer(
+        "postgres:17", username="postgres", password=password, dbname="postgres", driver=None
+    ) as container:
+        pg = PgInstance(
+            host=container.get_container_host_ip(),
+            port=int(container.get_exposed_port(5432)),
+            admin_password=password,
+        )
+        asyncio.run(
+            _admin(
+                pg._dsn("postgres", password, "postgres"),
+                "CREATE ROLE tars_migrator LOGIN CREATEROLE PASSWORD 'test-tars_migrator'",
+                f"CREATE DATABASE {DB_NAME} OWNER tars_migrator",
+            )
+        )
+        yield pg
+
+
+@pytest.fixture(scope="session")
+def migrated_db(pg_container: PgInstance) -> PgInstance:
+    """The container after `alembic upgrade head`, with every service role able to log in."""
+    pg_container.alembic("upgrade", "head")
+    logins = [
+        f"ALTER ROLE {role} LOGIN PASSWORD 'test-{role}'"
+        for role in ALL_ROLES
+        if role != "tars_migrator"
+    ]
+    asyncio.run(_admin(pg_container.admin_dsn, *logins))
+    return pg_container
+
+
+@pytest.fixture
+def scratch_db(pg_container: PgInstance) -> Iterator[PgInstance]:
+    """A second, empty database owned by the migrator, dropped after the test."""
+    name = f"scratch_{secrets.token_hex(4)}"
+    maintenance = pg_container._dsn("postgres", pg_container.admin_password, "postgres")
+    asyncio.run(_admin(maintenance, f"CREATE DATABASE {name} OWNER tars_migrator"))
+    try:
+        yield replace(pg_container, database=name)
+    finally:
+        asyncio.run(_admin(maintenance, f"DROP DATABASE {name} WITH (FORCE)"))
+
+
+@pytest.fixture
+def role_dsn(migrated_db: PgInstance) -> Callable[[str], str]:
+    return migrated_db.role_dsn
+
+
+@pytest.fixture
+async def db_as(role_dsn: Callable[[str], str]) -> AsyncIterator[Callable[[str], Database]]:
+    """Factory for a Database connected as the named role; disposed at teardown."""
+    opened: list[Database] = []
+
+    def factory(role: str) -> Database:
+        database = Database(role_dsn(role))
+        opened.append(database)
+        return database
+
+    yield factory
+    for database in opened:
+        await database.dispose()
+
+
+@pytest.fixture(autouse=True)
+async def _clean_tables(request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """After each database test, empty every table and restore the seeded control state."""
+    yield
+    if "migrated_db" not in request.fixturenames and "db_as" not in request.fixturenames:
+        return
+    pg: PgInstance = request.getfixturevalue("migrated_db")
+    tables = ", ".join(sorted(EXPECTED_TABLES))
+    await _admin(
+        pg.admin_dsn,
+        f"TRUNCATE {tables} RESTART IDENTITY CASCADE",
+        "INSERT INTO control_state(key, value) VALUES ('kill_switch', '{\"engaged\": false}')",
+    )
