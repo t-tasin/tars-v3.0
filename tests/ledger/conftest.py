@@ -22,11 +22,6 @@ def budget(tmp_path: Path) -> BudgetConfig:
 
 
 @pytest.fixture
-def migrator(db_as: Callable[[str], Database]) -> Database:
-    return db_as("tars_migrator")
-
-
-@pytest.fixture
 async def seeded(migrator: Database, budget: BudgetConfig) -> None:
     """The first fictitious cycle, confirmed, with its lines, as `apply-budget-config` makes it."""
     await apply_budget_config(migrator, budget, FIRST)
@@ -37,7 +32,7 @@ def ledger_factory(
     db_as: Callable[[str], Database],
     redis: Redis,
     budget: BudgetConfig,
-    clock: FakeClock,
+    db_clock: FakeClock,
     migrator: Database,
     seeded: None,
 ) -> Callable[[], Ledger]:
@@ -47,14 +42,7 @@ def ledger_factory(
 
     def make() -> Ledger:
         gateway = db_as("tars_gateway")
-        return Ledger(
-            gateway,
-            budget,
-            EventBus(redis, gateway),
-            clock=clock,
-            cycle_sql="test_clock",
-            cycle_db=migrator,
-        )
+        return Ledger(gateway, budget, EventBus(redis, gateway), **db_clock.ledger_kwargs(migrator))
 
     return make
 
@@ -69,18 +57,11 @@ def empty_cycles_ledger(
     db_as: Callable[[str], Database],
     redis: Redis,
     budget: BudgetConfig,
-    clock: FakeClock,
+    db_clock: FakeClock,
     migrator: Database,
 ) -> Ledger:
     gateway = db_as("tars_gateway")
-    return Ledger(
-        gateway,
-        budget,
-        EventBus(redis, gateway),
-        clock=clock,
-        cycle_sql="test_clock",
-        cycle_db=migrator,
-    )
+    return Ledger(gateway, budget, EventBus(redis, gateway), **db_clock.ledger_kwargs(migrator))
 
 
 @dataclass

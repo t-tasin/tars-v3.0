@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 
 from tars.gateway.config import PriceTable, load_price_table
+from tars.ledger.errors import InvalidAmount
 from tars.ledger.recorder import LlmCallRecord, record_call
 from tests.db.helpers import InsufficientPrivilege, execute
 
@@ -97,6 +98,14 @@ async def test_cost_is_rounded_up_never_down_and_negative_is_refused(db_as):
         await record_call(gateway, record(usd=D("-0.01")))
     with pytest.raises(ValueError):
         await record_call(gateway, record(usd=D("100000000")))
+
+
+@pytest.mark.parametrize("usd", [0.5, "0.5", 1, True, None, D("NaN"), D("Infinity")])
+async def test_a_cost_that_is_not_a_finite_decimal_is_refused(db_as, usd):
+    gateway = db_as("tars_gateway")
+    with pytest.raises(InvalidAmount):
+        await record_call(gateway, record(usd=usd))
+    assert await execute(gateway, "SELECT count(*) FROM llm_calls") == [(0,)]
 
 
 async def test_created_at_may_be_given(db_as):

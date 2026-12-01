@@ -259,6 +259,12 @@ class FakeClock:
     def advance(self, **timedelta_kwargs: float) -> None:
         self._now += timedelta(**timedelta_kwargs)
 
+    def ledger_kwargs(self, migrator: Database) -> dict[str, Any]:
+        """Keyword arguments that make a `Ledger` use this clock for its own timestamps and
+        for the database's cycle decisions (`tars_ensure_cycle_at`, callable only by the
+        migrator role, hence `migrator`). Every other statement runs as the ledger's role."""
+        return {"clock": self, "cycle_sql": "test_clock", "cycle_db": migrator}
+
 
 # Fictitious time inside the first test cycle (2031-03-02 to 2031-04-05).
 CLOCK_START = "2031-03-10T12:00:00+00:00"
@@ -272,7 +278,12 @@ def clock() -> FakeClock:
 
 @pytest.fixture
 def db_clock(clock: FakeClock) -> FakeClock:
-    """The same clock; a ledger built with `cycle_sql="test_clock"` also asks the database
-    for the charging cycle as of this time (`tars_ensure_cycle_at`, which only the migrator
-    role may call), so the database and the code agree on "now"."""
+    """The same clock object. Build a ledger with `Ledger(..., **db_clock.ledger_kwargs(m))`
+    so the database's cycle decisions use this time too and agree with the code on "now"."""
     return clock
+
+
+@pytest.fixture
+def migrator(db_as: Callable[[str], Database]) -> Database:
+    """The migrator role: seeds budget rows and may call `tars_ensure_cycle_at`."""
+    return db_as("tars_migrator")

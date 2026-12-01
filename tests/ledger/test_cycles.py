@@ -75,6 +75,7 @@ async def test_current_cycle_is_read_only(db_as, db_clock, ledger, migrator):
 
 
 def midnight_utc_today():
+    # the real date: tars_ensure_cycle() reads the database's own clock, which a test cannot set
     from datetime import UTC, datetime
 
     return datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)

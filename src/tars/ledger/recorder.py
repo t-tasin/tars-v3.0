@@ -11,6 +11,7 @@ from tars.core.db import Database
 from tars.core.models import LlmCallRow
 from tars.core.yamlio import check_money_digits
 from tars.gateway.config import round_up_micro
+from tars.ledger.errors import InvalidAmount
 
 # The column is NOT NULL; a call that ran on local hardware has no price table to name.
 LOCAL_PRICE_VERSION = "local"
@@ -47,14 +48,19 @@ class LlmCallRecord:
 
 async def record_call(db: Database, row: LlmCallRecord) -> UUID:
     """Insert the call and return its id. The cost is rounded up to the column's scale."""
-    check_money_digits(row.usd)
+    if isinstance(row.usd, bool) or not isinstance(row.usd, Decimal):
+        raise InvalidAmount("a call's cost must be a Decimal")
+    try:
+        check_money_digits(row.usd)
+    except ValueError as exc:
+        raise InvalidAmount(f"a call's cost: {exc}") from None
     if row.usd < 0:
-        raise ValueError("a call's cost must not be negative")
+        raise InvalidAmount("a call's cost must not be negative")
     usd = round_up_micro(row.usd)
     if usd > _MAX_USD:
-        raise ValueError("a call's cost does not fit the database column")
+        raise InvalidAmount("a call's cost does not fit the database column")
     if row.price_version is None and usd != 0:
-        raise ValueError("a call with a cost needs a price version")
+        raise InvalidAmount("a call with a cost needs a price version")
     values = {
         name: getattr(row, name)
         for name in LlmCallRecord.__dataclass_fields__
