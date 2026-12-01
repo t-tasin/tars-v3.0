@@ -42,7 +42,8 @@ GRANTS: dict[str, list[tuple[str, list[str]]]] = {
     "tars_gateway": [
         ("INSERT, SELECT", ["events", "llm_calls", "provider_blocks", "prompt_versions"]),
         ("INSERT, SELECT, UPDATE (revoked_at)", ["run_tokens"]),
-        ("INSERT, UPDATE, SELECT", ["jobs", "budget_reservations"]),
+        ("INSERT, UPDATE, SELECT", ["jobs"]),
+        ("INSERT, SELECT, UPDATE (settled_usd, state, settled_at)", ["budget_reservations"]),
         ("SELECT", [*BUDGET_READ, "control_state"]),
         ("UPDATE (reserved_usd, spent_usd)", ["budget_lines", "budget_cycles"]),
     ],
@@ -70,7 +71,7 @@ GRANTS: dict[str, list[tuple[str, list[str]]]] = {
     ],
     "tars_pipeline": [
         ("INSERT, SELECT", ["events", "grounding_checks", "approvals"]),
-        ("INSERT, UPDATE, SELECT", ["runs", "run_stages", "jobs"]),
+        ("INSERT, UPDATE, SELECT", ["runs", "run_stages"]),
         ("SELECT", ["control_state"]),
     ],
     "tars_evals": [
@@ -87,24 +88,25 @@ EVENT_WRITERS = [
 ]  # fmt: skip
 
 ENSURE_CYCLE_AT = """
-CREATE FUNCTION tars_ensure_cycle_at(p_now timestamptz) RETURNS timestamptz
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+CREATE FUNCTION public.tars_ensure_cycle_at(p_now timestamptz) RETURNS timestamptz
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
-    c budget_cycles%ROWTYPE;
-    cfg budget_config%ROWTYPE;
+    c public.budget_cycles%ROWTYPE;
+    cfg public.budget_config%ROWTYPE;
     first_of_month date;
     month_start date;
     last_day int;
     candidate timestamptz;
 BEGIN
-    SELECT * INTO c FROM budget_cycles
+    SELECT * INTO c FROM public.budget_cycles
         WHERE confirmed AND cycle_start <= p_now ORDER BY cycle_start DESC LIMIT 1;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'no_cycle_seeded' USING ERRCODE = 'P0001';
     END IF;
 
-    IF p_now >= c.cycle_end AND NOT EXISTS (SELECT 1 FROM budget_cycles WHERE NOT confirmed) THEN
-        SELECT * INTO cfg FROM budget_config ORDER BY applied_at DESC, version DESC LIMIT 1;
+    IF p_now >= c.cycle_end
+       AND NOT EXISTS (SELECT 1 FROM public.budget_cycles WHERE NOT confirmed) THEN
+        SELECT * INTO cfg FROM public.budget_config ORDER BY applied_at DESC, version DESC LIMIT 1;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'no_budget_config' USING ERRCODE = 'P0001';
         END IF;
@@ -120,8 +122,9 @@ BEGIN
             EXIT WHEN candidate > c.cycle_end;
         END LOOP;
 
-        INSERT INTO budget_cycles (cycle_start, cycle_end, confirmed, proposed_at, config_version,
-                                   credit_usd, hard_stop_usd)
+        INSERT INTO public.budget_cycles (
+            cycle_start, cycle_end, confirmed, proposed_at, config_version, credit_usd,
+            hard_stop_usd)
         VALUES (c.cycle_end, candidate, false, p_now, cfg.version, cfg.credit_usd,
                 cfg.credit_usd - cfg.hard_stop_margin_usd)
         ON CONFLICT DO NOTHING;
@@ -131,31 +134,35 @@ END
 $$"""
 
 ENSURE_CYCLE = """
-CREATE FUNCTION tars_ensure_cycle() RETURNS timestamptz
-LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
-    SELECT tars_ensure_cycle_at(now())
+CREATE FUNCTION public.tars_ensure_cycle() RETURNS timestamptz
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+    SELECT public.tars_ensure_cycle_at(now())
 $$"""
 
 CONFIRM_CYCLE = """
-CREATE FUNCTION tars_confirm_cycle(p_start timestamptz, p_end timestamptz, p_action uuid)
+CREATE FUNCTION public.tars_confirm_cycle(p_start timestamptz, p_end timestamptz, p_action uuid)
 RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
-    cfg budget_config%ROWTYPE;
+    cfg public.budget_config%ROWTYPE;
 BEGIN
-    PERFORM 1 FROM budget_cycles WHERE cycle_start = p_start AND NOT confirmed FOR UPDATE;
+    IF p_action IS NULL
+       OR NOT EXISTS (SELECT 1 FROM public.control_actions WHERE id = p_action) THEN
+        RAISE EXCEPTION 'cycle_confirm_refused' USING ERRCODE = 'P0001';
+    END IF;
+    PERFORM 1 FROM public.budget_cycles WHERE cycle_start = p_start AND NOT confirmed FOR UPDATE;
     IF NOT FOUND OR p_end <= p_start OR (p_end AT TIME ZONE 'UTC')::time <> TIME '00:00' THEN
         RAISE EXCEPTION 'cycle_confirm_refused' USING ERRCODE = 'P0001';
     END IF;
-    SELECT * INTO cfg FROM budget_config ORDER BY applied_at DESC, version DESC LIMIT 1;
+    SELECT * INTO cfg FROM public.budget_config ORDER BY applied_at DESC, version DESC LIMIT 1;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'cycle_confirm_refused' USING ERRCODE = 'P0001';
     END IF;
 
-    UPDATE budget_cycles
+    UPDATE public.budget_cycles
         SET cycle_end = p_end, confirmed = true, confirmed_by_action = p_action
         WHERE cycle_start = p_start;
-    INSERT INTO budget_lines (cycle_start, line, cap_usd)
+    INSERT INTO public.budget_lines (cycle_start, line, cap_usd)
         SELECT p_start, key, value::numeric FROM jsonb_each_text(cfg.lines);
 END
 $$"""
@@ -168,12 +175,25 @@ FUNCTIONS = {
 }
 
 
+# Roles allowed to connect to this database. TEMPORARY goes to nobody but the owner, so no
+# service role can create a temporary table that shadows a real one.
+CONNECT_ROLES = [r for r in ROLES if r != "tars_phoenix"]
+
+
+def _on_current_database(sql: str) -> str:
+    """A DO block that runs `sql` with {db} bound to the quoted current database name."""
+    return f"DO $$ BEGIN EXECUTE format('{sql}', current_database()); END $$"
+
+
 def upgrade() -> None:
     for role in ROLES:
         op.execute(
             f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
             f"THEN CREATE ROLE {role} NOLOGIN; END IF; END $$"
         )
+
+    op.execute(_on_current_database("REVOKE ALL ON DATABASE %I FROM PUBLIC"))
+    op.execute(_on_current_database(f"GRANT CONNECT ON DATABASE %I TO {', '.join(CONNECT_ROLES)}"))
 
     for role, grants in GRANTS.items():
         for privileges, tables in grants:
@@ -207,5 +227,7 @@ def downgrade() -> None:
         op.execute(f"DROP POLICY IF EXISTS {policy} ON approvals")
     op.execute("ALTER TABLE approvals DISABLE ROW LEVEL SECURITY")
     roles = ", ".join(r for r in ROLES if r != "tars_migrator")
+    op.execute(_on_current_database(f"REVOKE ALL ON DATABASE %I FROM {roles}"))
+    op.execute(_on_current_database("GRANT CONNECT, TEMPORARY ON DATABASE %I TO PUBLIC"))
     op.execute(f"REVOKE ALL ON {', '.join(ALL_TABLES)} FROM {roles}")
     op.execute(f"REVOKE ALL ON SEQUENCE events_seq_seq FROM {roles}")

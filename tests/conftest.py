@@ -2,7 +2,7 @@ import asyncio
 import secrets
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import asyncpg
@@ -50,6 +50,7 @@ class PgInstance:
     host: str
     port: int
     admin_password: str
+    database: str = DB_NAME
 
     def _dsn(self, user: str, password: str, database: str) -> str:
         return f"postgresql://{user}:{password}@{self.host}:{self.port}/{database}"
@@ -57,10 +58,10 @@ class PgInstance:
     @property
     def admin_dsn(self) -> str:
         """Superuser connection to the application database (test setup and inspection only)."""
-        return self._dsn("postgres", self.admin_password, DB_NAME)
+        return self._dsn("postgres", self.admin_password, self.database)
 
     def role_dsn(self, role: str) -> str:
-        return self._dsn(role, f"test-{role}", DB_NAME)
+        return self._dsn(role, f"test-{role}", self.database)
 
     def alembic(self, command_name: str, revision: str) -> None:
         """Run an alembic command as the migrator role (in a thread: env.py starts its own loop)."""
@@ -113,6 +114,18 @@ def migrated_db(pg_container: PgInstance) -> PgInstance:
     ]
     asyncio.run(_admin(pg_container.admin_dsn, *logins))
     return pg_container
+
+
+@pytest.fixture
+def scratch_db(pg_container: PgInstance) -> Iterator[PgInstance]:
+    """A second, empty database owned by the migrator, dropped after the test."""
+    name = f"scratch_{secrets.token_hex(4)}"
+    maintenance = pg_container._dsn("postgres", pg_container.admin_password, "postgres")
+    asyncio.run(_admin(maintenance, f"CREATE DATABASE {name} OWNER tars_migrator"))
+    try:
+        yield replace(pg_container, database=name)
+    finally:
+        asyncio.run(_admin(maintenance, f"DROP DATABASE {name} WITH (FORCE)"))
 
 
 @pytest.fixture

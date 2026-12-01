@@ -1,3 +1,4 @@
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -116,7 +117,7 @@ async def test_gateway_updates_only_reserved_and_spent_on_budget_lines(db_as):
     await execute(gateway, "UPDATE budget_lines SET reserved_usd=1.5, spent_usd=2.25")
     await execute(gateway, "UPDATE budget_cycles SET reserved_usd=1.5, spent_usd=2.25")
     assert await execute(gateway, "SELECT reserved_usd, spent_usd FROM budget_lines") == [
-        (1.5, 2.25)
+        (Decimal("1.5"), Decimal("2.25"))
     ]
     for statement in (
         "UPDATE budget_lines SET cap_usd=1000",
@@ -129,6 +130,45 @@ async def test_gateway_updates_only_reserved_and_spent_on_budget_lines(db_as):
     ):
         with pytest.raises(InsufficientPrivilege):
             await execute(gateway, statement)
+
+
+async def _seed_reservation(migrator):
+    await seed_cycle(migrator, T0, T1)
+    await execute(
+        migrator,
+        "INSERT INTO budget_reservations(line, reserved_usd, cycle_start) VALUES ('agents', 2, :s)",
+        s=T0,
+    )
+
+
+async def test_gateway_can_only_settle_reservations(db_as):
+    migrator, gateway = db_as("tars_migrator"), db_as("tars_gateway")
+    await _seed_reservation(migrator)
+    await execute(
+        gateway,
+        "UPDATE budget_reservations SET settled_usd=1.5, state='settled', settled_at=now()",
+    )
+    assert await execute(gateway, "SELECT settled_usd, state FROM budget_reservations") == [
+        (Decimal("1.5"), "settled")
+    ]
+    for statement in (
+        "UPDATE budget_reservations SET reserved_usd=0",
+        "UPDATE budget_reservations SET cycle_start=now()",
+        "UPDATE budget_reservations SET line='other'",
+        "DELETE FROM budget_reservations",
+    ):
+        with pytest.raises(InsufficientPrivilege):
+            await execute(gateway, statement)
+
+
+async def test_pipeline_cannot_write_jobs(db_as):
+    for statement in (
+        "INSERT INTO jobs(purpose) VALUES ('x')",
+        "UPDATE jobs SET status='done'",
+        "DELETE FROM jobs",
+    ):
+        with pytest.raises(InsufficientPrivilege):
+            await execute(db_as("tars_pipeline"), statement)
 
 
 async def test_gateway_sets_provider_blocks_but_cannot_clear_them(db_as):  # CTRL-02

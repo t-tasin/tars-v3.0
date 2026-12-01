@@ -97,3 +97,16 @@ async def test_confirm_cycle_refuses_bad_requests(start, end, db_as):
     await call_fn(migrator, "tars_ensure_cycle_at", dt("2031-04-06T00:00Z"))
     with pytest.raises(RaiseException, match="cycle_confirm_refused"):
         await call_fn(db_as("tars_control"), "tars_confirm_cycle", start, end, uuid4())
+
+
+async def test_confirm_cycle_requires_an_existing_control_action(db_as):
+    migrator, control = db_as("tars_migrator"), db_as("tars_control")
+    await seed_budget_config(migrator)
+    await seed_cycle(migrator, T0, T1)
+    await call_fn(migrator, "tars_ensure_cycle_at", dt("2031-04-06T00:00Z"))
+    new_end = dt("2031-05-09T00:00Z")
+    with pytest.raises(RaiseException, match="cycle_confirm_refused"):
+        await call_fn(control, "tars_confirm_cycle", T1, new_end, None)
+    with pytest.raises(RaiseException, match="cycle_confirm_refused"):
+        await call_fn(control, "tars_confirm_cycle", T1, new_end, uuid4())
+    assert (await _cycles(migrator))[1][2] is False

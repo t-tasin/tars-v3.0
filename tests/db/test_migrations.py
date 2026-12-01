@@ -40,6 +40,7 @@ async def schema_snapshot(pg) -> dict[str, list[tuple]]:
         "functions": "SELECT p.proname, p.prosecdef, p.proacl::text, pg_get_userbyid(p.proowner),"
         " p.proconfig::text, md5(p.prosrc) FROM pg_proc p JOIN pg_namespace n"
         " ON n.oid = p.pronamespace WHERE n.nspname = 'public' ORDER BY p.proname",
+        "database_acl": "SELECT datacl::text FROM pg_database WHERE datname = current_database()",
         "indexes": "SELECT tablename, indexname, indexdef FROM pg_indexes"
         " WHERE schemaname = 'public' AND tablename <> 'alembic_version' ORDER BY indexname",
         "constraints": "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid)"
@@ -56,8 +57,11 @@ async def test_fresh_database_from_migrations_has_every_table(migrated_db):  # C
     assert await table_names(migrated_db) >= EXPECTED_TABLES
 
 
-async def test_downgrade_then_upgrade_is_clean(migrated_db):
+async def test_downgrade_then_upgrade_is_clean(scratch_db):
+    scratch_db.alembic("upgrade", "head")
+    migrated_db = scratch_db
     before = await schema_snapshot(migrated_db)
+    assert before["database_acl"] != [(None,)]
     assert before["policies"] and before["functions"] and before["column_grants"]
     migrated_db.alembic("downgrade", "base")
     assert EXPECTED_TABLES.isdisjoint(await table_names(migrated_db))
