@@ -1,0 +1,84 @@
+import subprocess
+from pathlib import Path
+
+from tests.repo import SRC, files_containing, grep_tracked, imports_any, module_of
+
+# Built at runtime so the repository-wide email guard does not see a literal address.
+BAD = "bob" + "@" + "corp.test"
+EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+SDKS = ("anthropic", "openai", "litellm")
+
+
+def _py(tmp_path: Path, source: str) -> Path:
+    path = tmp_path / "m.py"
+    path.write_text(source)
+    return path
+
+
+def test_imports_any_detects_plain_import(tmp_path):
+    assert imports_any(_py(tmp_path, "import anthropic\n"), SDKS)
+
+
+def test_imports_any_detects_from_import_of_submodule(tmp_path):
+    assert imports_any(_py(tmp_path, "from openai.types import X\n"), SDKS)
+
+
+def test_imports_any_detects_dotted_import(tmp_path):
+    assert imports_any(_py(tmp_path, "import anthropic.types\n"), SDKS)
+
+
+def test_imports_any_ignores_similar_name(tmp_path):
+    assert not imports_any(_py(tmp_path, "import anthropicx\n"), SDKS)
+
+
+def test_imports_any_ignores_relative_import(tmp_path):
+    assert not imports_any(_py(tmp_path, "from . import anthropic\n"), SDKS)
+
+
+def test_imports_any_false_without_imports(tmp_path):
+    assert not imports_any(_py(tmp_path, "x = 1\n"), SDKS)
+
+
+def test_module_of_maps_file_and_package():
+    assert module_of(SRC / "tars" / "gateway" / "client.py") == "tars.gateway.client"
+    assert module_of(SRC / "tars" / "gateway" / "__init__.py") == "tars.gateway"
+
+
+def test_files_containing_finds_only_matching_file(tmp_path):
+    (tmp_path / "a.txt").write_text("has needle here")
+    (tmp_path / "b.txt").write_text("nothing")
+    assert files_containing(tmp_path, "needle") == {tmp_path / "a.txt"}
+
+
+def _git_repo(tmp_path: Path) -> Path:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    return tmp_path
+
+
+def _tracked(root: Path, name: str, text: str) -> None:
+    (root / name).write_text(text)
+    subprocess.run(["git", "add", name], cwd=root, check=True)
+
+
+def test_grep_tracked_reports_disallowed_address(tmp_path):
+    root = _git_repo(tmp_path)
+    _tracked(root, "a.txt", f"mail {BAD} now")
+    assert grep_tracked(EMAIL, root=root) == [f"a.txt: {BAD}"]
+
+
+def test_grep_tracked_skips_allowed_address(tmp_path):
+    root = _git_repo(tmp_path)
+    _tracked(root, "a.txt", "noreply@anthropic.com")
+    assert grep_tracked(EMAIL, allow={"noreply@anthropic.com"}, root=root) == []
+
+
+def test_grep_tracked_skips_allowed_domain(tmp_path):
+    root = _git_repo(tmp_path)
+    _tracked(root, "a.txt", "bob" + "@" + "example.com")
+    assert grep_tracked(EMAIL, allow_domains={"example.com"}, root=root) == []
+
+
+def test_grep_tracked_ignores_untracked_file(tmp_path):
+    root = _git_repo(tmp_path)
+    (root / "u.txt").write_text(BAD)
+    assert grep_tracked(EMAIL, root=root) == []

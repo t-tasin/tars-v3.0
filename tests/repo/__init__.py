@@ -47,17 +47,19 @@ def imports_any(path: Path, modules: Iterable[str]) -> bool:
     return False
 
 
-def _tracked_files() -> list[Path]:
+def _tracked_files(root: Path) -> list[Path]:
     out = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=REPO, check=True, capture_output=True, text=True
+        ["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True, text=True
     ).stdout
-    return [REPO / name for name in out.split("\0") if name]
+    return [root / name for name in out.split("\0") if name]
 
 
 def grep_tracked(
     pattern: str,
     allow: set[str] = frozenset(),
     allow_domains: set[str] = frozenset(),
+    *,
+    root: Path = REPO,
 ) -> list[str]:
     """Regex matches in git-tracked text files, as 'path: match' strings.
 
@@ -66,7 +68,7 @@ def grep_tracked(
     """
     regex = re.compile(pattern)
     hits: list[str] = []
-    for path in _tracked_files():
+    for path in _tracked_files(root):
         if path.is_symlink() or not path.is_file():
             continue
         try:
@@ -79,7 +81,7 @@ def grep_tracked(
                 continue
             if any(found.lower().endswith(("@" + d, "." + d)) for d in allow_domains):
                 continue
-            hits.append(f"{path.relative_to(REPO)}: {found}")
+            hits.append(f"{path.relative_to(root)}: {found}")
     return hits
 
 
