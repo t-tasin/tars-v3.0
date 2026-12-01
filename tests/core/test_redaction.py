@@ -2,6 +2,7 @@ import json
 import random
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha1, sha256
 from uuid import UUID
@@ -761,114 +762,152 @@ def _luhn_valid(digits: str) -> bool:
 CARD_MARK = "[REDACTED:card]"
 
 
-def test_a_card_written_as_a_python_int_is_redacted():  # OBS-03
-    number = int(_card_digits())
-    assert redact_obj(number) == CARD_MARK
-    assert redact_obj({"card": number}) == {"card": CARD_MARK}
-    assert redact_obj({"a": [{"b": (number,)}]}) == {"a": [{"b": (CARD_MARK,)}]}
-    assert redact_obj(-number) == CARD_MARK
+CARD_KEYS = (
+    "card",
+    "card_number",
+    "cardNumber",
+    "payment.card",
+    "pan",
+    "PAN",
+    "billing_pan",
+    "cc-number",
+    "credit card",
+    "creditCard",
+    "account_number",
+    "acctNumber",
+)
+OTHER_KEYS = (
+    "id",
+    "order_id",
+    "prompt_tokens",
+    "timestamp_ms",
+    "panel",
+    "company",
+    "card_type",
+    "cardholder_name",
+    "discard_count",
+    "cards",
+)
 
 
-def test_a_card_written_as_a_json_number_is_redacted_and_stays_valid_json():  # OBS-03
-    digits = _card_digits("5", 16)
-    for text in (
-        f'{{"card": {digits}}}',
-        f'[1, {{"deep": [{digits}]}}]',
-        f'{{"card": -{digits}, "n": 2}}',
-    ):
-        out = redact_json_text(text)
-        assert digits not in out
-        assert CARD_MARK in out
-    assert json.loads(redact_json_text(f'{{"card": {digits}, "n": 2}}')) == {
-        "card": CARD_MARK,
-        "n": 2,
-    }
-    assert json.loads(redact_obj(f'{{"card": {digits}}}')) == {"card": CARD_MARK}
+def _forms(digits: str):
+    """The same integral number as int, float, Decimal (objects) with its JSON literal."""
+    return (
+        (int(digits), digits),
+        (float(digits), digits + ".0"),
+        (Decimal(digits), digits),
+        (float(digits), digits + ".000"),
+    )
 
 
-def test_numbers_that_are_not_cards_are_left_alone():  # OBS-03
-    valid_but_starts_with_one = int(_card_digits("1", 13))
-    assert len(str(valid_but_starts_with_one)) == 13
-    untouched = [
-        valid_but_starts_with_one,
-        12345,
-        0,
-        -7,
-        1.5,
-        Decimal(_card_digits() + ".5"),
-        True,
-        False,
-        int(_card_digits("4", 12)),
-        int(_card_digits("4", 20)),
-    ]
-    for value in untouched:
-        assert redact_obj(value) == value
-        assert type(redact_obj(value)) is type(value)
-    text = json.dumps({"ts": valid_but_starts_with_one, "f": 1.5, "small": 12345})
-    assert redact_json_text(text) == text
-
-
-def test_a_json_float_or_exponent_that_looks_like_a_card_is_untouched():  # OBS-03
+@pytest.mark.parametrize("key", CARD_KEYS)
+def test_a_card_number_under_a_card_like_key_is_redacted(key):  # OBS-03
     digits = _card_digits()
-    for text in (f'{{"x": {digits}.5}}', f'{{"x": {digits}e0}}', f'{{"x": 0.{digits}}}'):
+    for value, literal in _forms(digits):
+        assert redact_obj({key: value}) == {key: CARD_MARK}
+        assert redact_obj({"billing": {key: value}}) == {"billing": {key: CARD_MARK}}
+        assert redact_obj({key: [value, value]}) == {key: [CARD_MARK, CARD_MARK]}
+        out = redact_json_text(f'{{"{key}": {literal}}}')
+        assert json.loads(out) == {key: CARD_MARK}
+        nested = redact_json_text(f'{{"a": {{"{key}": [{literal}]}}, "n": 2}}')
+        assert json.loads(nested) == {"a": {key: [CARD_MARK]}, "n": 2}
+    assert redact_obj({key: -int(digits)}) == {key: CARD_MARK}
+
+
+@pytest.mark.parametrize("key", OTHER_KEYS)
+def test_the_same_number_under_any_other_key_is_unchanged(key):  # OBS-03
+    digits = _card_digits()
+    for value, literal in _forms(digits):
+        assert redact_obj({key: value}) == {key: value}
+        assert redact_json_text(f'{{"{key}": {literal}}}') == f'{{"{key}": {literal}}}'
+
+
+def test_a_bare_card_like_number_is_unchanged_at_top_level_and_in_lists():  # OBS-03
+    digits = _card_digits()
+    for value, literal in _forms(digits):
+        assert redact_obj(value) == value
+        assert redact_obj([value, (value,)]) == [value, (value,)]
+        assert redact_obj({"items": [value]}) == {"items": [value]}
+        assert redact_obj({"card": {"inner": value}}) == {"card": {"inner": value}}
+        text = f"[{literal}, [{literal}]]"
         assert redact_json_text(text) == text
 
 
-def test_a_card_under_a_token_count_key_is_redacted_and_real_counts_are_kept():  # OBS-03
-    number = int(_card_digits())
-    assert redact_obj({"prompt_tokens": number}) == {"prompt_tokens": CARD_MARK}
-    assert redact_obj({"max_tokens": number}) == {"max_tokens": CARD_MARK}
-    text = f'{{"prompt_tokens": {number}, "other": {number}}}'
-    assert json.loads(redact_json_text(text)) == {
-        "prompt_tokens": CARD_MARK,
-        "other": CARD_MARK,
-    }
-    counts = {"prompt_tokens": 12, "max_tokens": 200000, "total_tokens": 1234567890}
-    assert redact_obj(counts) == counts
-    assert redact_json_text(json.dumps(counts)) == json.dumps(counts)
-
-
-def test_an_integral_decimal_that_passes_the_card_rule_is_redacted():  # OBS-03
-    digits = _card_digits()
-    assert redact_obj(Decimal(digits)) == CARD_MARK
-    assert redact_obj({"amount": Decimal("-" + digits)}) == {"amount": CARD_MARK}
-    assert redact_obj({"prompt_tokens": Decimal(digits)}) == {"prompt_tokens": CARD_MARK}
-    exponent_form = Decimal(digits[:-3]).scaleb(3) + Decimal(digits[-3:])
-    assert redact_obj(exponent_form) == CARD_MARK
-
-
-def test_fractional_decimals_and_floats_are_never_altered():  # OBS-03
-    digits = _card_digits()
+def test_numbers_that_are_not_cards_are_unchanged_even_under_card_keys():  # OBS-03
     for value in (
+        int(_card_digits("1", 13)),  # first digit 1
+        int(_card_digits("4", 12)),  # too short
+        int(_card_digits("4", 20)),  # too long
+        12345,
+        -7,
+        1.5,
+        1234.5,
+        0.1,
+        1e15,
+        12.0,
+        1796000000.0,
+        float(_card_digits("1", 13)),
+        float(_card_digits("4", 19)),  # beyond 2**53
         Decimal("1234.50"),
         Decimal("0.000001"),
-        Decimal(digits + ".5"),
-        Decimal(digits + ".0"),
+        Decimal(_card_digits() + ".5"),
         Decimal("NaN"),
-        Decimal("Infinity"),
-        Decimal("1E+30"),
-        float(_card_digits("4", 19)),
+        True,
+        False,
+        None,
     ):
-        result = redact_obj(value)
-        assert type(result) is type(value)
-        assert str(result) == str(value)
-
-
-def test_an_integral_float_or_zero_fraction_json_number_is_redacted():  # OBS-03
+        result = redact_obj({"card": value, "pan": [value]})
+        assert repr(result) == repr({"card": value, "pan": [value]})
+    # a digit string with a wrong checksum
     digits = _card_digits()
-    assert redact_obj(float(digits)) == CARD_MARK
-    assert redact_obj({"prompt_tokens": float(digits)}) == {"prompt_tokens": CARD_MARK}
-    for suffix in (".0", ".000"):
-        out = redact_json_text(f'{{"card": {digits}{suffix}, "n": 2}}')
-        assert json.loads(out) == {"card": CARD_MARK, "n": 2}
+    bad = digits[:-1] + str((int(digits[-1]) + 1) % 10)
+    assert redact_obj({"card": int(bad)}) == {"card": int(bad)}
+    for text in (
+        f'{{"card": {digits}e0}}',
+        f'{{"card": {digits}.5}}',
+        '{"card": 1e15}',
+        '{"card": 1234.5}',
+    ):
+        assert redact_json_text(text) == text
 
 
-def test_other_floats_and_exponent_numbers_are_unchanged():  # OBS-03
-    epoch_ms = float(_card_digits("1", 13))
-    for value in (1234.5, 0.1, 1e15, 12.0, 1796000000.0, epoch_ms, float("nan"), float("inf")):
-        result = redact_obj(value)
-        assert repr(result) == repr(value)
-    text = json.dumps({"a": 1234.5, "b": 12.0, "c": 1796000000.0, "d": epoch_ms})
-    assert redact_json_text(text) == text
-    exponent = f'{{"x": {_card_digits()}e0, "y": 1e15}}'
-    assert redact_json_text(exponent) == exponent
+def test_text_under_a_card_key_follows_the_text_rules():  # OBS-03
+    digits = _card_digits()
+    assert redact_obj({"card": digits}) == {"card": CARD_MARK}
+    assert redact_obj({"note": f"paid with {digits}"}) == {"note": f"paid with {CARD_MARK}"}
+
+
+def _samples(kind: str, rng: random.Random):
+    if kind == "sixteen":
+        return int(str(rng.randint(2, 6)) + "".join(rng.choice("0123456789") for _ in range(15)))
+    if kind == "mixed":
+        length = rng.randint(13, 19)
+        first = str(rng.randint(2, 6))
+        return int(first + "".join(rng.choice("0123456789") for _ in range(length - 1)))
+    if kind == "id63":
+        return rng.getrandbits(63)
+    low = int(datetime(2033, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    high = int(datetime(2040, 12, 31, tzinfo=UTC).timestamp() * 1000)
+    ms = rng.randint(low, high)
+    if kind in ("epoch_ms", "epoch_ms_float"):
+        return ms if kind == "epoch_ms" else float(ms)
+    ns = ms * 10**6 + rng.randint(0, 10**6 - 1)
+    return ns if kind == "epoch_ns" else float(ns)
+
+
+@pytest.mark.parametrize(
+    "kind", ["sixteen", "mixed", "id63", "epoch_ms", "epoch_ms_float", "epoch_ns", "epoch_ns_float"]
+)
+def test_ids_and_timestamps_are_never_altered_outside_card_keys(kind):  # OBS-03
+    rng = random.Random(f"numbers-{kind}")
+    altered = 0
+    for _ in range(50_000):
+        value = _samples(kind, rng)
+        text = json.dumps({"value": value})
+        if (
+            redact_obj(value) != value
+            or redact_obj({"value": value}) != {"value": value}
+            or redact_json_text(text) != text
+        ):
+            altered += 1
+    assert altered == 0

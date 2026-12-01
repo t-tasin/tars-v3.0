@@ -47,10 +47,11 @@ What each kind catches, and what it does not:
   secret         `sk-` plus 20+ key characters (at a word start), AWS access key ids,
                  `Authorization: Basic <base64>`, and the password of `scheme://user:pw@host`
                  (up to the last `@` of the authority).
-Not caught: a card written as a number in exponent notation (`4.1e15`), names, street
-addresses, any secret with no recognisable shape and no key name
-(`redact_obj` replaces the value of a mapping key named like a credential), and, in raw
-text, digit-based data glued to the letter of an escape sequence (`\\n415-555-0100`); text
+Not caught: a card number written as a bare JSON number outside a card-like field name, a
+card written as a number in exponent notation (`4.1e15`), names, street addresses, any
+secret with no recognisable shape and no key name (`redact_obj` replaces the value of a
+mapping key named like a credential), and, in raw text, digit-based data glued to the
+letter of an escape sequence (`\\n415-555-0100`); text
 that is JSON is parsed first, so that case is handled there.
 """
 
@@ -532,10 +533,12 @@ def redact_obj(obj: Any) -> Any:
     `*_token`, ...) is replaced whole, whatever its type; count-like keys such as
     `max_tokens` are left alone. Lists, tuples, sets, frozensets and mappings keep their
     type; bytes become redacted text; dataclasses and pydantic models become dicts; any
-    other object is converted with `str()` and redacted. `None` and bool pass
-    through. An integer, an integral `Decimal` or float (below 2**53), or a JSON number with
-    only zeros after the point becomes `[REDACTED:card]` when its digits pass the card rule
-    (under count keys too); all other numbers pass through. Depth is capped.
+    other object is converted with `str()` and redacted. `None`, bool and numbers pass
+    through, with one exception: under a card-like field name (`CARD_KEY_NAMES`, matched
+    on the key's words) an integer, an integral `Decimal` or float (below 2**53), or a JSON
+    number with only zeros after the point (also inside a list there) becomes
+    `[REDACTED:card]` when its digits pass the card rule. A bare number elsewhere is never
+    altered, whatever its digits. Depth is capped.
     """
     return _redact(obj, 0)
 
@@ -558,21 +561,53 @@ def _key(key: object, seen: set[object]) -> object:
     return unique
 
 
-def _redact(obj: Any, depth: int) -> Any:
-    """Never raises: a value that cannot be redacted becomes `[REDACTED:error]`."""
+def _redact(obj: Any, depth: int, card: bool = False) -> Any:
+    """Never raises: a value that cannot be redacted becomes `[REDACTED:error]`.
+
+    `card` is true for a value (or a list of values) under a card-like field name: only
+    there is a bare number checked against the card rule.
+    """
     try:
-        return _redact_value(obj, depth)
+        return _redact_value(obj, depth, card)
     except Exception:
         return "[REDACTED:error]"
+
+
+# Field names whose bare numbers are checked against the card rule. A key matches when its
+# words (split at `_`, `-`, `.`, spaces and lower-to-upper changes), taken from the end, join
+# to one of these; so `payment.card` and `cardNumber` match, while `panel`, `company`,
+# `card_type` and `discard_count` do not. Plurals (`cards`) are deliberately not listed.
+CARD_KEY_NAMES = frozenset(
+    {
+        "card",
+        "cardnumber",
+        "cardno",
+        "cardnum",
+        "pan",
+        "ccnumber",
+        "ccnum",
+        "creditcard",
+        "debitcard",
+        "paymentcard",
+        "accountnumber",
+        "acctnumber",
+    }
+)
+_KEY_WORD_BREAK = re.compile(r"[\s._-]+|(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _is_card_key(key: object) -> bool:
+    try:
+        words = [w.lower() for w in _KEY_WORD_BREAK.split(str(key)) if w]
+    except Exception:
+        return False
+    return any("".join(words[i:]) in CARD_KEY_NAMES for i in range(len(words)))
 
 
 def _mapping_value(key: object, value: Any, depth: int) -> Any:
     if _is_secret_key(key, value):
         return _SECRET
-    if _is_count_number(key, value):
-        # A real count is never card-sized, so only a card-like integer is redacted here.
-        return _CARD_MARK if _integer_card(value) else value
-    return _redact(value, depth + 1)
+    return _redact(value, depth + 1, _is_card_key(key))
 
 
 def _is_header_list(obj: list | tuple) -> bool:
@@ -589,10 +624,10 @@ def _redact_header(pair: list | tuple, depth: int) -> Any:
     return _redact(pair, depth)
 
 
-def _redact_value(obj: Any, depth: int) -> Any:
+def _redact_value(obj: Any, depth: int, card: bool) -> Any:
     if isinstance(obj, str):
         return redact_json_text(obj)
-    if _integer_card(obj):
+    if card and _integer_card(obj):
         return _CARD_MARK
     if obj is None or isinstance(obj, bool | int | float | Decimal | _Number):
         return obj
@@ -607,7 +642,7 @@ def _redact_value(obj: Any, depth: int) -> Any:
         if _is_header_list(obj):
             items = [_redact_header(item, depth + 1) for item in obj]
         else:
-            items = [_redact(item, depth + 1) for item in obj]
+            items = [_redact(item, depth + 1, card) for item in obj]
         return items if isinstance(obj, list) else tuple(items)
     if isinstance(obj, set | frozenset):
         items = [_redact(item, depth + 1) for item in obj]
