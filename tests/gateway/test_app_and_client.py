@@ -271,3 +271,16 @@ async def test_an_unknown_error_code_still_becomes_a_typed_gateway_error():
     with pytest.raises(gerr.GatewayError) as e:
         await GatewayClient("http://gateway.test", TOKEN, http=http).call(req())
     assert e.value.code == "something_new" and e.value.retryable is True
+
+
+async def test_a_reply_with_a_lone_surrogate_is_still_a_rendered_200(raw, fake):
+    fake.script = [result("ok \ud800 done")]
+    r = await raw.post("/v1/calls", json=BODY, headers=auth())
+    assert r.status_code == 200 and "ok" in r.json()["text"]
+
+
+async def test_an_output_that_parses_to_infinity_is_a_schema_failure_not_a_server_error(raw, fake):
+    fake.script = [result('{"a": 1e999}')] * 2
+    body = {**BODY, "output_schema": {"type": "object"}}
+    r = await raw.post("/v1/calls", json=body, headers=auth())
+    assert r.status_code == 422 and r.json()["error"]["code"] == "schema_validation_failed"
