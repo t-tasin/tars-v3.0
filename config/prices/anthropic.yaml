@@ -1,0 +1,19 @@
+# Model prices in US dollars per million tokens.
+version: anthropic-2026-11-30
+source_url: https://platform.claude.com/docs/en/about-claude/pricing
+retrieved_on: 2026-11-30
+verified_on: 2026-11-30
+# Batch requests pay this fraction of the input and output price (not of cache prices).
+batch_multiplier: 0.5
+models:
+  claude-haiku-5-5:
+    # prompt up to the threshold; a request over it pays the upper set for everything
+    base: {input: 0.10, output: 0.50, cache_write_5m: 0.125, cache_write_1h: 0.20, cache_read: 0.01}
+    tier_threshold_tokens: 100000
+    upper: {input: 0.50, output: 2.50, cache_write_5m: 0.625, cache_write_1h: 1.00, cache_read: 0.05}
+  claude-sonnet-5-5:
+    base: {input: 2, output: 10, cache_write_5m: 2.50, cache_write_1h: 4, cache_read: 0.10}
+  claude-opus-5-5:
+    base: {input: 4, output: 20, cache_write_5m: 5, cache_write_1h: 8, cache_read: 0.20}
+  claude-fable-5-2:
+    base: {input: 8, output: 40, cache_write_5m: 10, cache_write_1h: 16, cache_read: 0.20}

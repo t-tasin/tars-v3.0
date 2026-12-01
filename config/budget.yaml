@@ -1,0 +1,20 @@
+version: "2026-11-30.1"
+credit_usd: 100
+hard_stop_margin_usd: 3
+thresholds: [0.50, 0.75, 0.90]
+lines:
+  autopilot_live: 35
+  replay_evaluations: 30
+  experiments: 15
+  trader: 10
+  reserve: 10
+purpose_lines:
+  "autopilot.": autopilot_live
+  "trader.": trader
+  "eval.": replay_evaluations
+  "experiment.": experiments
+  "core.": experiments
+  "sandbox.passthrough": autopilot_live
+agent_caps:
+  autopilot: {per_run_usd: 2, per_day_usd: null}
+orphan_ttl_minutes: 15

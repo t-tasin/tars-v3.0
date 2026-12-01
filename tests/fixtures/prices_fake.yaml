@@ -1,0 +1,13 @@
+# Obviously fake round numbers; not real prices.
+version: fake-2031-01-01
+source_url: https://example.invalid/prices
+retrieved_on: 2031-01-01
+verified_on: 2031-01-01
+batch_multiplier: 0.5
+models:
+  fake-flat:
+    base: {input: 1.00, output: 2.00, cache_write_5m: 1.25, cache_write_1h: 2.00, cache_read: 0.10}
+  fake-tiered:
+    base: {input: 1.00, output: 2.00, cache_write_5m: 1.25, cache_write_1h: 2.00, cache_read: 0.10}
+    tier_threshold_tokens: 100000
+    upper: {input: 5.00, output: 10.00, cache_write_5m: 6.25, cache_write_1h: 10.00, cache_read: 0.50}

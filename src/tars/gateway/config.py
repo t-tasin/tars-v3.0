@@ -1,0 +1,351 @@
+"""Price table and model aliases: the data that turns token usage into money.
+
+Money is `Decimal` throughout. A cost is exact: nothing here rounds, because every price
+has few enough digits that the products are exact. Where an amount must be stored in a
+`NUMERIC(14,6)` column, `round_up_micro` rounds it up, so a stored bound is never below
+the true figure.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import ROUND_CEILING, Decimal, localcontext
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
+
+from tars.core.yamlio import load_yaml_file, to_money
+
+Tier = Literal["base", "upper"]
+InputRate = Literal["input", "cache_write_5m", "max_input_side"]
+
+_PRECISION = 60  # far more digits than any price times any token count needs
+_MICRO = Decimal("0.000001")
+
+
+class PriceTableError(Exception):
+    """A price file is malformed, or a request names something the table lacks."""
+
+
+class PriceTableIncomplete(PriceTableError):
+    """A model has a missing price, so it cannot be costed."""
+
+
+class AliasConfigError(Exception):
+    """The alias file is malformed or a referenced setting is missing."""
+
+
+class ServerToolNotAllowed(AliasConfigError):
+    """An alias asks for a provider-side tool or MCP server."""
+
+
+class AliasUnknown(KeyError):
+    """No alias of that name exists."""
+
+
+def round_up_micro(amount: Decimal) -> Decimal:
+    """Round up to six decimals (the database's NUMERIC(14,6)); never rounds down."""
+    return amount.quantize(_MICRO, rounding=ROUND_CEILING)
+
+
+def _per_mtok(tokens: int, price: Decimal) -> Decimal:
+    with localcontext() as ctx:
+        ctx.prec = _PRECISION
+        return (Decimal(tokens) * price).scaleb(-6)  # exact: dividing by 1,000,000
+
+
+@dataclass(frozen=True)
+class Usage:
+    input_tokens: int
+    output_tokens: int
+    cache_write_5m_tokens: int = 0
+    cache_write_1h_tokens: int = 0
+    cache_read_tokens: int = 0
+
+    @property
+    def prompt_tokens(self) -> int:
+        """Every input-side token; this count decides the price tier."""
+        return (
+            self.input_tokens
+            + self.cache_write_5m_tokens
+            + self.cache_write_1h_tokens
+            + self.cache_read_tokens
+        )
+
+
+@dataclass(frozen=True)
+class PriceSet:
+    input_per_mtok: Decimal
+    output_per_mtok: Decimal
+    cache_write_5m_per_mtok: Decimal
+    cache_write_1h_per_mtok: Decimal
+    cache_read_per_mtok: Decimal
+
+
+@dataclass(frozen=True)
+class ModelPrice:
+    """A model's prices. A set is None when any of its prices is null (incomplete)."""
+
+    base: PriceSet | None
+    tier_threshold_tokens: int | None = None
+    upper: PriceSet | None = None
+
+    @property
+    def is_complete(self) -> bool:
+        return self.base is not None and (
+            self.tier_threshold_tokens is None or self.upper is not None
+        )
+
+    def price_set_for(self, prompt_tokens: int) -> tuple[Tier, PriceSet]:
+        """The one set that prices a whole request: upper only when over the threshold."""
+        if not self.is_complete:
+            raise PriceTableIncomplete("model has a missing price")
+        assert self.base is not None
+        if (
+            self.tier_threshold_tokens is not None
+            and self.upper is not None
+            and prompt_tokens > self.tier_threshold_tokens
+        ):
+            return "upper", self.upper
+        return "base", self.base
+
+
+def _money(value: object) -> Decimal:
+    try:
+        return to_money(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(str(exc)) from None
+
+
+Price = Annotated[Decimal | None, BeforeValidator(lambda v: None if v is None else _money(v))]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class _RawSet(_Strict):
+    input: Price
+    output: Price
+    cache_write_5m: Price
+    cache_write_1h: Price
+    cache_read: Price
+
+    def build(self) -> PriceSet | None:
+        values = list(self.model_dump().values())
+        if any(v is None for v in values):
+            return None
+        if any(v < 0 for v in values):
+            raise ValueError("a price must not be negative")
+        return PriceSet(*values)
+
+
+class _RawModel(_Strict):
+    base: _RawSet
+    tier_threshold_tokens: Annotated[int, Field(gt=0, strict=True)] | None = None
+    upper: _RawSet | None = None
+
+
+class _RawTable(_Strict):
+    version: str
+    source_url: str
+    retrieved_on: date
+    verified_on: date
+    batch_multiplier: Annotated[Decimal, BeforeValidator(_money)]
+    models: dict[str, _RawModel]
+
+
+@dataclass(frozen=True)
+class PriceTable:
+    version: str
+    source_url: str
+    retrieved_on: date
+    verified_on: date
+    batch_multiplier: Decimal
+    models: dict[str, ModelPrice] = field(default_factory=dict)
+
+    @classmethod
+    def from_document(cls, doc: Mapping[str, Any]) -> PriceTable:
+        try:
+            raw = _RawTable.model_validate(dict(doc))
+            if not 0 < raw.batch_multiplier <= 1:
+                raise ValueError("batch_multiplier must be above 0 and at most 1")
+            models: dict[str, ModelPrice] = {}
+            for name, m in raw.models.items():
+                if (m.tier_threshold_tokens is None) != (m.upper is None):
+                    raise ValueError(f"{name}: a tier needs both a threshold and an upper set")
+                models[name] = ModelPrice(
+                    base=m.base.build(),
+                    tier_threshold_tokens=m.tier_threshold_tokens,
+                    upper=m.upper.build() if m.upper else None,
+                )
+        except (ValidationError, ValueError) as exc:
+            raise PriceTableError(f"invalid price table: {exc}") from None
+        return cls(
+            raw.version,
+            raw.source_url,
+            raw.retrieved_on,
+            raw.verified_on,
+            raw.batch_multiplier,
+            models,
+        )
+
+    def _model(self, model: str) -> ModelPrice:
+        try:
+            price = self.models[model]
+        except KeyError:
+            raise PriceTableError(f"no prices for model {model!r}") from None
+        if not price.is_complete:
+            raise PriceTableIncomplete(f"prices for {model!r} are incomplete")
+        return price
+
+    def is_complete(self, model: str) -> bool:
+        return model in self.models and self.models[model].is_complete
+
+    def cost(self, model: str, usage: Usage, *, batch: bool) -> tuple[Decimal, Tier]:
+        """Exact cost of one request and the tier that priced it; no rounding."""
+        tier, p = self._model(model).price_set_for(usage.prompt_tokens)
+        mult = self.batch_multiplier if batch else Decimal(1)
+        total = (
+            _per_mtok(usage.input_tokens, p.input_per_mtok) * mult
+            + _per_mtok(usage.output_tokens, p.output_per_mtok) * mult
+            + _per_mtok(usage.cache_write_5m_tokens, p.cache_write_5m_per_mtok)
+            + _per_mtok(usage.cache_write_1h_tokens, p.cache_write_1h_per_mtok)
+            + _per_mtok(usage.cache_read_tokens, p.cache_read_per_mtok)
+        )
+        return total, tier
+
+    def worst_case(
+        self,
+        model: str,
+        input_bytes: int,
+        max_tokens: int,
+        *,
+        batch: bool,
+        input_rate: InputRate,
+        tier: Tier,
+    ) -> Decimal:
+        """Upper bound on a request's cost: every input byte is a token at the chosen rate.
+
+        The caller decides the tier. Unrounded, so the bound is exact.
+        """
+        price = self._model(model)
+        if tier == "upper":
+            if price.upper is None:
+                raise PriceTableError(f"{model!r} has no upper tier")
+            p = price.upper
+        else:
+            assert price.base is not None
+            p = price.base
+        mult = self.batch_multiplier if batch else Decimal(1)
+        rates = {
+            "input": p.input_per_mtok * mult,
+            "cache_write_5m": p.cache_write_5m_per_mtok,
+        }
+        if input_rate == "max_input_side":
+            rate = max(
+                p.input_per_mtok * mult,
+                p.cache_write_5m_per_mtok,
+                p.cache_write_1h_per_mtok,
+                p.cache_read_per_mtok,
+            )
+        else:
+            rate = rates[input_rate]
+        return _per_mtok(input_bytes, rate) + _per_mtok(max_tokens, p.output_per_mtok * mult)
+
+
+def load_price_table(path: Path) -> PriceTable:
+    try:
+        doc = load_yaml_file(path)
+    except Exception as exc:  # unreadable file, bad YAML or a non-finite number
+        raise PriceTableError(f"cannot read {path.name}: {type(exc).__name__}") from None
+    if not isinstance(doc, dict):
+        raise PriceTableError("a price file must be a mapping")
+    return PriceTable.from_document(doc)
+
+
+# ---------------------------------------------------------------- aliases
+
+_FORBIDDEN_PARAMS = ("tools", "mcp_servers")
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+@dataclass(frozen=True)
+class AliasTarget:
+    alias: str
+    provider: Literal["anthropic", "llamacpp", "fake"]
+    model: str
+    base_url: str | None
+    enabled: bool
+    paid: bool
+    passthrough_allowed: bool
+    params: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class AliasTable:
+    version: str
+    targets: dict[str, AliasTarget]
+
+    def resolve(self, alias: str) -> AliasTarget:
+        try:
+            return self.targets[alias]
+        except KeyError:
+            raise AliasUnknown(alias) from None
+
+
+class _RawAlias(_Strict):
+    provider: Literal["anthropic", "llamacpp", "fake"]
+    model: str
+    base_url: str | None = None
+    enabled: bool = True
+    paid: bool = False
+    passthrough_allowed: bool = False
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class _RawAliases(_Strict):
+    version: str
+    aliases: dict[str, _RawAlias]
+
+
+def _substitute(value: str | None, env: Mapping[str, str]) -> str | None:
+    if value is None:
+        return None
+
+    def repl(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if not env.get(name):
+            raise AliasConfigError(f"setting {name} is not set")
+        return env[name]
+
+    return _ENV_REF.sub(repl, value)
+
+
+def load_alias_table(path: Path, env: Mapping[str, str] | None = None) -> AliasTable:
+    """Load aliases, filling `${NAME}` references from env (default: the process environment).
+
+    A disabled alias keeps its references unresolved, so it needs no settings.
+    """
+    env = os.environ if env is None else env
+    try:
+        raw = _RawAliases.model_validate(load_yaml_file(path))
+    except (ValidationError, ValueError) as exc:
+        raise AliasConfigError(f"invalid alias file: {exc}") from None
+    targets: dict[str, AliasTarget] = {}
+    for name, a in raw.aliases.items():
+        if any(key in a.params for key in _FORBIDDEN_PARAMS):
+            raise ServerToolNotAllowed(f"alias {name!r} asks for a server tool")
+        model, base_url = a.model, a.base_url
+        if a.enabled:
+            model = _substitute(model, env) or model
+            base_url = _substitute(base_url, env)
+        targets[name] = AliasTarget(
+            name, a.provider, model, base_url, a.enabled, a.paid, a.passthrough_allowed, a.params
+        )
+    return AliasTable(raw.version, targets)
