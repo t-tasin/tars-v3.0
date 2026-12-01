@@ -1,0 +1,324 @@
+"""Reconciliation of the ledger against the provider's daily figures."""
+
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+from tars.creditmon.reconcile import reconcile_window
+from tars.ledger.spend import cycle_spend
+from tests.creditmon.conftest import (
+    HAIKU,
+    SONNET,
+    WS,
+    D,
+    alert_kinds,
+    alerts,
+    end_of,
+    last_alert,
+    last_alert_kind,
+    ledger_usd,
+    reconciliation,
+    settled_now,
+)
+from tests.db.helpers import execute
+from tests.ledger.helpers import FIRST_START, count
+
+
+async def test_reconciliation_row_per_model_per_day(db, migrator, fake_source, bus):  # COST-07
+    fake_source.report(model=HAIKU, provider_usd="1.00")
+    fake_source.report(model=SONNET, provider_usd="2.00")
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    await ledger_usd(migrator, D, SONNET, "2.00")
+    rows = await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert {(r.day, r.model) for r in rows if r.day == D} == {(D, HAIKU), (D, SONNET)}
+    assert await count(db, "usage_reconciliations") == 2
+    haiku = await reconciliation(db, D, HAIKU)
+    assert haiku[0] == Decimal("1.00") and haiku[1] == Decimal("1.00") and haiku[2] == 0
+
+
+async def test_window_is_the_seven_whole_days_before_today(db, fake_source, bus):
+    now = datetime(2031, 3, 20, 5, tzinfo=UTC)
+    await reconcile_window(db, fake_source, now, bus, tars_workspace_id=WS)
+    assert fake_source.reads == [(date(2031, 3, 13), date(2031, 3, 20))]
+    await reconcile_window(db, fake_source, now, bus, tars_workspace_id=WS, days_back=3)
+    assert fake_source.reads[-1] == (date(2031, 3, 17), date(2031, 3, 20))
+
+
+async def test_within_two_percent_no_alert(db, migrator, fake_source, bus):  # COST-08
+    fake_source.report(provider_usd="1.019")
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await alerts(db) == []
+    row = await reconciliation(db, D, HAIKU)
+    assert row[4] is True and row[6] is False and row[3] < Decimal("0.02")
+
+
+async def test_planted_gap_raises_alert(db, migrator, fake_source, bus):  # COST-08
+    fake_source.report(provider_usd="1.03")
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    kind, payload = await last_alert(db)
+    assert kind == "reconciliation_gap"
+    assert payload["day"] == "2031-03-10" and payload["model"] == HAIKU
+    assert payload["provider_usd"] == "1.030000" and payload["ledger_usd"] == "1.000000"
+    assert await count(db, "notifications", kind="reconciliation_gap") == 0
+    assert (await reconciliation(db, D, HAIKU))[6] is True
+
+
+async def test_the_same_gap_is_not_alerted_twice(db, migrator, fake_source, bus):
+    fake_source.report(provider_usd="1.03")
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    for _ in range(3):
+        await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await alert_kinds(db) == ["reconciliation_gap"]
+
+
+async def test_the_exact_tolerance_is_not_a_gap(db, migrator, fake_source, bus):
+    fake_source.report(provider_usd="1.00")
+    await ledger_usd(migrator, D, HAIKU, "0.98")  # 0.02 / 1.00 is exactly 2%
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await alerts(db) == []
+
+
+async def test_a_ledger_above_the_provider_is_judged_the_same_way(db, migrator, fake_source, bus):
+    fake_source.report(provider_usd="1.00")
+    await ledger_usd(migrator, D, HAIKU, "1.50")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await last_alert_kind(db) == "reconciliation_gap"
+    assert (await reconciliation(db, D, HAIKU))[2] == Decimal("-0.50")
+
+
+async def test_ledger_spend_the_provider_never_reports_is_a_gap(db, migrator, fake_source, bus):
+    await ledger_usd(migrator, D, HAIKU, "0.50")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    row = await reconciliation(db, D, HAIKU)
+    assert (
+        row[1] == 0 and row[3] == Decimal("1") and await last_alert_kind(db) == "reconciliation_gap"
+    )
+
+
+async def test_both_zero_is_ratio_zero(db, migrator, fake_source, bus):
+    fake_source.report(provider_usd="0")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert (await reconciliation(db, D, HAIKU))[3] == 0 and await alerts(db) == []
+
+
+async def test_local_calls_are_not_ledger_spend(db, migrator, fake_source, bus):
+    await execute(
+        migrator,
+        "INSERT INTO llm_calls(purpose, provider, model, usd, price_version, trace_id, status,"
+        " created_at) VALUES ('core.t', 'local', 'qwen', 0, 'local', repeat('0', 32), 'ok',"
+        " :t)",
+        t=datetime(2031, 3, 10, 12, tzinfo=UTC),
+    )
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await count(db, "usage_reconciliations") == 0
+
+
+async def test_ledger_day_is_the_utc_day(db, migrator, fake_source, bus):
+    await execute(
+        migrator,
+        "INSERT INTO llm_calls(purpose, provider, model, usd, price_version, trace_id, status,"
+        " created_at) VALUES ('core.t', 'anthropic', :m, 1, 'p', repeat('0', 32), 'ok', :t)",
+        m=HAIKU,
+        t=datetime(2031, 3, 10, 23, 59, 59, tzinfo=UTC),
+    )
+    fake_source.report(provider_usd="1.00")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert (await reconciliation(db, D, HAIKU))[0] == Decimal("1")
+    assert await alerts(db) == []
+
+
+async def test_unrefreshed_day_is_not_reconciled_and_raises_no_alert(db, fake_source, bus):
+    fake_source.report(provider_usd="1.50", data_refreshed_at=end_of(D) - timedelta(hours=3))
+    rows = await reconcile_window(
+        db, fake_source, end_of(D) + timedelta(hours=60), bus, tars_workspace_id=WS
+    )
+    row = next(r for r in rows if r.day == D)
+    assert not row.settled and await alerts(db) == []
+    assert (await reconciliation(db, D, HAIKU))[4] is False
+
+
+async def test_recent_day_not_settled_before_minimum_age(db, fake_source, bus):
+    fake_source.report(provider_usd="1.50", data_refreshed_at=end_of(D) + timedelta(hours=1))
+    rows = await reconcile_window(
+        db, fake_source, end_of(D) + timedelta(hours=30), bus, tars_workspace_id=WS
+    )
+    assert not next(r for r in rows if r.day == D).settled and await alerts(db) == []
+
+
+async def test_settle_after_is_configurable(db, fake_source, bus):
+    fake_source.report(provider_usd="1.50")
+    rows = await reconcile_window(
+        db,
+        fake_source,
+        end_of(D) + timedelta(hours=6),
+        bus,
+        tars_workspace_id=WS,
+        settle_after=timedelta(hours=5),
+    )
+    assert next(r for r in rows if r.day == D).settled
+    assert await last_alert_kind(db) == "reconciliation_gap"
+
+
+async def test_a_day_becomes_judged_once_it_settles(db, fake_source, bus):
+    fake_source.report(provider_usd="1.50", data_refreshed_at=end_of(D) - timedelta(hours=3))
+    await reconcile_window(
+        db, fake_source, end_of(D) + timedelta(hours=60), bus, tars_workspace_id=WS
+    )
+    assert await alerts(db) == []
+    fake_source.data_refreshed_at = end_of(D) + timedelta(hours=8)
+    await reconcile_window(
+        db, fake_source, end_of(D) + timedelta(hours=61), bus, tars_workspace_id=WS
+    )
+    assert await last_alert_kind(db) == "reconciliation_gap"
+
+
+async def test_figure_for_day_changes_on_later_read(db, migrator, fake_source, bus, clock):
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    fake_source.report(provider_usd="1.00")
+    first = settled_now(D)
+    await reconcile_window(db, fake_source, first, bus, tars_workspace_id=WS)
+    assert await alerts(db) == []
+    fake_source.report(provider_usd="1.10")
+    await reconcile_window(db, fake_source, first + timedelta(hours=6), bus, tars_workspace_id=WS)
+    row = await reconciliation(db, D, HAIKU)
+    assert row[1] == Decimal("1.10") and row[5] == 1
+    assert await last_alert_kind(db) == "reconciliation_gap"
+    # reading the same figure again changes nothing and does not alert again
+    await reconcile_window(db, fake_source, first + timedelta(hours=12), bus, tars_workspace_id=WS)
+    assert (await reconciliation(db, D, HAIKU))[5] == 1 and len(await alerts(db)) == 1
+
+
+async def test_a_further_revision_is_judged_and_alerted_again(db, migrator, fake_source, bus):
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    now = settled_now(D)
+    for figure in ("1.00", "1.10", "1.20"):
+        fake_source.report(provider_usd=figure)
+        await reconcile_window(db, fake_source, now, bus, tars_workspace_id=WS)
+        now += timedelta(hours=6)
+    assert await alert_kinds(db) == ["reconciliation_gap", "reconciliation_gap"]
+    assert (await reconciliation(db, D, HAIKU))[5] == 2
+
+
+async def test_a_revision_back_inside_tolerance_clears_the_flag(db, migrator, fake_source, bus):
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    now = settled_now(D)
+    for figure in ("1.10", "1.00"):
+        fake_source.report(provider_usd=figure)
+        await reconcile_window(db, fake_source, now, bus, tars_workspace_id=WS)
+        now += timedelta(hours=6)
+    assert (await reconciliation(db, D, HAIKU))[6] is False
+    assert len(await alerts(db)) == 1
+
+
+async def test_the_provider_dropping_a_figure_to_nothing_is_a_revision(
+    db, migrator, fake_source, bus
+):
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    fake_source.report(provider_usd="1.00")
+    now = settled_now(D)
+    await reconcile_window(db, fake_source, now, bus, tars_workspace_id=WS)
+    fake_source.rows.clear()
+    await reconcile_window(db, fake_source, now + timedelta(hours=6), bus, tars_workspace_id=WS)
+    row = await reconciliation(db, D, HAIKU)
+    assert row[1] == 0 and row[5] == 1 and await last_alert_kind(db) == "reconciliation_gap"
+
+
+async def test_ledger_changes_are_tracked_without_counting_as_revisions(
+    db, migrator, fake_source, bus
+):
+    fake_source.report(provider_usd="1.00")
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    now = settled_now(D)
+    await reconcile_window(db, fake_source, now, bus, tars_workspace_id=WS)
+    await ledger_usd(migrator, D, HAIKU, "0.50")
+    await reconcile_window(db, fake_source, now + timedelta(hours=6), bus, tars_workspace_id=WS)
+    row = await reconciliation(db, D, HAIKU)
+    assert (
+        row[0] == Decimal("1.50")
+        and row[5] == 0
+        and await last_alert_kind(db) == "reconciliation_gap"
+    )
+
+
+async def test_provider_spend_with_no_ledger_rows_alerts(db, fake_source, bus):  # SEC-13
+    fake_source.report(model=SONNET, provider_usd="0.05")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await last_alert_kind(db) == "reconciliation_gap"
+    assert (await reconciliation(db, D, SONNET))[3] == Decimal("1")
+
+
+async def test_spend_in_another_workspace_alerts(db, fake_source, bus):  # SEC-13
+    fake_source.report(workspace_id="wrkspc_TEST_other", provider_usd="0.05")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    kind, payload = await last_alert(db)
+    assert kind == "spend_outside_tars_workspace"
+    assert payload["workspace_id"] == "wrkspc_TEST_other" and payload["usd"] == "0.050000"
+    row = await reconciliation(db, D, HAIKU, "wrkspc_TEST_other")
+    assert row[0] == 0 and row[1] == Decimal("0.05")
+
+
+async def test_outside_spend_is_alerted_once_per_figure(db, fake_source, bus):
+    fake_source.report(workspace_id="wrkspc_TEST_other", provider_usd="0.05")
+    now = settled_now(D)
+    await reconcile_window(db, fake_source, now, bus, tars_workspace_id=WS)
+    await reconcile_window(db, fake_source, now + timedelta(hours=6), bus, tars_workspace_id=WS)
+    assert await alert_kinds(db) == ["spend_outside_tars_workspace"]
+    fake_source.report(workspace_id="wrkspc_TEST_other", provider_usd="0.09")
+    await reconcile_window(db, fake_source, now + timedelta(hours=12), bus, tars_workspace_id=WS)
+    assert await alert_kinds(db) == ["spend_outside_tars_workspace"] * 2
+
+
+async def test_zero_outside_spend_is_not_an_alert(db, fake_source, bus):
+    fake_source.report(workspace_id="wrkspc_TEST_other", provider_usd="0")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await alerts(db) == []
+
+
+async def test_higher_provider_figure_governs_spend_even_when_unsettled(  # COST-08
+    db, migrator, seeded, fake_source, bus
+):
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    await execute(
+        migrator,
+        "INSERT INTO budget_reservations(id, line, reserved_usd, settled_usd, state, cycle_start,"
+        " agent, created_at, settled_at) VALUES (gen_random_uuid(), 'agents', 1, 1, 'settled',"
+        " :s, 'triage', :t, :t)",
+        s=FIRST_START,
+        t=datetime(2031, 3, 10, 12, tzinfo=UTC),
+    )
+    fake_source.report(provider_usd="5.00", data_refreshed_at=end_of(D) - timedelta(hours=3))
+    rows = await reconcile_window(
+        db, fake_source, end_of(D) + timedelta(hours=2), bus, tars_workspace_id=WS
+    )
+    assert not next(r for r in rows if r.day == D).settled
+    assert (await cycle_spend(db, FIRST_START)).effective_usd == Decimal("5.00")
+    fake_source.report(provider_usd="0.50")  # a lower provider figure never lowers the spend
+    await reconcile_window(
+        db, fake_source, end_of(D) + timedelta(hours=3), bus, tars_workspace_id=WS
+    )
+    assert (await cycle_spend(db, FIRST_START)).effective_usd == Decimal("1.00")
+
+
+async def test_a_failing_source_raises_and_changes_nothing(db, fake_source, bus):
+    class Broken:
+        async def daily_costs(self, start, end_exclusive):
+            raise RuntimeError("provider down")
+
+    try:
+        await reconcile_window(db, Broken(), settled_now(D), bus, tars_workspace_id=WS)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected the failure to propagate")
+    assert await count(db, "usage_reconciliations") == 0 and await alerts(db) == []
+
+
+async def test_alert_is_recorded_when_redis_is_down(db, migrator, fake_source, bus_with_dead_redis):
+    """The alert is recorded in the events table even when Redis is down."""
+    fake_source.report(provider_usd="1.50")
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    await reconcile_window(
+        db, fake_source, settled_now(D), bus_with_dead_redis, tars_workspace_id=WS
+    )
+    assert await alert_kinds(db) == ["reconciliation_gap"]
