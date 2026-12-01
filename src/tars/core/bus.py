@@ -25,6 +25,7 @@ from tars.core.db import Database
 from tars.core.events import Event
 from tars.core.logging import get_logger
 from tars.core.models import EventRow
+from tars.core.redaction import redact_obj
 
 log = get_logger(__name__)
 
@@ -55,7 +56,7 @@ class EventBus:
                 v=event.v,
                 type=event.type,
                 source=event.source,
-                payload=event.payload,
+                payload=redact_obj(event.payload),
                 run_id=event.run_id,
                 trace_id=event.trace_id,
                 created_at=event.created_at,

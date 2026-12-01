@@ -15,7 +15,7 @@ from uuid import UUID
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer
 
 from tars.core.errors import describe_error
-from tars.core.redaction import redact_obj, redact_text
+from tars.core.redaction import redact_json_text, redact_obj, redact_text
 
 Operation = Literal["chat", "embeddings", "rerank"]
 
@@ -82,12 +82,13 @@ def set_usage(
 
 
 def _dump(value: Any) -> str:
-    return json.dumps(value, default=str, ensure_ascii=False)
+    """Redact the structure, serialise it, then redact the serialised string too."""
+    return redact_json_text(json.dumps(redact_obj(value), default=str, ensure_ascii=False))
 
 
 def record_prompt(span: Span, messages: list[dict]) -> None:
     """Attach the prompt messages, redacted, as a JSON string."""
-    span.set_attribute("gen_ai.input.messages", _dump(redact_obj(messages)))
+    span.set_attribute("gen_ai.input.messages", _dump(messages))
 
 
 def record_completion(span: Span, text: str) -> None:
