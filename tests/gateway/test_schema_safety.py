@@ -337,7 +337,7 @@ def test_data_keywords_at_their_caps_are_accepted_and_weigh_into_the_estimate():
         "required": [f"r{i}" for i in range(200)],
     }
     plain = {"type": "object", "properties": {"a": {}, "b": {}}}
-    assert build_validator(schema).nodes == build_validator(plain).nodes + 100 + 1
+    assert build_validator(schema).nodes == build_validator(plain).nodes + 100 + 1 + 200
 
 
 def test_a_schema_with_every_data_cap_met_applies_to_an_output_at_its_cap_quickly():
@@ -359,3 +359,25 @@ def test_a_schema_with_every_data_cap_met_applies_to_an_output_at_its_cap_quickl
     assert (data is not None) != bool(errors)
     big = json.dumps({"a": list(range(100_000))})
     assert check_output(validator, big, 128_000) == (None, ["output is too large for the schema"])
+
+
+def test_the_weight_of_each_allow_listed_keyword():
+    """One unit per subschema (so `properties`, `prefixItems`, `allOf`, `anyOf`, `oneOf`,
+    `items` and the rest count by their children), plus one per `enum` entry, one per
+    `const` and one per `required` name; plain keywords add nothing."""
+    assert build_validator({"type": "string", "minLength": 1, "title": "t"}).nodes == 1
+    assert build_validator({"enum": [1, 2, 3]}).nodes == 1 + 3
+    assert build_validator({"const": 1}).nodes == 1 + 1
+    assert build_validator({"required": ["a", "b"]}).nodes == 1 + 2
+    assert build_validator({"properties": {"a": {}, "b": {}}}).nodes == 1 + 2
+    assert build_validator({"anyOf": [{}, {}, {}]}).nodes == 1 + 3
+    assert build_validator({"prefixItems": [{}, {}], "items": {}}).nodes == 1 + 2 + 1
+
+
+def test_a_schema_whose_weight_is_mostly_required_names_is_refused_past_the_work_limit():
+    schema = {"type": "object", "required": [f"r{i}" for i in range(200)]}
+    validator = build_validator(schema)
+    assert validator.nodes == 201
+    values = MAX_VALIDATION_WORK // validator.nodes + 1
+    out = json.dumps({f"k{i}": i for i in range(values)})
+    assert check_output(validator, out, 128_000) == (None, ["output is too large for the schema"])

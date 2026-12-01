@@ -87,8 +87,10 @@ def _data_weight(key: str, value: Any) -> int:
     if key == "const":
         _check_data_size(value)
         return 1
-    if key == "required" and isinstance(value, list) and len(value) > MAX_REQUIRED_NAMES:
-        raise InvalidRequest("schema_required_too_long")
+    if key == "required" and isinstance(value, list):
+        if len(value) > MAX_REQUIRED_NAMES:
+            raise InvalidRequest("schema_required_too_long")
+        return len(value)  # each name is looked up in the instance
     return 0
 
 
