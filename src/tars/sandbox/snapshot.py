@@ -11,6 +11,8 @@ import hashlib
 import os
 import secrets
 import stat
+import time
+import unicodedata
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,7 @@ from pathlib import Path
 import pathspec
 
 # Limits on what the host reads back. Each one that is exceeded fails the attempt's result.
+MAX_ENTRIES = 500_000  # every directory entry of every kind, ignored or not, skipped or not
 MAX_FILES = 200_000
 MAX_DIRS = 50_000
 MAX_DEPTH = 100
@@ -25,10 +28,21 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_IGNORE_FILE_BYTES = 1024 * 1024
 MAX_INDEX_BYTES = 64 * 1024 * 1024
+MAX_SKIPPED = 1000  # skipped paths kept in the result; the rest are only counted
+SNAPSHOT_TIMEOUT_S = 120.0  # wall clock for one whole snapshot
 
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 GIT_NAMES = {".git", "git~1"}
+# Characters that HFS+ and APFS ignore when comparing names, besides the "format" characters
+# (Unicode category Cf) that cover the zero-width ones and the byte order mark.
+HFS_IGNORABLE = frozenset(
+    "\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u206a\u206b\u206c\u206d\u206e\u206f\ufeff"
+)
+
+
+class _Unlistable(Exception):
+    """An entry of a directory cannot be examined: the directory is reported as unlistable."""
 
 
 class SandboxWorkDirError(Exception):
@@ -80,6 +94,21 @@ class IgnoreRules:
             if verdict is not None:
                 return verdict
         return False
+
+
+def is_git_like(name: str) -> bool:
+    """Whether a file system could treat this name as git's own directory.
+
+    One rule for the whole module: the name is folded the way case-insensitive, normalising and
+    Windows-style file systems fold it (ignorable and zero-width characters removed, Unicode
+    compatibility and case folding, an NTFS stream suffix after `:` dropped, trailing dots and
+    spaces dropped) and then compared with `.git` and the short name `git~1`. A name for which
+    this is true is never stored, never entered and never put in the patch; it is reported.
+    """
+    folded = "".join(c for c in name if c not in HFS_IGNORABLE and unicodedata.category(c) != "Cf")
+    folded = unicodedata.normalize("NFKC", folded).casefold()
+    folded = folded.split(":", 1)[0].rstrip(" .")
+    return folded in GIT_NAMES
 
 
 def write_object(objects: Path, kind: bytes, data: bytes) -> bytes:
@@ -175,7 +204,14 @@ def read_tracked_paths(root: Path) -> set[str]:
 
 
 def snapshot(
-    root: Path, objects: Path, ignore: IgnoreRules, *, learn: bool
+    root: Path,
+    objects: Path,
+    ignore: IgnoreRules,
+    *,
+    learn: bool,
+    max_entries: int | None = None,
+    max_skipped: int | None = None,
+    deadline_s: float | None = None,
 ) -> tuple[bytes, list[SkippedPath]]:
     """Write the work directory as a git tree into `objects` and return its raw id.
 
@@ -183,14 +219,29 @@ def snapshot(
     the rules already in `ignore` apply (after the attempt). Regular files are stored by
     content (executable if any execute bit is set), symbolic links by their target text (never
     followed), everything else is skipped: devices, pipes and sockets, directories and files
-    the host cannot open, nested repositories (a directory holding an entry named `.git`), the
-    top-level `.git`, and paths the baseline ignored.
+    the host cannot open, paths the baseline ignored, and every entry whose name `is_git_like`.
+
+    A directory that holds a git-like entry is a nested repository and is left out whole, unless
+    the baseline index tracked files inside it: then only the git-like entry itself is left out
+    and its tracked siblings stay, so a planted marker cannot make tracked files look deleted.
+
+    Bounds. Every entry of every directory (any kind, ignored or not) counts against one cap,
+    `max_entries`, checked while the directory is listed; the listing is read lazily and never
+    held in full. `max_skipped` bounds the skipped list (the first ones are kept and the rest
+    are counted in a last item). `deadline_s` bounds the wall clock of the whole call, checked
+    inside the walk. A cap or the deadline raises `SandboxWorkDirError`; there is no partial
+    result. The three default to the module constants, read when called.
     """
+    entry_cap = MAX_ENTRIES if max_entries is None else max_entries
+    skip_cap = MAX_SKIPPED if max_skipped is None else max_skipped
+    deadline = time.monotonic() + (SNAPSHOT_TIMEOUT_S if deadline_s is None else deadline_s)
     skipped: list[SkippedPath] = []
-    counts = {"files": 0, "dirs": 0, "bytes": 0}
+    counts = {"files": 0, "dirs": 0, "bytes": 0, "entries": 0, "skips": 0}
 
     def skip(path: str, reason: str) -> None:
-        skipped.append(SkippedPath(path, reason))
+        counts["skips"] += 1
+        if len(skipped) < skip_cap:
+            skipped.append(SkippedPath(path, reason))
 
     def store_file(dfd: int, name: str, path: str, size: int) -> tuple[bytes, int] | None:
         if size > MAX_FILE_BYTES:
@@ -222,75 +273,104 @@ def snapshot(
         mode = 0o100755 if st.st_mode & 0o111 else 0o100644
         return write_object(objects, b"blob", b"".join(chunks)), mode
 
+    def learn_ignore_file(dfd: int, rel: str) -> None:
+        try:
+            st = os.stat(".gitignore", dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            return
+        if not stat.S_ISREG(st.st_mode):
+            return
+        data = _read_small(dfd, ".gitignore", MAX_IGNORE_FILE_BYTES)
+        if data is None:
+            skip(f"{rel}/.gitignore".lstrip("/"), "ignore file unreadable or too large")
+        else:
+            ignore.learn(rel, data)
+
     def walk(dfd: int, rel: str, depth: int) -> bytes | None:
         if depth > MAX_DEPTH:
             raise SandboxWorkDirError("work directory is nested too deeply")
         counts["dirs"] += 1
         if counts["dirs"] > MAX_DIRS:
             raise SandboxWorkDirError("work directory holds too many directories")
+        if learn:
+            learn_ignore_file(dfd, rel)
+        tracked_here = rel in ignore.tracked_dirs
+        skipped_before = (len(skipped), counts["skips"])
+        tree: list[tuple[bytes, bytes, bytes]] = []  # (sort key, mode, name+sha)
         try:
             with os.scandir(dfd) as it:
-                entries = sorted(it, key=lambda e: e.name)
-            stats = {e.name: e.stat(follow_symlinks=False) for e in entries}
-        except OSError as e:
-            skip(rel, f"cannot list ({os.strerror(e.errno or 0)})")
+                while (entry := next(it, None)) is not None:
+                    counts["entries"] += 1
+                    if counts["entries"] > entry_cap:
+                        raise SandboxWorkDirError("work directory holds too many entries")
+                    if time.monotonic() >= deadline:
+                        raise SandboxWorkDirError("reading the work directory took too much time")
+                    name = entry.name
+                    path = f"{rel}/{name}" if rel else name
+                    if is_git_like(name):
+                        if rel and not tracked_here:
+                            # a nested repository: leave the whole directory out
+                            del skipped[skipped_before[0] :]
+                            counts["skips"] = skipped_before[1]
+                            skip(rel, "nested repository")
+                            return None
+                        if rel or name != ".git":  # the top-level `.git` is the caller's own
+                            skip(path, "name that git treats as its own directory")
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as e:
+                        raise _Unlistable(e) from e
+                    item = read_entry(dfd, st, name, path, depth)
+                    if item is not None:
+                        tree.append(item)
+        except (OSError, _Unlistable) as e:
+            cause = e.args[0] if isinstance(e, _Unlistable) else e
+            skip(rel, f"cannot list ({os.strerror(cause.errno or 0)})")
             return None
-        if rel and any(e.name.lower() in GIT_NAMES for e in entries):
-            skip(rel, "nested repository")
-            return None
-        if learn and ".gitignore" in stats and stat.S_ISREG(stats[".gitignore"].st_mode):
-            data = _read_small(dfd, ".gitignore", MAX_IGNORE_FILE_BYTES)
-            if data is None:
-                skip(f"{rel}/.gitignore".lstrip("/"), "ignore file unreadable or too large")
-            else:
-                ignore.learn(rel, data)
-        tree: list[tuple[bytes, bytes, bytes]] = []  # (sort key, mode, name+sha)
-        for entry in entries:
-            name = entry.name
-            if name.lower() in GIT_NAMES:
-                continue
-            path = f"{rel}/{name}" if rel else name
-            st = stats[name]
-            raw = os.fsencode(name)
-            if stat.S_ISDIR(st.st_mode):
-                if ignore.ignored(path, True):
-                    continue
-                try:
-                    child = os.open(name, DIR_FLAGS, dir_fd=dfd)
-                except OSError as e:
-                    skip(path, f"cannot open ({os.strerror(e.errno or 0)})")
-                    continue
-                try:
-                    sub = walk(child, path, depth + 1)
-                finally:
-                    os.close(child)
-                if sub is not None:
-                    tree.append((raw + b"/", b"40000", raw + b"\0" + sub))
-                continue
-            if ignore.ignored(path, False):
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    target = os.fsencode(os.readlink(name, dir_fd=dfd))
-                except OSError:
-                    skip(path, "cannot read link")
-                    continue
-                kind: tuple[bytes, int] | None = (write_object(objects, b"blob", target), 0o120000)
-            elif stat.S_ISREG(st.st_mode):
-                kind = store_file(dfd, name, path, st.st_size)
-            else:
-                skip(path, "special file (" + _kind(st.st_mode) + ")")
-                continue
-            counts["files"] += 1
-            if counts["files"] > MAX_FILES:
-                raise SandboxWorkDirError("work directory holds too many files")
-            if kind is not None:
-                sha, mode = kind
-                tree.append((raw, f"{mode:o}".encode(), raw + b"\0" + sha))
         if not tree and rel:
             return None
         body = b"".join(m + b" " + rest for _, m, rest in sorted(tree, key=lambda t: t[0]))
         return write_object(objects, b"tree", body)
+
+    def read_entry(
+        dfd: int, st: os.stat_result, name: str, path: str, depth: int
+    ) -> tuple[bytes, bytes, bytes] | None:
+        raw = os.fsencode(name)
+        if stat.S_ISDIR(st.st_mode):
+            if ignore.ignored(path, True):
+                return None
+            try:
+                child = os.open(name, DIR_FLAGS, dir_fd=dfd)
+            except OSError as e:
+                skip(path, f"cannot open ({os.strerror(e.errno or 0)})")
+                return None
+            try:
+                sub = walk(child, path, depth + 1)
+            finally:
+                os.close(child)
+            return None if sub is None else (raw + b"/", b"40000", raw + b"\0" + sub)
+        if ignore.ignored(path, False):
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                target = os.fsencode(os.readlink(name, dir_fd=dfd))
+            except OSError:
+                skip(path, "cannot read link")
+                return None
+            kind: tuple[bytes, int] | None = (write_object(objects, b"blob", target), 0o120000)
+        elif stat.S_ISREG(st.st_mode):
+            kind = store_file(dfd, name, path, st.st_size)
+        else:
+            skip(path, "special file (" + _kind(st.st_mode) + ")")
+            return None
+        counts["files"] += 1
+        if counts["files"] > MAX_FILES:
+            raise SandboxWorkDirError("work directory holds too many files")
+        if kind is None:
+            return None
+        sha, mode = kind
+        return raw, f"{mode:o}".encode(), raw + b"\0" + sha
 
     try:
         top = os.open(root, DIR_FLAGS)
@@ -303,6 +383,9 @@ def snapshot(
     finally:
         os.close(top)
     assert result is not None
+    if counts["skips"] > len(skipped):
+        more = counts["skips"] - len(skipped)
+        skipped.append(SkippedPath("", f"{more} further paths were skipped and are not listed"))
     return result, skipped
 
 
