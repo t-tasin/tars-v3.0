@@ -16,7 +16,7 @@ from tars.core.db import Database
 from tars.core.errors import describe_error
 from tars.core.events import Event
 from tars.core.models import LlmCallRow, RunRow, RunStageRow
-from tars.tracing import current_trace_id
+from tars.tracing.current import ensure_trace_id
 
 SOURCE = "run_recorder"
 
@@ -66,17 +66,23 @@ class RunRecorder:
         propagates). Both transitions emit an event carrying the stage's trace id.
         """
         stage_id = uuid4()
-        with self._tracer.start_as_current_span(
-            f"stage {name}",
-            attributes={"tars.run_id": str(run_id), "tars.stage": name},
-            record_exception=False,
-            set_status_on_exception=False,
-        ) as span:
-            trace_id = current_trace_id()  # the span's id; a fresh valid one if not recording
+        with (
+            self._tracer.start_as_current_span(
+                f"stage {name}",
+                attributes={"tars.run_id": str(run_id), "tars.stage": name},
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as span,
+            ensure_trace_id() as trace_id,
+        ):
             async with self._db.session() as session:
                 session.add(
                     RunStageRow(
-                        id=stage_id, run_id=run_id, stage=name, status="running", trace_id=trace_id
+                        id=stage_id,
+                        run_id=run_id,
+                        stage=name,
+                        status="running",
+                        trace_id=trace_id,
                     )
                 )
                 await session.commit()

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
@@ -209,3 +210,65 @@ async def test_two_stages_get_distinct_trace_ids(recorder, db):  # OBS-02
 
     first, second = await _stages(db, run)
     assert first.trace_id != second.trace_id
+
+
+async def test_events_in_a_stage_share_its_trace_id_without_any_provider(db, bus):  # OBS-02
+    recorder = RunRecorder(db, bus)  # the process-wide tracer: no SDK provider installed
+    run = await recorder.start_run("demo", "test")
+
+    async with recorder.stage(run, "s1"):
+        await bus.publish(Event(type="demo.inside", source="t", run_id=run, payload={}))
+        await bus.publish(Event(type="demo.inside", source="t", run_id=run, payload={}))
+
+    events = await events_after(db, after_seq=None, run_id=run)
+    ids = {e.trace_id for _, e in events if e.type != "run.started"}
+    assert len(ids) == 1
+    assert (await _stages(db, run))[0].trace_id in ids
+
+
+async def test_nested_stages_share_one_trace(recorder, db, in_memory_exporter):  # OBS-02
+    run = await recorder.start_run("demo", "test")
+
+    async with recorder.stage(run, "outer"), recorder.stage(run, "inner"):
+        pass
+
+    outer, inner = sorted(await _stages(db, run), key=lambda s: s.stage, reverse=True)
+    assert outer.stage == "outer" and outer.trace_id == inner.trace_id
+
+
+async def test_nested_stages_share_one_id_without_any_provider(db, bus):  # OBS-02
+    recorder = RunRecorder(db, bus)
+    run = await recorder.start_run("demo", "test")
+
+    async with recorder.stage(run, "outer"), recorder.stage(run, "inner"):
+        await bus.publish(Event(type="demo.inside", source="t", run_id=run, payload={}))
+
+    stages = await _stages(db, run)
+    [inside] = [
+        e for _, e in await events_after(db, after_seq=None, run_id=run) if e.type == "demo.inside"
+    ]
+    assert len({s.trace_id for s in stages}) == 1
+    assert inside.trace_id == stages[0].trace_id
+
+
+async def test_concurrent_stages_keep_separate_trace_ids(db, bus):  # OBS-02
+    recorder = RunRecorder(db, bus)
+    run_a = await recorder.start_run("demo", "test")
+    run_b = await recorder.start_run("demo", "test")
+    gate = asyncio.Event()
+
+    async def stage(run, name):
+        async with recorder.stage(run, name):
+            gate.set()
+            await asyncio.sleep(0)
+            await bus.publish(Event(type="demo.inside", source="t", run_id=run, payload={}))
+
+    await asyncio.gather(stage(run_a, "a"), stage(run_b, "b"))
+
+    for run in (run_a, run_b):
+        events = await events_after(db, after_seq=None, run_id=run)
+        inside = [e for _, e in events if e.type != "run.started"]
+        assert len({e.trace_id for e in inside}) == 1
+    [a] = await _stages(db, run_a)
+    [b] = await _stages(db, run_b)
+    assert a.trace_id != b.trace_id

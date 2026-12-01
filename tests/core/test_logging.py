@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import sys
 
 import structlog
@@ -66,3 +67,47 @@ def test_non_text_values_are_logged_unchanged():
 
     record = json.loads(out)
     assert record["count"] == 3 and record["ok"] is True
+
+
+def test_a_standard_library_record_with_a_secret_is_not_rendered():
+    def emit(_log):
+        logging.getLogger("lib.thing").error("failed with %s for %s", SECRET, ADDRESS)
+
+    out = _rendered(json_output=True, emit=emit)
+
+    assert SECRET not in out and ADDRESS not in out
+    assert "[REDACTED:anthropic_key]" in out
+
+
+def test_a_standard_library_exception_message_is_not_rendered():
+    def emit(_log):
+        try:
+            raise RuntimeError(f"job blew up: {SECRET}")
+        except RuntimeError:
+            logging.getLogger("apscheduler.executors").exception("Job raised an exception")
+
+    out = _rendered(json_output=False, emit=emit)
+
+    assert SECRET not in out and "RuntimeError" in out
+
+
+def test_a_non_string_value_whose_repr_carries_a_secret_is_not_rendered():
+    class Holder:
+        def __repr__(self) -> str:
+            return f"Holder({SECRET})"
+
+    for json_output in (True, False):
+        out = _rendered(json_output=json_output, emit=lambda log: log.info("x", obj=Holder()))
+        assert SECRET not in out
+
+
+def test_standard_library_and_structlog_records_share_one_line_format():
+    def emit(log):
+        log.info("native", a=1)
+        logging.getLogger("lib").warning("foreign")
+
+    lines = _rendered(json_output=True, emit=emit).splitlines()
+
+    records = [json.loads(line) for line in lines]
+    assert [r["event"] for r in records] == ["native", "foreign"]
+    assert all("level" in r and "timestamp" in r for r in records)
