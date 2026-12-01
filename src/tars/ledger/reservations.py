@@ -189,6 +189,11 @@ class Ledger:
         self._cycle_sql = cycle_sql
         self._cycle_db = cycle_db
 
+    @property
+    def budget(self) -> BudgetConfig:
+        """The budget configuration this ledger charges against (read-only)."""
+        return self._budget
+
     # -- reserve ---------------------------------------------------------------------
 
     async def reserve(

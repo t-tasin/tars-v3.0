@@ -1,0 +1,80 @@
+"""Request and response shapes of the gateway, used in process and on the wire."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+from tars.gateway.config import Usage
+
+MAX_TEXTS = 256
+MAX_TEXT_CHARS = 100_000
+MAX_PROMPT_CHARS = 200_000
+
+
+def _decimal(value: object) -> object:
+    """A money amount is a Decimal or its text; a float has already lost exactness."""
+    if isinstance(value, bool | float):
+        raise ValueError("an amount must be a decimal string or Decimal, not a float or bool")
+    return value
+
+
+Money = Annotated[Decimal, BeforeValidator(_decimal), Field(ge=0, allow_inf_nan=False)]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class GatewayRequest(_Strict):
+    purpose: str = Field(min_length=1, max_length=200)
+    run_id: UUID | None = None
+    alias: str = Field(min_length=1, max_length=100)
+    system_prompt_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    messages: list[dict[str, Any]] = Field(min_length=1)
+    output_schema: dict[str, Any] | None = None
+    cache_policy: Literal["none", "stable_prefix"] = "none"
+    batch: bool = False
+    max_cost_usd: Money
+    max_tokens: int = Field(ge=0, strict=True)
+    escalated_from: UUID | None = None
+    allow_upper_tier: bool = False
+    # Provider-side tools are never allowed; the field exists so a request that carries
+    # some is refused with a typed error rather than as an unknown field.
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GatewayResponse(BaseModel):
+    call_id: UUID
+    output: dict[str, Any] | None
+    text: str | None
+    usage: Usage
+    usd: Decimal
+    model: str
+    trace_id: str
+
+
+class EmbedRequest(_Strict):
+    purpose: str = Field(min_length=1, max_length=200)
+    run_id: UUID | None = None
+    alias: str = Field(min_length=1, max_length=100)
+    texts: list[Annotated[str, Field(max_length=MAX_TEXT_CHARS)]] = Field(
+        min_length=1, max_length=MAX_TEXTS
+    )
+
+
+class EmbedResponse(BaseModel):
+    call_id: UUID
+    vectors: list[list[float]]
+
+
+class PromptRequest(_Strict):
+    purpose: str = Field(min_length=1, max_length=200)
+    text: str = Field(max_length=MAX_PROMPT_CHARS)
+
+
+class PromptResponse(BaseModel):
+    hash: str

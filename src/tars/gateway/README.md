@@ -10,4 +10,5 @@ none yet
 
 ## Events out
 
-none yet
+- `llm.call_recorded`: one per provider attempt, with identifiers, token counts, the cost and
+  model names only.

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
@@ -84,6 +85,12 @@ def set_usage(
         span.set_attribute(CACHE_READ_TOKENS, cache_read_tokens)
     if cache_write_tokens:
         span.set_attribute(CACHE_WRITE_TOKENS, cache_write_tokens)
+
+
+def set_cost(span: Span, *, usd: Decimal, price_tier: str) -> None:
+    """The cost of the call and the price tier that priced it (exact decimal text)."""
+    span.set_attribute("tars.cost_usd", str(usd))
+    span.set_attribute("tars.price_tier", price_tier)
 
 
 def _dump(value: Any) -> str:

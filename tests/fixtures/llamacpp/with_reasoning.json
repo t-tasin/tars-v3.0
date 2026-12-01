@@ -1,0 +1,24 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"category\":\"bug\"}",
+        "reasoning_content": "The report describes a crash, so the category is bug."
+      }
+    }
+  ],
+  "created": 1950000000,
+  "model": "local-test-model",
+  "object": "chat.completion",
+  "usage": {"completion_tokens": 7, "prompt_tokens": 41, "total_tokens": 48},
+  "timings": {
+    "prompt_n": 41,
+    "prompt_ms": 120.5,
+    "predicted_n": 7,
+    "predicted_ms": 154.5,
+    "predicted_per_second": 45.3
+  }
+}

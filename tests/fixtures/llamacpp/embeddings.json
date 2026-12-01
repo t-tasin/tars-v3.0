@@ -1,0 +1,9 @@
+{
+  "object": "list",
+  "model": "local-embed-model",
+  "data": [
+    {"object": "embedding", "index": 1, "embedding": [0.5, -0.25, 1.0]},
+    {"object": "embedding", "index": 0, "embedding": [0.125, 0.0, -1.0]}
+  ],
+  "usage": {"prompt_tokens": 9, "total_tokens": 9}
+}
