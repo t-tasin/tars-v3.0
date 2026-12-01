@@ -120,7 +120,9 @@ class Gateway:
         self._pricer = Pricer(prices)
         self._ledger = LedgerAccess(ledger, self._tasks)
         self._db = db
-        self._recorder = Recorder(prices, bus, lambda row: record_call(db, row))
+        self._recorder = Recorder(
+            prices, bus, lambda row, call_id: record_call(db, row, call_id=call_id)
+        )
         self._providers = dict(providers)
         self._tracer = tracer
         self._params: dict[str, dict[str, Any]] = {}
@@ -363,7 +365,15 @@ class Gateway:
         done = self._tasks.spawn(
             self._finish(c, preq, validator, last, result, usage, usd, tier, reservation)
         )
+        done.add_done_callback(self._log_failure)
         return await asyncio.shield(done)
+
+    @staticmethod
+    def _log_failure(task: asyncio.Task[Any]) -> None:
+        """Retrieve the outcome of a task whose caller may have gone, and log a failure by
+        type: nothing is left unretrieved."""
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            log.error("gateway.finish_failed", error=describe_error(exc))
 
     async def _finish(
         self,
@@ -392,9 +402,13 @@ class Gateway:
         except Exception as exc:  # never raw: recorded by type, surfaced as the typed error
             log.error("gateway.output_check_failed", error=describe_error(exc))
             status, failure = "validation_error", gerr.GatewayInternalError()
-        call_id, recorded = await self._recorder.record(
-            c, status, result=result, usage=usage, usd=usd, tier=tier, reservation=reservation
-        )
+        try:
+            call_id, recorded = await self._recorder.record(
+                c, status, result=result, usage=usage, usd=usd, tier=tier, reservation=reservation
+            )
+        except Exception as exc:  # `record` does not raise; settlement must not depend on that
+            log.error("gateway.record_failed", error=describe_error(exc))
+            call_id, recorded = UUID(int=0), None
         if reservation is not None:
             await self._ledger.settle(reservation, usd)
         if recorded is not None:
@@ -430,10 +444,17 @@ class Gateway:
                 # billing unknown: the money stays reserved and counted until it is settled
                 status = status if status != "provider_error" else "provider_uncertain"
                 log.warning("gateway.reservation_left_open", reservation=str(reservation.id))
+        # recording the failure is tracked and shielded like the rest: a cancellation does not
+        # lose the row
+        await asyncio.shield(self._tasks.spawn(self._record_failure(c, status, reservation)))
+        return error
+
+    async def _record_failure(
+        self, c: CallContext, status: str, reservation: Reservation | None
+    ) -> None:
         call_id, recorded = await self._recorder.record(c, status, reservation=reservation)
         if recorded is not None:
             await self._recorder.announce(c, call_id, status, None, Decimal(0), "base", reservation)
-        return error
 
     # ------------------------------------------------------------------ embeddings
 

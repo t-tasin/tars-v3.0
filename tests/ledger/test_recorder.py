@@ -122,3 +122,17 @@ def _table(directory: Path, version: str) -> PriceTable:
     path = directory / f"{version}.yaml"
     path.write_text(text.replace("version: fake-2031-01-01", f"version: {version}"))
     return load_price_table(path)
+
+
+async def test_recording_the_same_call_id_twice_adds_one_row(db_as):
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    first = await record_call(gateway, record(), call_id=call_id)
+    again = await record_call(gateway, record(), call_id=call_id)
+    assert first == again == call_id
+    assert await execute(gateway, "SELECT count(*) FROM llm_calls") == [(1,)]
+
+
+async def test_a_call_id_is_generated_when_none_is_given(db_as):
+    gateway = db_as("tars_gateway")
+    assert await record_call(gateway, record()) != await record_call(gateway, record())

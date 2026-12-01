@@ -360,7 +360,7 @@ async def test_a_failure_inside_output_checking_still_records_and_settles_the_ca
 
 
 async def test_a_failure_while_recording_still_settles_the_call(gw, fake, gw_db, monkeypatch):
-    async def broken(db, row):
+    async def broken(db, row, call_id=None):
         raise RuntimeError("SECRET-database")
 
     monkeypatch.setattr("tars.gateway.service.record_call", broken)
@@ -376,11 +376,11 @@ async def test_a_transient_failure_while_recording_is_retried_once(gw, fake, gw_
 
     failures = []
 
-    async def flaky(db, row):
+    async def flaky(db, row, call_id=None):
         if not failures:
             failures.append(1)
             raise RuntimeError("transient")
-        return await real(db, row)
+        return await real(db, row, call_id=call_id)
 
     monkeypatch.setattr("tars.gateway.service.record_call", flaky)
     fake.script = [result("answer", tokens_in=1000, tokens_out=500)]
@@ -397,9 +397,9 @@ async def test_cancelled_after_the_provider_returned_the_call_is_still_recorded_
 
     gate = Gate()
 
-    async def held(db, row):
+    async def held(db, row, call_id=None):
         await gate.wait()
-        return await real(db, row)
+        return await real(db, row, call_id=call_id)
 
     monkeypatch.setattr("tars.gateway.service.record_call", held)
     gw = build_gateway()
@@ -504,7 +504,7 @@ async def test_a_pool_timeout_while_settling_does_not_lose_the_answer(
 
 
 async def test_a_pool_timeout_while_recording_still_settles(gw, fake, gw_db, monkeypatch):
-    async def broken(db, row):
+    async def broken(db, row, call_id=None):
         raise SATimeout("pool")
 
     monkeypatch.setattr("tars.gateway.service.record_call", broken)

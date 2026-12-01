@@ -7,6 +7,8 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
+from sqlalchemy.dialects.postgresql import insert
+
 from tars.core.db import Database
 from tars.core.models import LlmCallRow
 from tars.core.yamlio import check_money_digits
@@ -47,8 +49,11 @@ class LlmCallRecord:
     created_at: datetime | None = None
 
 
-async def record_call(db: Database, row: LlmCallRecord) -> UUID:
-    """Insert the call and return its id. The cost is rounded up to the column's scale."""
+async def record_call(db: Database, row: LlmCallRecord, call_id: UUID | None = None) -> UUID:
+    """Insert the call and return its id. The cost is rounded up to the column's scale.
+
+    A caller that may retry gives the identifier itself: an insert whose id already exists is
+    ignored, so a retry after a lost acknowledgement adds no second row."""
     if isinstance(row.usd, bool) or not isinstance(row.usd, Decimal):
         raise InvalidAmount("a call's cost must be a Decimal")
     try:
@@ -69,15 +74,15 @@ async def record_call(db: Database, row: LlmCallRecord) -> UUID:
     }
     if row.created_at is not None:
         values["created_at"] = row.created_at
-    call_id = uuid4()
-    async with db.session() as session:
-        session.add(
-            LlmCallRow(
-                id=call_id,
-                usd=usd,
-                price_version=row.price_version or LOCAL_PRICE_VERSION,
-                **values,
-            )
+    call_id = call_id or uuid4()
+    statement = (
+        insert(LlmCallRow)
+        .values(
+            id=call_id, usd=usd, price_version=row.price_version or LOCAL_PRICE_VERSION, **values
         )
+        .on_conflict_do_nothing(index_elements=["id"])
+    )
+    async with db.session() as session:
+        await session.execute(statement)
         await session.commit()
     return call_id
