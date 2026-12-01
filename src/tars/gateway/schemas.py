@@ -6,9 +6,11 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from tars.gateway.config import Usage
+from tars.gateway.errors import InvalidRequest
+from tars.gateway.schema_check import check_schema_data
 
 MAX_TOKENS = 128_000
 MAX_TEXTS = 256
@@ -46,6 +48,20 @@ class GatewayRequest(_Strict):
     # Provider-side tools are never allowed; the field exists so a request that carries
     # some is refused with a typed error rather than as an unknown field.
     tools: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("output_schema")
+    @classmethod
+    def _schema_numbers_usable(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        """A schema number the gateway cannot evaluate in bounded time (not finite, or an
+        integer beyond the literal limit) is refused as the request is read. The parser
+        accepts `NaN` and `Infinity`; `build_validator` applies the same rule again for
+        in-process callers."""
+        if value is not None:
+            try:
+                check_schema_data(value)
+            except InvalidRequest as exc:
+                raise ValueError(exc.reason) from None
+        return value
 
 
 class GatewayResponse(BaseModel):

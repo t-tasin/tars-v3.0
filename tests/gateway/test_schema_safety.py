@@ -497,3 +497,28 @@ def test_an_output_beyond_the_absolute_byte_cap_is_refused_whatever_the_token_bu
     )
     fits = json.dumps({"a": "x" * (MAX_OUTPUT_BYTES - 20)})
     assert check_output(build_validator({"type": "object"}), fits, MAX_TOKENS)[0] is not None
+
+
+@pytest.mark.parametrize(
+    "schema_text",
+    ['{"const": NaN}', '{"enum": [Infinity]}', '{"properties": {"a": {"minimum": -Infinity}}}',
+     '{"multipleOf": ' + "1" * 41 + "}"],
+    ids=["nan", "inf", "-inf", "long-integer"],
+)  # fmt: skip
+def test_the_request_parser_refuses_schema_numbers_the_gateway_cannot_use(schema_text):
+    from pydantic import ValidationError
+
+    from tars.gateway.schemas import GatewayRequest
+
+    body = json.dumps(
+        {
+            "purpose": "core.smoke",
+            "alias": "fix-cheap",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_cost_usd": "1",
+            "max_tokens": 10,
+            "output_schema": "SCHEMA",
+        }
+    ).replace('"SCHEMA"', schema_text)
+    with pytest.raises(ValidationError):
+        GatewayRequest.model_validate_json(body)

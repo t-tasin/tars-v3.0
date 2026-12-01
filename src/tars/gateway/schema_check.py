@@ -111,7 +111,7 @@ def _check_data_size(value: Any) -> None:
 _INT_LIMIT = 10**MAX_NUMBER_CHARS
 
 
-def _check_data(value: Any) -> None:
+def check_schema_data(value: Any) -> None:
     """Every value in a keyword's data is JSON the evaluator can use in bounded time: no
     number that is not finite, no integer of more than `MAX_NUMBER_CHARS` digits, and nothing
     that is not a JSON type. Walked by an explicit stack."""
@@ -155,7 +155,7 @@ def _walk(schema: Any) -> None:
             raise InvalidRequest("schema_shape")
         for key, value in node.items():
             if key in PLAIN_KEYWORDS:
-                _check_data(value)
+                check_schema_data(value)
         check_keyword_shapes(node)
         for key, value in node.items():
             if key in SUBSCHEMA_KEYWORDS:
