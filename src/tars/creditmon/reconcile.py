@@ -12,6 +12,7 @@ comparison, so a stored figure compares equal to the one it was stored from.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -241,8 +242,20 @@ async def _alert_negatives(
     wanted: list[dict[str, str]] = [_negative_payload(n) | {"kind": _NEGATIVE} for n in top]
     if rest:
         total = sum((n.usd for n in rest), _ZERO)
+        # The scope (first and last day, and a digest of the exact lines covered) identifies
+        # the set, so a different set with the same count and total is a new summary.
+        covered = sorted(
+            (n.day.isoformat(), n.workspace_id, n.model, format(n.usd, "f")) for n in rest
+        )
         wanted.append(
-            {"kind": _NEGATIVE_SUMMARY, "count": str(len(rest)), "total": format(total, "f")}
+            {
+                "kind": _NEGATIVE_SUMMARY,
+                "count": str(len(rest)),
+                "total": format(total, "f"),
+                "first_day": min(n.day for n in rest).isoformat(),
+                "last_day": max(n.day for n in rest).isoformat(),
+                "digest": hashlib.sha256(json.dumps(covered).encode()).hexdigest()[:16],
+            }
         )
     try:
         async with exclusive(db, "provider-negative-alerts"):

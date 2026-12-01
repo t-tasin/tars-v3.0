@@ -493,13 +493,44 @@ async def test_hundreds_of_negative_lines_make_bounded_alerts_after_the_gap_aler
     assert len(kinds) == 22
     assert reads <= 3
     summary = next(a for a in await alerts(db) if a["kind"].endswith("_summary"))
-    assert summary == {
-        "kind": "provider_negative_amount_summary",
-        "count": "280",
-        "total": "-393.40",
-    }
+    assert summary["count"] == "280" and summary["total"] == "-393.40"
+    assert summary["first_day"] == summary["last_day"] == "2031-03-10"
+    assert set(summary) == {"kind", "count", "total", "first_day", "last_day", "digest"}
     individual = [a for a in await alerts(db) if a["kind"] == "provider_negative_amount"]
     assert {a["amount"] for a in individual} == {f"-{(i + 1) / 100:.2f}" for i in range(280, 300)}
     # a re-read of the same report repeats nothing
     await reconcile_window(db, fake_source, now + timedelta(hours=30), bus, tars_workspace_id=WS)
     assert len(await alert_kinds(db)) == 22
+
+
+async def test_summaries_of_different_sets_with_equal_count_and_total_are_each_raised(db, bus):
+    from tests.creditmon.conftest import FakeSource
+
+    def report(rest_day, rest_workspace):
+        source = FakeSource()
+        for i in range(20):
+            source.report(
+                workspace_id="wrkspc_TEST_other", model=f"big{i:02d}", provider_usd=f"-{i + 10}.00"
+            )
+        source.report(
+            day=rest_day, workspace_id=rest_workspace, model="small", provider_usd="-0.05"
+        )
+        return source
+
+    now = settled_now(D + timedelta(days=1))
+    first = report(D, "wrkspc_TEST_other")
+    second = report(D + timedelta(days=1), "wrkspc_TEST_third")
+    await reconcile_window(db, first, now, bus, tars_workspace_id=WS)
+    await reconcile_window(db, second, now + timedelta(hours=1), bus, tars_workspace_id=WS)
+    summaries = [a for a in await alerts(db) if a["kind"] == "provider_negative_amount_summary"]
+    assert len(summaries) == 2
+    assert all(a["count"] == "1" and a["total"] == "-0.05" for a in summaries)
+    assert summaries[0]["digest"] != summaries[1]["digest"]
+    assert (summaries[0]["first_day"], summaries[0]["last_day"]) == ("2031-03-10", "2031-03-10")
+    assert (summaries[1]["first_day"], summaries[1]["last_day"]) == ("2031-03-11", "2031-03-11")
+    assert len(summaries[0]["digest"]) == 16
+    # an identical re-read of either report raises nothing
+    before = len(await alerts(db))
+    await reconcile_window(db, second, now + timedelta(hours=30), bus, tars_workspace_id=WS)
+    await reconcile_window(db, first, now + timedelta(hours=31), bus, tars_workspace_id=WS)
+    assert len(await alerts(db)) == before

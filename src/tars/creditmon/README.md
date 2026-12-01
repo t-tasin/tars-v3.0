@@ -44,8 +44,11 @@ none. The process works from the database and the clock.
     organisation.
   - `provider_negative_amount`: the provider's report holds a negative cost line (a credit or
     adjustment). It is counted as zero everywhere. At most 20 of these per run (largest first),
-    each once per exact amount; `provider_negative_amount_summary` (count and total) covers the
-    rest of that run's lines.
+    each once per exact amount; `provider_negative_amount_summary` covers the rest of that run's
+    lines. Its payload is `count`, `total`, `first_day`, `last_day` and `digest` (the first 16
+    hex characters of a SHA-256 over the sorted day, workspace, model and amount of the lines
+    covered), so a different set of lines with the same count and total is a new summary and an
+    identical set is reported once.
   - `creditmon_job_failed`: a scheduled job failed; at most one a day per job.
   - `cycle_boundary_unconfirmed`: the charging cycle ended and the next is not confirmed;
     first sighting, then every 24 hours.
