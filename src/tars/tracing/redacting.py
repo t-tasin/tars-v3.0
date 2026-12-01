@@ -1,0 +1,110 @@
+"""A span exporter that redacts every span before the real exporter sees it.
+
+Whatever a span carries (name, attributes, event names and attributes, link attributes,
+status description, resource attributes), including data added by instrumentation this
+code base does not control, passes through redaction on its way out. Trace ids, span ids,
+trace flags, parent, kind and timestamps are copied unchanged.
+
+The wrapper never raises into the SDK. If redacting one span fails, that span is exported
+with every text field replaced by a fixed placeholder and the failure is counted in
+`failures`; it is never exported raw and it never costs the rest of the batch.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from typing import Any
+
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import Event, ReadableSpan
+from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.trace import Link, Status
+
+from tars.core.redaction import redact_json_text, redact_obj, redact_text
+
+PLACEHOLDER = "[REDACTED:error]"
+
+
+def _attributes(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
+    return redact_obj(dict(attributes or {}))
+
+
+def _redact_span(span: ReadableSpan) -> ReadableSpan:
+    events = [
+        Event(
+            redact_text(event.name),
+            _attributes(event.attributes),
+            event.timestamp,
+            limit=None,
+        )
+        for event in span.events
+    ]
+    links = [Link(link.context, _attributes(link.attributes)) for link in span.links]
+    status = span.status
+    description = None if status.description is None else redact_json_text(status.description)
+    resource = Resource(_attributes(span.resource.attributes), span.resource.schema_url)
+    return ReadableSpan(
+        name=redact_text(span.name),
+        context=span.context,
+        parent=span.parent,
+        resource=resource,
+        attributes=_attributes(span.attributes),
+        events=events,
+        links=links,
+        kind=span.kind,
+        status=Status(status.status_code, description),
+        start_time=span.start_time,
+        end_time=span.end_time,
+        instrumentation_scope=span.instrumentation_scope,
+    )
+
+
+def _placeholder_span(span: ReadableSpan) -> ReadableSpan:
+    """The span with every text and attribute value replaced; used when redaction failed."""
+
+    def blank(attributes: Mapping[str, Any] | None) -> dict[str, str]:
+        return {str(i): PLACEHOLDER for i, _ in enumerate(attributes or {})}
+
+    status = span.status
+    return ReadableSpan(
+        name=PLACEHOLDER,
+        context=span.context,
+        parent=span.parent,
+        resource=Resource({}),
+        attributes=blank(span.attributes),
+        events=[
+            Event(PLACEHOLDER, blank(e.attributes), e.timestamp, limit=None) for e in span.events
+        ],
+        links=[Link(link.context, blank(link.attributes)) for link in span.links],
+        kind=span.kind,
+        status=Status(status.status_code, None if status.description is None else PLACEHOLDER),
+        start_time=span.start_time,
+        end_time=span.end_time,
+    )
+
+
+class RedactingSpanExporter(SpanExporter):
+    def __init__(self, inner: SpanExporter) -> None:
+        self._inner = inner
+        self.failures = 0
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        safe: list[ReadableSpan] = []
+        for span in spans:
+            try:
+                safe.append(_redact_span(span))
+            except Exception:
+                self.failures += 1
+                with suppress(Exception):  # if even this fails the span is dropped, never raw
+                    safe.append(_placeholder_span(span))
+        try:
+            return self._inner.export(safe)
+        except Exception:
+            return SpanExportResult.FAILURE
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._inner.force_flush(timeout_millis)

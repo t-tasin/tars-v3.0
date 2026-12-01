@@ -1,25 +1,38 @@
+import re
+
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.util._once import Once
 
 from tars.tracing import current_trace_id, setup
+
+SECRET = "sk" + "-ant-" + "api03-" + "FAKE" * 3
 
 
 class _RecordingExporter(InMemorySpanExporter):
     created: list[dict] = []
+    instances: list["_RecordingExporter"] = []
 
     def __init__(self, **kwargs):
         super().__init__()
         type(self).created.append(kwargs)
+        type(self).instances.append(self)
 
-    def export(self, spans) -> SpanExportResult:
-        return super().export(spans)
+
+@pytest.fixture(autouse=True)
+def isolated_global_provider(monkeypatch):
+    """Each test starts with no process-wide provider and restores the real state after."""
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER", None)
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER_SET_ONCE", Once())
+    monkeypatch.setattr(setup, "_installed", None)
 
 
 @pytest.fixture
 def fake_exporter(monkeypatch):
     _RecordingExporter.created = []
+    _RecordingExporter.instances = []
     monkeypatch.setattr(setup, "OTLPSpanExporter", _RecordingExporter)
     return _RecordingExporter
 
@@ -50,6 +63,37 @@ def test_an_https_endpoint_is_not_insecure(fake_exporter):
         provider.shutdown()
 
 
+def test_the_installed_exporter_is_always_wrapped_in_redaction(fake_exporter):
+    provider = setup.setup_tracing("svc", "http://127.0.0.1:4317")
+    try:
+        with provider.get_tracer("t").start_as_current_span("s") as span:
+            span.set_attribute("x", f"saw {SECRET}")
+        provider.force_flush()
+        [inner] = fake_exporter.instances
+        [out] = inner.get_finished_spans()
+        assert SECRET not in out.to_json()
+    finally:
+        provider.shutdown()
+
+
+def test_the_first_call_installs_the_global_provider(fake_exporter):
+    provider = setup.setup_tracing("svc", None)
+    try:
+        assert trace.get_tracer_provider() is provider
+    finally:
+        provider.shutdown()
+
+
+def test_a_second_call_returns_the_installed_provider_without_a_second_exporter(fake_exporter):
+    first = setup.setup_tracing("svc", "http://127.0.0.1:4317")
+    try:
+        second = setup.setup_tracing("other", "http://127.0.0.1:4318")
+        assert second is first
+        assert len(fake_exporter.created) == 1
+    finally:
+        first.shutdown()
+
+
 def test_current_trace_id_follows_the_active_span(tracer):
     with tracer.start_as_current_span("s") as span:
         assert current_trace_id() == format(span.get_span_context().trace_id, "032x")
@@ -57,5 +101,5 @@ def test_current_trace_id_follows_the_active_span(tracer):
 
 def test_current_trace_id_generates_one_without_a_span():
     first, second = current_trace_id(), current_trace_id()
-    assert len(first) == 32 and int(first, 16) >= 0
+    assert re.fullmatch(r"[0-9a-f]{32}", first) and re.fullmatch(r"[0-9a-f]{32}", second)
     assert first != second
