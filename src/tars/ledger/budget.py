@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
+import yaml
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from tars.core.yamlio import load_yaml_file, to_money
 
@@ -43,10 +47,14 @@ class BudgetConfig:
     credit_usd: Decimal
     hard_stop_margin_usd: Decimal
     thresholds: tuple[Decimal, ...]
-    lines: dict[str, Decimal]
-    purpose_lines: dict[str, str]
-    agent_caps: dict[str, AgentCaps]
+    lines: Mapping[str, Decimal]
+    purpose_lines: Mapping[str, str]
+    agent_caps: Mapping[str, AgentCaps]
     orphan_ttl: timedelta
+
+    def __post_init__(self) -> None:
+        for name in ("lines", "purpose_lines", "agent_caps"):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
     @property
     def hard_stop_usd(self) -> Decimal:
@@ -85,27 +93,40 @@ class _RawBudget(_Strict):
     orphan_ttl_minutes: Annotated[int, Field(gt=0, strict=True)]
 
 
+# An agent prefix ("autopilot.") or a full purpose name ("sandbox.passthrough"): a non-empty
+# agent name, a dot, then anything. A bare word or an empty string would match too much.
+_PURPOSE_KEY = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]*$")
+
+
 def load_budget_config(path: Path) -> BudgetConfig:
     try:
         raw = _RawBudget.model_validate(load_yaml_file(path))
-    except Exception as exc:  # unreadable file, bad YAML, or a validation failure
-        if isinstance(exc, ValidationError | ValueError | OSError):
-            raise BudgetConfigError(f"invalid budget file: {exc}") from None
-        raise BudgetConfigError(f"invalid budget file: {type(exc).__name__}") from None
+    except (OSError, yaml.YAMLError, ValueError) as exc:  # includes pydantic's ValidationError
+        raise BudgetConfigError(f"invalid budget file {path.name}: {exc}") from exc
     if raw.hard_stop_margin_usd >= raw.credit_usd:
         raise BudgetConfigError("the hard-stop margin must be below the credit")
-    if any(not 0 < t < 1 for t in raw.thresholds) or raw.thresholds != sorted(raw.thresholds):
-        raise BudgetConfigError("thresholds must be ascending fractions between 0 and 1")
+    if sum(raw.lines.values(), Decimal(0)) != raw.credit_usd:
+        raise BudgetConfigError("the lines must sum exactly to the credit")
+    ts = raw.thresholds
+    if any(not 0 < t < 1 for t in ts) or any(a >= b for a, b in zip(ts, ts[1:], strict=False)):
+        raise BudgetConfigError("thresholds must be strictly ascending fractions between 0 and 1")
+    bad_keys = [k for k in raw.purpose_lines if not _PURPOSE_KEY.match(k)]
+    if bad_keys:
+        raise BudgetConfigError(f"purpose keys must be an agent prefix or full name: {bad_keys}")
     unknown = set(raw.purpose_lines.values()) - set(raw.lines)
     if unknown:
         raise BudgetConfigError(f"purposes map to unknown lines: {sorted(unknown)}")
+    agents = {agent_of(k) for k in raw.purpose_lines}
+    ghosts = set(raw.agent_caps) - agents
+    if ghosts:
+        raise BudgetConfigError(f"agent caps for agents with no purpose: {sorted(ghosts)}")
     return BudgetConfig(
         version=raw.version,
         credit_usd=raw.credit_usd,
         hard_stop_margin_usd=raw.hard_stop_margin_usd,
         thresholds=tuple(raw.thresholds),
-        lines=dict(raw.lines),
-        purpose_lines=dict(raw.purpose_lines),
+        lines=raw.lines,
+        purpose_lines=raw.purpose_lines,
         agent_caps={k: AgentCaps(v.per_run_usd, v.per_day_usd) for k, v in raw.agent_caps.items()},
         orphan_ttl=timedelta(minutes=raw.orphan_ttl_minutes),
     )

@@ -16,6 +16,10 @@ from tests.db.helpers import call_fn, dt, execute, seed_budget_config, seed_cycl
         ("2032-01-01T00:00Z", "2032-01-31T00:00Z", 30),
         ("2031-11-01T00:00Z", "2031-12-20T00:00Z", 5),
         ("2031-11-01T00:00Z", "2031-12-31T00:00Z", 1),
+        ("2031-01-01T00:00Z", "2031-01-30T00:00Z", 31),  # a one-day proposal
+        ("2032-02-01T00:00Z", "2032-02-29T00:00Z", 29),  # a 29 February boundary
+        ("2032-02-01T00:00Z", "2032-02-29T00:00Z", 31),
+        ("2032-02-29T00:00Z", "2032-03-31T00:00Z", 29),  # a cycle that started on 29 February
     ],
 )
 async def test_python_proposal_matches_the_database_function(prev_start, prev_end, day, db_as):

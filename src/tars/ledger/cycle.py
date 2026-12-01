@@ -84,6 +84,11 @@ def _parse_time(env: Mapping[str, str], key: str) -> datetime:
         raise CycleConfigError(f"{key} is not an ISO 8601 timestamp") from None
 
 
+def _to_utc(t: datetime) -> datetime:
+    """The same instant in UTC; a naive value is left for CycleConfig to refuse."""
+    return t.astimezone(UTC) if t.tzinfo is not None else t
+
+
 def load_cycle_config(env: Mapping[str, str]) -> CycleConfig:
     start = _parse_time(env, "TARS_CYCLE_START_AT")
     end = _parse_time(env, "TARS_CYCLE_END_AT")
@@ -91,7 +96,7 @@ def load_cycle_config(env: Mapping[str, str]) -> CycleConfig:
         day = int(env.get("TARS_CYCLE_START_DAY", "").strip())
     except ValueError:
         raise CycleConfigError("TARS_CYCLE_START_DAY must be a whole number") from None
-    return CycleConfig(start.astimezone(UTC) if start.tzinfo else start, end, day)
+    return CycleConfig(_to_utc(start), _to_utc(end), day)
 
 
 def propose_next_cycle(prev_end: datetime, start_day: int) -> CycleBounds:
