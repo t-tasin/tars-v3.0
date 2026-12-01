@@ -59,7 +59,8 @@ work's cost in units of the costliest step measured (see `schema_check.VALIDATIO
 
 - the scan: two steps per array or object plus one per four entries in it; one more per
   string that is not ASCII and one per 1,024 of its characters (the encoding check);
-- two steps per subschema applied to a value, plus one per keyword in it;
+- two steps per subschema applied to a value, plus one per keyword in it, plus one per type
+  name after the first in a `type` list;
 - one step per property or item visited by `properties`, `additionalProperties`,
   `prefixItems`, `items` and `contains`; one per name checked by `required`;
 - `enum` and `const`: two per comparison, one per value popped, one per pair an array
@@ -391,6 +392,7 @@ class _Evaluator:
 
     def type_(self, schema: dict[str, Any], value: Any, inst: Any, path: Path, rec: bool) -> bool:
         names = [value] if isinstance(value, str) else value
+        self.charge(len(names) - 1)  # the keyword itself is charged by `check`
         for name in names:
             if _is_type(inst, name):
                 return True

@@ -540,3 +540,10 @@ def test_the_reviewed_long_integer_schema_passed_directly_ends_in_few_steps():
     result = evaluate(C1_SCHEMA, instance, budget=300_000)
     # every divisor is beyond the limit, so `multipleOf` fails each, `anyOf` fails, `not` holds
     assert result.valid and result.steps_used < 477 * 27 * 8
+
+
+def test_a_list_of_type_names_is_charged_per_name():
+    names = ["null", "boolean", "object", "array", "string", "integer", "number"]
+    one = evaluate({"type": "number"}, 1.5, budget=BIG).steps_used
+    seven = evaluate({"type": names}, 1.5, budget=BIG).steps_used
+    assert seven - one >= len(names) - 1

@@ -258,6 +258,19 @@ def nested_items() -> tuple[dict, str]:
     return items(sub), fill("[" * 29 + "1" + "]" * 29)
 
 
+TYPE_NAMES = ["null", "boolean", "object", "array", "string", "integer", "number"]
+
+
+def deep_paths() -> tuple[dict, str]:
+    """Each item's path is copied from a long schema path."""
+    sub: dict = {"items": {"type": "integer"}}
+    for _ in range(28):
+        sub = {"properties": {"a": sub}}
+    body = ",".join(["1"] * ((CAP - 200) // 2))
+    text = '{"a":' * 29 + "[" + body + "]" + "}" * 29
+    return {"type": "object", "properties": {"a": sub}}, text
+
+
 WORST = {
     "node-cap-anyof": lambda: (at_the_node_cap(), fill("1000000")),
     "array-enum": lambda: (
@@ -286,6 +299,21 @@ WORST = {
     "nested-items": nested_items,
     "float-multiple": lambda: (items({"multipleOf": 5e-324}), fill("1.7976931348623157e308")),
     "wide-strings": lambda: (items({"type": "string"}), fill('"\u00e9\u00e9\u00e9"')),
+    "type-list-matching-last": lambda: (
+        items(
+            {
+                "type": TYPE_NAMES,
+                "anyOf": [{"type": TYPE_NAMES}] * 3,
+                "allOf": [{"type": TYPE_NAMES}] * 3,
+            }
+        ),
+        fill("1.5"),
+    ),
+    "if-then-type-lists": lambda: (
+        items({"if": {"type": TYPE_NAMES}, "then": {"type": TYPE_NAMES}, "else": False}),
+        fill("1.5"),
+    ),
+    "deep-schema-paths": deep_paths,
 }
 
 
