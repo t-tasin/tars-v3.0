@@ -46,10 +46,11 @@ with the single failure `value_not_json`, before any keyword is looked at.
 
 Metering (each charge is made before the work it pays for):
 
-- one step per 16 values for the check that every number is finite;
+- the check that every number is finite: one step per array or object, plus one per four
+  values in it;
 - one step per subschema applied to a value, plus one per keyword in it;
 - one step per property or item visited by `properties`, `additionalProperties`,
-  `prefixItems`, `items` and `contains`; one per four names checked by `required`;
+  `prefixItems`, `items` and `contains`; one per name checked by `required`;
 - `enum` and `const`: one per comparison, one per compared value, one per 64 characters of
   a compared string;
 - comparing two numbers: one step when Python's own comparison is exact (two floats, two
@@ -258,21 +259,22 @@ class _Evaluator:
 
     def is_json(self, value: Any) -> bool:
         """Whether every number in `value` is finite (NaN and infinities are not JSON, and no
-        keyword is defined for them). One step per 16 values, by an explicit stack."""
-        stack = [value]
-        seen = 0
+        keyword is defined for them). One step per container plus one per four values in it,
+        charged before the container is read; containers wait on an explicit stack."""
+        if isinstance(value, float):
+            return math.isfinite(value)
+        if not isinstance(value, list | dict):
+            return True
+        stack: list[Any] = [value]
         while stack:
-            x = stack.pop()
-            seen += 1
-            if seen % 16 == 0:
-                self.charge()
-            if isinstance(x, float):
-                if not math.isfinite(x):
-                    return False
-            elif isinstance(x, list):
-                stack.extend(x)
-            elif isinstance(x, dict):
-                stack.extend(x.values())
+            container = stack.pop()
+            self.charge(1 + len(container) // 4)
+            for item in container.values() if isinstance(container, dict) else container:
+                if isinstance(item, float):
+                    if not math.isfinite(item):
+                        return False
+                elif isinstance(item, list | dict):
+                    stack.append(item)
         return True
 
     # -- equality, by an explicit stack
@@ -352,7 +354,7 @@ class _Evaluator:
     ) -> bool:
         if not isinstance(inst, dict):
             return True
-        self.charge(1 + len(value) // 4)
+        self.charge(1 + len(value))
         for name in value:
             if name not in inst:
                 return self.fail("required", path, rec)

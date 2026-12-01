@@ -6,7 +6,9 @@ gateway fetch anything, run for long, or recurse without bound. This module
 - refuses, before anything is reserved, a schema that is too large, too deep or has too many
   nodes, uses any keyword outside a fixed allow-list (which leaves out regular expressions),
   or refers to anything outside its own document;
-- builds the validator (always Draft 2020-12) with a registry that can retrieve nothing;
+- applies the schema with the gateway's own metered evaluator (`schema_eval`, Draft 2020-12
+  semantics for the allowed keywords), whose work is counted as it is done and stops at a
+  fixed budget, and which never formats the output or the schema;
 - bounds the model's output (size and nesting) before it is parsed, and turns any failure of
   the checking itself into an ordinary schema failure.
 """
@@ -16,14 +18,10 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from itertools import islice
 from typing import Any
 
-import jsonschema
-from referencing import Registry
-from referencing.exceptions import NoSuchResource
-
 from tars.gateway.errors import InvalidRequest
+from tars.gateway.schema_eval import BUDGET_EXCEEDED, check_keyword_shapes, evaluate
 
 MAX_SCHEMA_BYTES = 64 * 1024
 MAX_SCHEMA_DEPTH = 32
@@ -34,13 +32,11 @@ MAX_DATA_BYTES = 1024  # one `enum` entry or one `const`, serialised
 MAX_REQUIRED_NAMES = 200
 OUTPUT_BYTES_PER_TOKEN = 16
 OUTPUT_BYTES_SLACK = 4096
-# Two bounds on the work of applying a schema to an output, both decided before validating:
-# weight x values (about 6 microseconds each, many small values) and weight x serialised
-# bytes (the library builds each failing branch's error with a copy of the instance, so a
-# large value costs memory and time per branch). Measured worst inputs at the limits are in
-# the report and in tests/gateway/test_validation_bounds.py.
-MAX_VALIDATION_WORK = 40_000
-MAX_VALIDATION_BYTE_WORK = 50_000_000
+# The evaluator's step budget for one output. Chosen by measurement: the costliest shapes
+# found take at most about 0.46 microseconds a step, so a whole budget is at most about
+# 0.14 s of evaluation (under 0.2 s with parsing a 2 MB output), while an ordinary answer
+# of record lists costs about 0.4 steps a byte, so answers up to about 700 KB fit.
+VALIDATION_BUDGET = 300_000
 MAX_REPORTED_ERRORS = 5
 
 # The only keywords a schema object may use, grouped by what their value is. Everything else
@@ -50,10 +46,7 @@ MAX_REPORTED_ERRORS = 5
 # exponentially, or reach into data the walk never inspects), `$id`, `$anchor`,
 # `$dynamicRef`, `$vocabulary`, `dependencies`, `dependentSchemas`, `contentSchema`,
 # `unevaluated*`, `additionalItems`, `definitions` and anything unknown.
-#
-# With no references the schema is a tree, and each subschema is applied to each place in the
-# instance at most once, so evaluating costs at most (schema nodes) x (instance values). That
-# product is capped below (`MAX_VALIDATION_WORK`) before any validation runs.
+
 SUBSCHEMA_KEYWORDS = frozenset(
     {"items", "additionalProperties", "contains", "not", "if", "then", "else"}
 )
@@ -70,34 +63,22 @@ PLAIN_KEYWORDS = frozenset(
 DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema"
 
 
-def _retrieve_nothing(uri: str) -> Any:
-    raise NoSuchResource(ref=uri)
-
-
-_REGISTRY: Registry[Any] = Registry(retrieve=_retrieve_nothing)  # type: ignore[call-arg]
-
-
 def _keyword_reason(key: Any) -> str:
     text = str(key)
     return "schema_keyword_" + (text if len(text) <= 40 and set(text) <= _KEY_CHARS else "?")
 
 
-def _data_weight(key: str, value: Any) -> int:
-    """The extra work a data keyword costs per value, after checking its size caps."""
+def _check_data_caps(key: str, value: Any) -> None:
+    """The size caps of the data keywords."""
     if key == "enum" and isinstance(value, list):
         if len(value) > MAX_ENUM_ENTRIES:
             raise InvalidRequest("schema_enum_too_large")
         for entry in value:
             _check_data_size(entry)
-        return len(value)
-    if key == "const":
+    elif key == "const":
         _check_data_size(value)
-        return 1
-    if key == "required" and isinstance(value, list):
-        if len(value) > MAX_REQUIRED_NAMES:
-            raise InvalidRequest("schema_required_too_long")
-        return len(value)  # each name is looked up in the instance
-    return 0
+    elif key == "required" and isinstance(value, list) and len(value) > MAX_REQUIRED_NAMES:
+        raise InvalidRequest("schema_required_too_long")
 
 
 def _check_data_size(value: Any) -> None:
@@ -105,17 +86,15 @@ def _check_data_size(value: Any) -> None:
         raise InvalidRequest("schema_data_too_large")
 
 
-def _walk(schema: Any) -> int:
+def _walk(schema: Any) -> None:
     """Visit every subschema reachable through the allowed keywords, by an explicit stack,
     refusing any keyword not allowed and any value of the wrong shape, with the depth and
     node caps applied as it goes. Data values (`enum`, `const`...) are not walked."""
     stack: list[tuple[Any, int]] = [(schema, 1)]
     nodes = 0
-    weight = 0  # nodes plus the comparisons their data keywords make per value
     while stack:
         node, depth = stack.pop()
         nodes += 1
-        weight += 1
         if nodes > MAX_SCHEMA_NODES:
             raise InvalidRequest("schema_too_many_nodes")
         if depth > MAX_SCHEMA_DEPTH:
@@ -124,6 +103,7 @@ def _walk(schema: Any) -> int:
             continue
         if not isinstance(node, dict):
             raise InvalidRequest("schema_shape")
+        check_keyword_shapes(node)
         for key, value in node.items():
             if key in SUBSCHEMA_KEYWORDS:
                 stack.append((value, depth + 1))
@@ -136,56 +116,33 @@ def _walk(schema: Any) -> int:
                     raise InvalidRequest("schema_shape")
                 stack.extend((sub, depth + 1) for sub in value.values())
             elif key in PLAIN_KEYWORDS:
-                weight += _data_weight(key, value)
+                _check_data_caps(key, value)
                 if key == "$schema" and value != DRAFT_2020_12:
                     raise InvalidRequest("schema_draft_not_supported")
             else:
                 raise InvalidRequest(_keyword_reason(key))
-    return weight
 
 
 @dataclass(frozen=True)
 class CompiledSchema:
-    """A validator and its weight: the number of subschemas plus the comparisons their `enum`
-    and `const` keywords make against each output value."""
+    """A schema that passed every check above, ready to apply to outputs."""
 
-    validator: Any
-    nodes: int
-
-    def iter_errors(self, data: Any) -> Any:
-        return self.validator.iter_errors(data)
+    schema: dict[str, Any]
 
 
-def _count_values(data: Any) -> int:
-    """The number of JSON values in `data`, by an explicit stack."""
-    stack = [data]
-    count = 0
-    while stack:
-        value = stack.pop()
-        count += 1
-        if isinstance(value, dict):
-            stack.extend(value.values())
-        elif isinstance(value, list):
-            stack.extend(value)
-    return count
-
-
-def build_validator(schema: dict[str, Any] | None) -> Any:
-    """A Draft 2020-12 validator that can resolve only references inside `schema`, or None
-    for no schema. Raises `InvalidRequest` for anything unsafe or malformed; nothing else
-    escapes."""
+def build_validator(schema: dict[str, Any] | None) -> CompiledSchema | None:
+    """The checked schema, or None for no schema. Raises `InvalidRequest` for anything unsafe
+    or malformed; nothing else escapes."""
     if schema is None:
         return None
     try:
-        nodes = _walk(schema)
+        _walk(schema)
         if len(json.dumps(schema, ensure_ascii=False).encode("utf-8")) > MAX_SCHEMA_BYTES:
             raise InvalidRequest("schema_too_large")
-        jsonschema.Draft202012Validator.check_schema(schema)
-        validator = jsonschema.Draft202012Validator(schema, registry=_REGISTRY)
-        return CompiledSchema(validator, nodes)
+        return CompiledSchema(schema)
     except InvalidRequest:
         raise
-    except Exception:  # SchemaError, RecursionError, MemoryError, odd values
+    except Exception:  # a keyword of the wrong kind, RecursionError, MemoryError, odd values
         raise InvalidRequest("output_schema_invalid") from None
 
 
@@ -197,7 +154,8 @@ def _safe_path(path: Any) -> str:
     parts = []
     for part in path:
         text = str(part)
-        parts.append(text[:40] if set(text) <= _SAFE_KEY else "?")
+        # "*" stands for any additional property, whose name is never shown
+        parts.append(text[:40] if text == "*" or set(text) <= _SAFE_KEY else "?")
     return "/" + "/".join(parts)
 
 
@@ -243,7 +201,7 @@ def renderable(text: str) -> str:
 
 
 def check_output(
-    validator: Any, text: str, max_tokens: int
+    validator: CompiledSchema, text: str, max_tokens: int
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """The parsed output and no errors, or no output and error lines that name the failing
     place and rule only (never the offending value, which is model text). Never raises."""
@@ -260,24 +218,21 @@ def check_output(
             return None, ["output is not valid JSON"]
         if not isinstance(data, dict):
             return None, ["output must be a JSON object"]
-        weight = getattr(validator, "nodes", 1)
-        size = len(text.encode("utf-8", errors="replace"))
-        if weight * _count_values(data) > MAX_VALIDATION_WORK:
+        found = evaluate(
+            validator.schema, data, budget=VALIDATION_BUDGET, max_failures=MAX_REPORTED_ERRORS
+        )
+        if not found.valid and found.failures[0].keyword == BUDGET_EXCEEDED:
             return None, ["output is too large for the schema"]
-        if weight * size > MAX_VALIDATION_BYTE_WORK:
-            return None, ["output is too large for the schema"]
-        # Pull only as many errors as are reported, from the library's lazy iterator, and
-        # describe each by its path and keyword alone (never `.message` or `.context`).
-        found = list(islice(validator.iter_errors(data), MAX_REPORTED_ERRORS))
-        if not found:
+        if found.valid:
             # the value must be returnable: strict JSON (no NaN or infinity) in valid UTF-8
             try:
                 json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
             except ValueError:  # includes UnicodeEncodeError
                 return None, ["output cannot be returned as JSON"]
             return data, []
+        # a failure names a place in the schema and a keyword, never a value
         return None, [
-            f"{_safe_path(e.absolute_path)}: {e.validator} constraint failed" for e in found
+            f"{_safe_path(f.path)}: {f.keyword} constraint failed" for f in found.failures
         ]
-    except Exception:  # RecursionError, MemoryError, an unresolvable reference...
+    except Exception:  # RecursionError, MemoryError...
         return None, ["the schema could not be applied"]

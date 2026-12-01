@@ -12,7 +12,6 @@ from tars.gateway.schema_check import (
     MAX_SCHEMA_BYTES,
     MAX_SCHEMA_DEPTH,
     MAX_SCHEMA_NODES,
-    MAX_VALIDATION_WORK,
     build_validator,
     check_output,
 )
@@ -179,12 +178,15 @@ def test_the_2020_12_schema_uri_is_accepted():
     assert build_validator(schema) is not None
 
 
-def test_the_draft_is_always_2020_12():
-    import jsonschema
+def test_the_gateway_never_imports_a_third_party_validator():
+    """The gateway's own evaluator decides; the reference library is for tests only."""
+    import subprocess
+    import sys
 
-    assert isinstance(
-        build_validator({"type": "object"}).validator, jsonschema.Draft202012Validator
+    code = (
+        "import sys, tars.gateway.service, tars.gateway.app; sys.exit('jsonschema' in sys.modules)"
     )
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
 
 
 @pytest.mark.parametrize("name", ["http-ref", "https-ref", "file-ref", "dynamic-ref"])
@@ -194,39 +196,24 @@ async def test_a_remote_reference_is_never_looked_up(gw, fake, name):
         await gw.call(req(alias="fix-cheap", output_schema=REFUSED[name][0]))
 
 
-def test_the_registry_could_retrieve_nothing_even_if_a_reference_got_through():
-    """Defence in depth: the up-front check refuses references, and the registry would too."""
-    import jsonschema
-
-    from tars.gateway.schema_check import _REGISTRY
-
-    validator = jsonschema.Draft202012Validator(
-        {"properties": {"a": {"$ref": "http://127.0.0.1:9/x.json"}}}, registry=_REGISTRY
-    )
-    with pytest.raises(Exception, match="127.0.0.1"):
-        list(validator.iter_errors({"a": 1}))
-
-
 @pytest.mark.parametrize("failure", [RecursionError, MemoryError, ValueError])
 def test_any_failure_of_schema_checking_is_the_typed_error(monkeypatch, failure):
-    import jsonschema
-
-    def broken(schema):
+    def broken(node):
         raise failure("SECRET")
 
-    monkeypatch.setattr(jsonschema.Draft202012Validator, "check_schema", staticmethod(broken))
+    monkeypatch.setattr("tars.gateway.schema_check.check_keyword_shapes", broken)
     with pytest.raises(InvalidRequest) as e:
         build_validator(TRIAGE_SCHEMA)
     assert e.value.reason == "output_schema_invalid" and "SECRET" not in repr(e.value.detail())
 
 
 @pytest.mark.parametrize("failure", [RecursionError, MemoryError, KeyError])
-def test_any_failure_of_output_checking_becomes_a_schema_failure(failure):
-    class Broken:
-        def iter_errors(self, data):
-            raise failure("SECRET")
+def test_any_failure_of_output_checking_becomes_a_schema_failure(monkeypatch, failure):
+    def broken(*args, **kwargs):
+        raise failure("SECRET")
 
-    data, errors = check_output(Broken(), '{"a": 1}', 100)
+    monkeypatch.setattr("tars.gateway.schema_check.evaluate", broken)
+    data, errors = check_output(build_validator({"type": "object"}), '{"a": 1}', 100)
     assert data is None and errors == ["the schema could not be applied"]
 
 
@@ -293,10 +280,9 @@ def at_the_node_cap() -> dict:
     return {"type": "object", "properties": {"a": {"type": "array", "items": items}}}
 
 
-def test_a_schema_at_the_caps_applies_to_an_output_at_the_work_cap_in_well_under_a_second():
+def test_a_schema_at_the_caps_applies_to_an_output_within_the_budget_in_well_under_a_second():
     validator = build_validator(at_the_node_cap())
-    assert validator.nodes >= MAX_SCHEMA_NODES - 4
-    count = MAX_VALIDATION_WORK // validator.nodes - 3  # as many values as the work cap allows
+    count = 20  # each element is compared with every branch
     started = time.perf_counter()
     data, errors = check_output(validator, json.dumps({"a": list(range(count))}), 128_000)
     elapsed = time.perf_counter() - started
@@ -304,7 +290,7 @@ def test_a_schema_at_the_caps_applies_to_an_output_at_the_work_cap_in_well_under
     assert elapsed < 1.0
 
 
-def test_an_output_beyond_the_work_cap_is_refused_before_validation():
+def test_an_output_beyond_the_budget_is_refused_as_too_large_quickly():
     validator = build_validator(at_the_node_cap())
     started = time.perf_counter()
     data, errors = check_output(validator, json.dumps({"a": list(range(100_000))}), 128_000)
@@ -312,7 +298,7 @@ def test_an_output_beyond_the_work_cap_is_refused_before_validation():
     assert time.perf_counter() - started < 0.5
 
 
-def test_an_ordinary_schema_and_output_are_far_below_the_work_cap():
+def test_an_ordinary_schema_and_output_are_far_below_the_budget():
     schema = {
         "type": "object",
         "properties": {
@@ -330,14 +316,18 @@ def test_an_ordinary_schema_and_output_are_far_below_the_work_cap():
     assert check_output(build_validator(schema), out, 8000)[0] is not None
 
 
-def test_data_keywords_at_their_caps_are_accepted_and_weigh_into_the_estimate():
+def test_data_keywords_at_their_caps_are_accepted_and_applied():
     schema = {
         "type": "object",
         "properties": {"a": {"enum": [f"v{i}" for i in range(100)]}, "b": {"const": "c" * 900}},
         "required": [f"r{i}" for i in range(200)],
     }
-    plain = {"type": "object", "properties": {"a": {}, "b": {}}}
-    assert build_validator(schema).nodes == build_validator(plain).nodes + 100 + 1 + 200
+    out = {"a": "v99", "b": "c" * 900, **{f"r{i}": i for i in range(200)}}
+    assert check_output(build_validator(schema), json.dumps(out), 8000) == (out, [])
+    out["a"] = "v100"
+    assert check_output(build_validator(schema), json.dumps(out), 8000)[1] == [
+        "/a: enum constraint failed"
+    ]
 
 
 def test_a_schema_with_every_data_cap_met_applies_to_an_output_at_its_cap_quickly():
@@ -351,7 +341,7 @@ def test_a_schema_with_every_data_cap_met_applies_to_an_output_at_its_cap_quickl
         "required": [f"r{i}" for i in range(200)],
     }
     validator = build_validator(schema)
-    count = max(MAX_VALIDATION_WORK // validator.nodes - 3, 0)
+    count = 100
     started = time.perf_counter()
     data, errors = check_output(validator, json.dumps({"a": list(range(count))}), 128_000)
     # either validated or refused as too large for the schema, but never slow
@@ -361,26 +351,10 @@ def test_a_schema_with_every_data_cap_met_applies_to_an_output_at_its_cap_quickl
     assert check_output(validator, big, 128_000) == (None, ["output is too large for the schema"])
 
 
-def test_the_weight_of_each_allow_listed_keyword():
-    """One unit per subschema (so `properties`, `prefixItems`, `allOf`, `anyOf`, `oneOf`,
-    `items` and the rest count by their children), plus one per `enum` entry, one per
-    `const` and one per `required` name; plain keywords add nothing."""
-    assert build_validator({"type": "string", "minLength": 1, "title": "t"}).nodes == 1
-    assert build_validator({"enum": [1, 2, 3]}).nodes == 1 + 3
-    assert build_validator({"const": 1}).nodes == 1 + 1
-    assert build_validator({"required": ["a", "b"]}).nodes == 1 + 2
-    assert build_validator({"properties": {"a": {}, "b": {}}}).nodes == 1 + 2
-    assert build_validator({"anyOf": [{}, {}, {}]}).nodes == 1 + 3
-    assert build_validator({"prefixItems": [{}, {}], "items": {}}).nodes == 1 + 2 + 1
-
-
-def test_a_schema_whose_weight_is_mostly_required_names_is_refused_past_the_work_limit():
+def test_many_required_names_against_a_large_object_are_checked_within_the_budget():
     schema = {"type": "object", "required": [f"r{i}" for i in range(200)]}
-    validator = build_validator(schema)
-    assert validator.nodes == 201
-    values = MAX_VALIDATION_WORK // validator.nodes + 1
-    out = json.dumps({f"k{i}": i for i in range(values)})
-    assert check_output(validator, out, 128_000) == (None, ["output is too large for the schema"])
+    out = {f"r{i}": i for i in range(200)} | {f"k{i}": i for i in range(5000)}
+    assert check_output(build_validator(schema), json.dumps(out), 128_000) == (out, [])
 
 
 # ---- outputs that validate but could not be returned

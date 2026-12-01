@@ -214,8 +214,8 @@ def test_combinators_report_themselves_and_conditionals_report_the_branch():
 def test_failures_are_limited_and_evaluation_stops_there():
     result = evaluate({"items": {"type": "string"}}, list(range(10_000)), budget=BIG)
     assert len(result.failures) == MAX_FAILURES
-    # the finiteness check reads every value (one step per 16); the keywords stopped early
-    assert result.steps_used < 10_000 // 16 + 100
+    # the finiteness check reads every value (one step per four); the keywords stopped early
+    assert result.steps_used < 10_000 // 4 + 100
     result = evaluate({"items": {"type": "string"}}, [1, 2], budget=BIG, max_failures=1)
     assert len(result.failures) == 1
 
@@ -277,7 +277,7 @@ def test_a_large_number_of_required_names_is_charged():
     names = [f"r{i}" for i in range(200)]
     few = evaluate({"required": names[:1]}, {}, budget=BIG).steps_used
     many = evaluate({"required": names}, {n: 1 for n in names}, budget=BIG).steps_used
-    assert many >= few + 200 // 4 - 1
+    assert many >= few + 199
 
 
 # ---- depth
