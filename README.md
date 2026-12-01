@@ -18,7 +18,7 @@ cost control, grounding and verification, guard rails and measurement.
 
 ## Status
 
-Phase 0, bring-up. No application code yet.
+Phase 1, shared core, in progress.
 
 ## Safety
 
