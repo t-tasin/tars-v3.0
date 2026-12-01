@@ -402,6 +402,16 @@ async def test_run_capped_agent_must_name_its_run(ledger, migrator):  # COST-06
     assert (await cycle_row(migrator, FIRST_START))[3] == D(0)
 
 
+@pytest.mark.parametrize("purpose", [SMOKE, "triage.sort", "autopilot.fix"])
+async def test_an_explicit_run_cap_needs_a_run_id(ledger, migrator, purpose):  # COST-06
+    # SMOKE and triage have no per-run cap of their own; autopilot has one
+    with pytest.raises(RunIdRequired) as e:
+        await ledger.reserve(purpose=purpose, run_id=None, amount_usd=D("0.01"), run_cap_usd=D("1"))
+    assert e.value.purpose == purpose
+    assert await count(migrator, "budget_reservations") == 0
+    assert (await cycle_row(migrator, FIRST_START))[3] == D(0)
+
+
 async def test_run_cap_counts_every_purpose_of_the_run(ledger):  # COST-06
     run = uuid4()
     await ledger.reserve(purpose="autopilot.fix", run_id=run, amount_usd=D("1.5"))

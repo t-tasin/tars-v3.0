@@ -205,7 +205,7 @@ class Ledger:
         caps = self._budget.agent_caps.get(agent)
         if run_cap_usd is not None:
             run_cap_usd = _money(run_cap_usd, what="run cap", allow_zero=False)
-        if run_id is None and caps is not None and caps.per_run_usd is not None:
+        if run_id is None and (run_cap_usd is not None or (caps and caps.per_run_usd is not None)):
             raise RunIdRequired(purpose)
         now = self._clock().astimezone(UTC)
         for _ in range(_MAX_ATTEMPTS):

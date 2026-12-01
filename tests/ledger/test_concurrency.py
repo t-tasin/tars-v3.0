@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 from tars.ledger.errors import BudgetExhausted, HardStopReached, ReservationNotOpen
-from tars.ledger.reservations import Reservation
+from tars.ledger.reservations import Ledger, Reservation
 from tests.db.helpers import execute
 from tests.ledger.helpers import (
     FIRST_START,
@@ -257,4 +257,48 @@ async def test_reservations_and_settlements_racing_across_the_boundary_respect_t
     assert winners(results) == []
     figure = await cycle_spend(db_as("tars_readapi"), dt("2031-04-05T00:00Z"))
     assert figure.effective_usd == D(97)
+    await assert_books_balance(migrator)
+
+
+async def test_a_settlement_overrun_waits_for_a_reservation_in_flight_and_is_seen_after_it(
+    ledger, ledger_factory, migrator, migrated_db, clock, monkeypatch
+):  # COST-10
+    from tests.ledger.test_confirm_straddle import waiting_on_a_lock
+    from tests.waiting import stop, wait_until
+
+    await set_effective_spend(migrator, D("95"), clock())
+    first = await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("1"))  # effective 96
+
+    paused, proceed = asyncio.Event(), asyncio.Event()
+    original = Ledger._check_run_and_day
+
+    async def gated(self, *args, **kwargs):  # the first reservation holds its locks right here
+        if not paused.is_set():
+            paused.set()
+            await proceed.wait()
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Ledger, "_check_run_and_day", gated)
+    inflight = asyncio.create_task(
+        ledger_factory().reserve(purpose=SMOKE, run_id=None, amount_usd=D("0.5"))
+    )
+    await asyncio.wait_for(paused.wait(), WAIT)
+    overrun = asyncio.create_task(ledger_factory().settle(first.id, D("3")))
+    try:
+        await wait_until(lambda: waiting_on_a_lock(migrated_db, "budget_cycles"))
+        assert not overrun.done()  # it waits for the reservation in flight
+        proceed.set()
+        granted = await asyncio.wait_for(inflight, WAIT)  # it saw the old figures: 96.5 fits
+        await asyncio.wait_for(overrun, WAIT)
+    finally:
+        await stop(inflight)
+        await stop(overrun)
+    assert granted.amount_usd == D("0.5")
+    # the overrun is real money: every reservation from now on sees it (95 + 3 + 0.5 > 97)
+    with pytest.raises(HardStopReached):
+        await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("0.01"))
+    assert (await cycle_row(migrator, FIRST_START))[3:5] == (
+        D("0.5"),
+        D("98"),
+    )  # the overrun is in the books
     await assert_books_balance(migrator)
