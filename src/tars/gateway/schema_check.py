@@ -9,19 +9,38 @@ gateway fetch anything, run for long, or recurse without bound. This module
 - applies the schema with the gateway's own metered evaluator (`schema_eval`, Draft 2020-12
   semantics for the allowed keywords), whose work is counted as it is done and stops at a
   fixed budget, and which never formats the output or the schema;
-- bounds the model's output (size and nesting) before it is parsed, and turns any failure of
-  the checking itself into an ordinary schema failure.
+- bounds the model's output in bytes before it is parsed, refuses a number literal longer
+  than `MAX_NUMBER_CHARS` without converting it, and turns any failure of the checking itself
+  into an ordinary schema failure.
+
+Cost of checking one output, end to end (the bound the gateway relies on): the encoding of
+the text (C, linear), `json.loads` (C, linear in practice; its cost per byte was measured for
+the costliest shapes and is what `MAX_OUTPUT_BYTES` was chosen from), and the evaluator, whose
+every step, including the scan for values that cannot be returned, is charged against
+`VALIDATION_BUDGET`. Nothing is serialised again: the value returned is the value checked.
 """
 
 from __future__ import annotations
 
+import gc
 import json
 import math
+import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from tars.gateway.errors import InvalidRequest
-from tars.gateway.schema_eval import BUDGET_EXCEEDED, check_keyword_shapes, evaluate
+from tars.gateway.schema_eval import (
+    BUDGET_EXCEEDED,
+    MAX_NUMBER_CHARS,
+    NOT_JSON,
+    TOO_DEEP,
+    check_keyword_shapes,
+    evaluate,
+)
 
 MAX_SCHEMA_BYTES = 64 * 1024
 MAX_SCHEMA_DEPTH = 32
@@ -32,11 +51,14 @@ MAX_DATA_BYTES = 1024  # one `enum` entry or one `const`, serialised
 MAX_REQUIRED_NAMES = 200
 OUTPUT_BYTES_PER_TOKEN = 16
 OUTPUT_BYTES_SLACK = 4096
-# The evaluator's step budget for one output. Chosen by measurement: the costliest shapes
-# found take at most about 0.46 microseconds a step, so a whole budget is at most about
-# 0.14 s of evaluation (under 0.2 s with parsing a 2 MB output), while an ordinary answer
-# of record lists costs about 0.4 steps a byte, so answers up to about 700 KB fit.
+# An absolute cap on an output's size, whatever its token budget (see the module docstring
+# and the report of measurements in tests/gateway/test_validation_bounds.py).
+MAX_OUTPUT_BYTES = 512 * 1024
+# The evaluator's step budget for one output, and the cost per step it was derived from:
+# the costliest shapes measured take at most `MEASURED_SECONDS_PER_STEP`, so a whole budget
+# is at most about 0.1 s of evaluation.
 VALIDATION_BUDGET = 300_000
+MEASURED_SECONDS_PER_STEP = 0.35e-6
 MAX_REPORTED_ERRORS = 5
 
 # The only keywords a schema object may use, grouped by what their value is. Everything else
@@ -86,6 +108,34 @@ def _check_data_size(value: Any) -> None:
         raise InvalidRequest("schema_data_too_large")
 
 
+_INT_LIMIT = 10**MAX_NUMBER_CHARS
+
+
+def _check_data(value: Any) -> None:
+    """Every value in a keyword's data is JSON the evaluator can use in bounded time: no
+    number that is not finite, no integer of more than `MAX_NUMBER_CHARS` digits, and nothing
+    that is not a JSON type. Walked by an explicit stack."""
+    stack = [value]
+    while stack:
+        x = stack.pop()
+        if x is None or isinstance(x, bool | str):
+            continue
+        if isinstance(x, int):
+            if not -_INT_LIMIT < x < _INT_LIMIT:
+                raise InvalidRequest("schema_number_too_long")
+        elif isinstance(x, float):
+            if not math.isfinite(x):
+                raise InvalidRequest("schema_number_not_finite")
+        elif isinstance(x, list):
+            stack.extend(x)
+        elif isinstance(x, dict):
+            if not all(isinstance(k, str) for k in x):
+                raise InvalidRequest("schema_shape")
+            stack.extend(x.values())
+        else:
+            raise InvalidRequest("schema_shape")
+
+
 def _walk(schema: Any) -> None:
     """Visit every subschema reachable through the allowed keywords, by an explicit stack,
     refusing any keyword not allowed and any value of the wrong shape, with the depth and
@@ -103,6 +153,9 @@ def _walk(schema: Any) -> None:
             continue
         if not isinstance(node, dict):
             raise InvalidRequest("schema_shape")
+        for key, value in node.items():
+            if key in PLAIN_KEYWORDS:
+                _check_data(value)
         check_keyword_shapes(node)
         for key, value in node.items():
             if key in SUBSCHEMA_KEYWORDS:
@@ -137,7 +190,8 @@ def build_validator(schema: dict[str, Any] | None) -> CompiledSchema | None:
         return None
     try:
         _walk(schema)
-        if len(json.dumps(schema, ensure_ascii=False).encode("utf-8")) > MAX_SCHEMA_BYTES:
+        text = json.dumps(schema, ensure_ascii=False, allow_nan=False)
+        if len(text.encode("utf-8")) > MAX_SCHEMA_BYTES:
             raise InvalidRequest("schema_too_large")
         return CompiledSchema(schema)
     except InvalidRequest:
@@ -159,40 +213,78 @@ def _safe_path(path: Any) -> str:
     return "/" + "/".join(parts)
 
 
-def _too_deep(text: str) -> bool:
-    """Whether brackets in `text` nest deeper than `MAX_OUTPUT_DEPTH`, scanned without
-    recursion and without parsing."""
-    depth = 0
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch in "[{":
-            depth += 1
-            if depth > MAX_OUTPUT_DEPTH:
-                return True
-        elif ch in "]}":
-            depth -= 1
-    return False
-
-
 def _reject_constant(name: str) -> Any:
     raise ValueError(name)
 
 
+class _NumberTooLong(Exception):
+    """A number literal in the output is longer than `MAX_NUMBER_CHARS`."""
+
+
+def _bounded_int(text: str) -> int:
+    if len(text) - text.startswith("-") > MAX_NUMBER_CHARS:  # refused before converting
+        raise _NumberTooLong
+    return int(text)
+
+
 def _finite_float(text: str) -> float:
+    if len(text) - text.startswith("-") > MAX_NUMBER_CHARS:
+        raise _NumberTooLong
     value = float(text)
     if not math.isfinite(value):  # "1e999" parses to infinity
         raise ValueError(text)
     return value
+
+
+# A run of more than `MAX_NUMBER_CHARS` characters that can make up a number literal. When the
+# text has none, no literal can be too long and the parser's own (C) number conversion is
+# used; otherwise every literal goes through the checking hooks above.
+_LONG_NUMBER_RUN = re.compile("[0-9.eE+]{" + str(MAX_NUMBER_CHARS + 1) + "}")
+
+# The cyclic garbage collector is paused while an output is parsed. Parsing builds a tree (no
+# cycles to collect), but each collection the allocations trigger walks every tracked object
+# in the process, so with it running the parse time grew with the size of the whole heap
+# (measured: 35 ms alone, 130 ms beside other live data, for the same 512 KiB). Pauses from
+# several threads are counted, and collection resumes only if it was on before the first.
+_gc_lock = threading.Lock()
+_gc_pauses = 0
+_gc_was_enabled = False
+
+
+@contextmanager
+def _gc_paused() -> Iterator[None]:
+    global _gc_pauses, _gc_was_enabled
+    with _gc_lock:
+        if _gc_pauses == 0:
+            _gc_was_enabled = gc.isenabled()
+            gc.disable()
+        _gc_pauses += 1
+    try:
+        yield
+    finally:
+        with _gc_lock:
+            _gc_pauses -= 1
+            if _gc_pauses == 0 and _gc_was_enabled:
+                gc.enable()
+
+
+def _parse(text: str) -> Any:
+    with _gc_paused():
+        if _LONG_NUMBER_RUN.search(text) is None:
+            return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+        return json.loads(
+            text,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+            parse_int=_bounded_int,
+        )
+
+
+_REFUSED = {
+    NOT_JSON: "output cannot be returned as JSON",
+    TOO_DEEP: "output is nested too deeply",
+    BUDGET_EXCEEDED: "output is too large for the schema",
+}
 
 
 def renderable(text: str) -> str:
@@ -206,30 +298,35 @@ def check_output(
     """The parsed output and no errors, or no output and error lines that name the failing
     place and rule only (never the offending value, which is model text). Never raises."""
     try:
-        if len(text.encode("utf-8", errors="replace")) > (
-            OUTPUT_BYTES_PER_TOKEN * max_tokens + OUTPUT_BYTES_SLACK
-        ):
+        if len(text) > MAX_OUTPUT_BYTES:  # every character is at least one byte
             return None, ["output is too long"]
-        if _too_deep(text):
-            return None, ["output is nested too deeply"]
+        size = len(text.encode("utf-8", errors="replace"))
+        if size > min(MAX_OUTPUT_BYTES, OUTPUT_BYTES_PER_TOKEN * max_tokens + OUTPUT_BYTES_SLACK):
+            return None, ["output is too long"]
         try:
-            data = json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+            data = _parse(text)
+        except _NumberTooLong:
+            return None, ["output has a number that is too long"]
+        except RecursionError:  # the parser's own guard against deep nesting
+            return None, ["output is nested too deeply"]
         except ValueError:
             return None, ["output is not valid JSON"]
         if not isinstance(data, dict):
             return None, ["output must be a JSON object"]
+        # The evaluator first scans the value for anything that could not be returned (a lone
+        # surrogate, nesting beyond the cap), charged like the rest; the value returned is the
+        # value checked, so it is never serialised again here.
         found = evaluate(
-            validator.schema, data, budget=VALIDATION_BUDGET, max_failures=MAX_REPORTED_ERRORS
+            validator.schema,
+            data,
+            budget=VALIDATION_BUDGET,
+            max_failures=MAX_REPORTED_ERRORS,
+            max_depth=MAX_OUTPUT_DEPTH,
         )
-        if not found.valid and found.failures[0].keyword == BUDGET_EXCEEDED:
-            return None, ["output is too large for the schema"]
         if found.valid:
-            # the value must be returnable: strict JSON (no NaN or infinity) in valid UTF-8
-            try:
-                json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
-            except ValueError:  # includes UnicodeEncodeError
-                return None, ["output cannot be returned as JSON"]
             return data, []
+        if found.failures[0].keyword in _REFUSED:
+            return None, [_REFUSED[found.failures[0].keyword]]
         # a failure names a place in the schema and a keyword, never a value
         return None, [
             f"{_safe_path(f.path)}: {f.keyword} constraint failed" for f in found.failures

@@ -1,18 +1,24 @@
-"""Applying a schema to an output is bounded by the work actually done (the evaluator's step
-budget), stops at the first few failures, never formats the output or the schema, and never
-runs on the event loop.
+"""Checking an output against a schema is bounded end to end: the output's size is capped
+before parsing (`MAX_OUTPUT_BYTES`), number literals are bounded in length, and every step of
+the evaluation, including the scan for values that cannot be returned, is charged against the
+step budget before it runs. The tests assert step counts, which do not depend on the machine,
+and one calibration test checks that no known shape costs more per step than the figure the
+budget was derived from. Wall-clock limits elsewhere are deliberately generous.
 
-Measured on the development machine with the earlier approach (a third-party validator behind
-a pre-estimate of the work), within every cap and limit then in force:
-  `not` over a 60 KB description in an `anyOf`, per value:     1.04 s
-  the same with a non-ASCII description:                         0.78 s
-  ten `not`-over-`anyOf` levels with a 58 KB description:       1.88 s
-  `oneOf` of two always-valid 30 KB subschemas, per value:       0.99 s
-  20 `anyOf` branches against a 2 MB string of wide characters:  0.24 s, 343 MB traced
-and three ordinary answers were refused as too large for their schema.
+Measured on the development machine with earlier approaches, within the caps then in force:
+  a third-party validator, `not` over a 60 KB description, per value:         1.04 s
+  the same, ten `not`-over-`anyOf` levels with a 58 KB description:          1.88 s
+  the same, 20 `anyOf` branches against a 2 MB string of wide characters:    0.24 s, 343 MB
+  the first metered evaluator, 27 `multipleOf` divisors of 2,150 digits
+    against 477 integers of 4,300 digits (quadratic arithmetic charged
+    linearly):                                                               1.18 s
+  the same, arrays compared against 50 array `enum` entries (queued
+    comparisons not charged):                                                0.35 s
+  parsing 2 MB of arrays nested 30 deep:                                     0.30 s, 88 MB
 """
 
 import asyncio
+import gc
 import json
 import threading
 import time
@@ -21,26 +27,40 @@ import tracemalloc
 import pytest
 
 from tars.gateway.schema_check import (
+    MAX_OUTPUT_BYTES,
+    MAX_OUTPUT_DEPTH,
     MAX_REPORTED_ERRORS,
     MAX_SCHEMA_NODES,
+    MEASURED_SECONDS_PER_STEP,
     VALIDATION_BUDGET,
+    _parse,
     build_validator,
     check_output,
 )
+from tars.gateway.schema_eval import BUDGET_EXCEEDED, evaluate
 from tests.gateway.helpers import TRIAGE_SCHEMA, all_calls, req, reservations, result
 
 TOO_LARGE = (None, ["output is too large for the schema"])
 MAX_TOKENS = 128_000
-SECONDS = 0.25
+GENEROUS_SECONDS = 1.0  # backed by the step counts; only catches something badly wrong
 PEAK_BYTES = 100 * 1024 * 1024
+CAP = MAX_OUTPUT_BYTES - 64
+
+
+def steps_for(schema: dict, text: str) -> int:
+    data = _parse(text)
+    return evaluate(schema, data, budget=VALIDATION_BUDGET, max_depth=MAX_OUTPUT_DEPTH).steps_used
 
 
 def measured(schema: dict, text: str, max_tokens: int = MAX_TOKENS):
-    """`check_output` on `text`, with its wall-clock time and traced peak memory."""
+    """`check_output` on `text`: its result, the best of three times, and the traced peak."""
     validator = build_validator(schema)
-    started = time.perf_counter()
     out = check_output(validator, text, max_tokens)
-    elapsed = time.perf_counter() - started  # timed without tracing, which slows Python down
+    elapsed = 1e9
+    for _ in range(3):  # timed without tracing, which slows Python down
+        started = time.perf_counter()
+        check_output(validator, text, max_tokens)
+        elapsed = min(elapsed, time.perf_counter() - started)
     tracemalloc.start()
     try:
         assert check_output(validator, text, max_tokens) == out
@@ -50,7 +70,17 @@ def measured(schema: dict, text: str, max_tokens: int = MAX_TOKENS):
     return out, elapsed, peak
 
 
-# ---- the shapes that were slow or large with the earlier approach
+def fill(unit: str) -> str:
+    """`{"a": [unit, unit, ...]}` as close to the byte cap as whole units allow."""
+    n = (CAP - 8) // (len(unit.encode()) + 1)
+    return '{"a":[' + ",".join([unit] * n) + "]}"
+
+
+def items(sub: dict) -> dict:
+    return {"type": "object", "properties": {"a": {"items": sub}}}
+
+
+# ---- shapes that were slow or large with earlier approaches
 
 
 def per_value(sub: dict, count: int) -> tuple[dict, str]:
@@ -65,15 +95,18 @@ def chain(description: str) -> dict:
     return {"anyOf": [sub]}
 
 
+LONG_DIVISOR = int("3" + "1" * 2149)
+
+
 HOSTILE = {
     "not-60kb-description": lambda: per_value(
         {"anyOf": [{"not": {"description": "d" * 60_000}}, True]}, 9_000
     ),
     "not-60kb-wide-description": lambda: per_value(
-        {"anyOf": [{"not": {"description": "é" * 30_000}}, True]}, 9_000
+        {"anyOf": [{"not": {"description": "\u00e9" * 30_000}}, True]}, 9_000
     ),
     "not-anyof-chain": lambda: per_value(chain("d" * 58_000), 1_700),
-    "not-anyof-chain-wide": lambda: per_value(chain("é" * 29_000), 1_700),
+    "not-anyof-chain-wide": lambda: per_value(chain("\u00e9" * 29_000), 1_700),
     "oneof-two-30kb": lambda: per_value(
         {
             "anyOf": [
@@ -85,17 +118,56 @@ HOSTILE = {
     ),
     "anyof-20-wide-string": lambda: (
         {"anyOf": [{"type": "array"}] * 20},
-        json.dumps({"a": "\u0080" * 1_000_000 + "\U0001f600"}, ensure_ascii=False),
+        json.dumps({"a": "\u0080" * (CAP // 2 - 20) + "\U0001f600"}, ensure_ascii=False),
+    ),
+    "anyof-1990-string": lambda: (
+        {"type": "object", "properties": {"a": {"anyOf": [{"type": "integer"}] * 1990}}},
+        json.dumps({"a": "x" * (CAP - 20)}),
+    ),
+    "not-900-under-allof-string": lambda: (
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string", "allOf": [{"not": {"type": "string"}}] * 900}},
+        },
+        json.dumps({"a": "x" * (CAP - 20)}),
+    ),
+    "long-integers-output": lambda: (
+        items({"not": {"anyOf": [{"multipleOf": 7 + i} for i in range(27)]}}),
+        json.dumps({"a": [int("7" * 4300)] * 100}),
     ),
 }
 
 
 @pytest.mark.parametrize("name", HOSTILE)
-def test_the_shapes_that_were_slow_are_fast_and_small(name):
+def test_the_shapes_that_were_slow_are_cheap(name):
     schema, text = HOSTILE[name]()
+    assert len(text.encode()) <= MAX_OUTPUT_BYTES
     (data, errors), elapsed, peak = measured(schema, text)
     assert (data is None) == bool(errors)
-    assert elapsed < SECONDS and peak < PEAK_BYTES
+    if data is not None or errors[0].endswith("constraint failed"):
+        assert steps_for(schema, text) <= VALIDATION_BUDGET
+    assert elapsed < GENEROUS_SECONDS and peak < PEAK_BYTES
+
+
+def test_the_long_integer_case_is_refused_before_any_arithmetic():
+    schema, text = HOSTILE["long-integers-output"]()
+    assert check_output(build_validator(schema), text, MAX_TOKENS) == (
+        None,
+        ["output has a number that is too long"],
+    )
+    reviewed = items({"not": {"anyOf": [{"multipleOf": LONG_DIVISOR + i} for i in range(27)]}})
+    result = evaluate(reviewed, {"a": [int("7" * 4300)] * 477}, budget=VALIDATION_BUDGET)
+    assert result.failures[0].keyword == "value_not_json" and result.steps_used < 300
+
+
+def test_the_array_equality_case_stops_at_the_budget():
+    entries = [[*range(199), 10**6 + i] for i in range(50)]
+    schema = items({"not": {"enum": entries}})
+    text = fill(json.dumps(list(range(200))).replace(" ", ""))
+    data = _parse(text)
+    result = evaluate(schema, data, budget=VALIDATION_BUDGET, max_depth=MAX_OUTPUT_DEPTH)
+    assert result.failures[0].keyword == BUDGET_EXCEEDED
+    assert VALIDATION_BUDGET < result.steps_used < VALIDATION_BUDGET + 300
 
 
 # ---- ordinary answers that the pre-estimate refused
@@ -154,29 +226,95 @@ LEGITIMATE = {"records": records_answer, "series": series_answer, "wide": wide_r
 @pytest.mark.parametrize("name", LEGITIMATE)
 def test_ordinary_answers_are_accepted(name):
     schema, out = LEGITIMATE[name]()
-    (data, errors), elapsed, _ = measured(schema, json.dumps(out))
+    (data, errors), _, _ = measured(schema, json.dumps(out))
     assert errors == [] and data == out
-    assert elapsed < SECONDS
+    assert steps_for(schema, json.dumps(out)) < VALIDATION_BUDGET // 4
 
 
-# ---- the worst case the budget allows
+# ---- the costliest shapes known: each runs until the budget stops it
 
 
 def at_the_node_cap() -> dict:
     """As many nodes as allowed, in the shape that costs the most per element: each element
     of an array is tried against a long list of failing branches."""
     branches = [{"const": 10**6 + i} for i in range(MAX_SCHEMA_NODES - 6)]
-    items = {"anyOf": [*branches, {"type": "integer"}]}
-    return {"type": "object", "properties": {"a": {"type": "array", "items": items}}}
+    return items({"anyOf": [*branches, {"type": "integer"}]})
 
 
-def test_a_schema_at_the_node_cap_against_an_output_at_the_byte_cap_ends_within_the_budget():
-    numbers = list(range(1_000_000, 1_000_000 + 227_000))  # just under the byte cap
-    text = json.dumps({"a": numbers})
-    assert 2_000_000 < len(text) <= 16 * MAX_TOKENS + 4096
-    (data, errors), elapsed, peak = measured(at_the_node_cap(), text)
-    assert (data, errors) == TOO_LARGE
-    assert elapsed < SECONDS and peak < PEAK_BYTES
+def many_keywords() -> tuple[dict, str]:
+    node = {
+        "type": ["integer", "number"], "minimum": 0, "maximum": 100, "exclusiveMinimum": -1,
+        "exclusiveMaximum": 101, "multipleOf": 1, "minLength": 0, "maxLength": 9, "minItems": 0,
+        "maxItems": 3, "minProperties": 0, "maxProperties": 3, "title": "t", "description": "d",
+        "$comment": "c", "default": 0, "examples": [], "enum": list(range(100)),
+    }  # fmt: skip
+    return items(node), fill("99")
+
+
+def nested_items() -> tuple[dict, str]:
+    sub: dict = {"type": "integer"}
+    for _ in range(29):
+        sub = {"items": sub}
+    return items(sub), fill("[" * 29 + "1" + "]" * 29)
+
+
+WORST = {
+    "node-cap-anyof": lambda: (at_the_node_cap(), fill("1000000")),
+    "array-enum": lambda: (
+        items({"not": {"enum": [[*range(199), 10**6 + i] for i in range(50)]}}),
+        fill(json.dumps(list(range(200))).replace(" ", "")),
+    ),
+    "short-array-enum": lambda: (
+        items({"not": {"enum": [[0] * 9 + [1000 + i] for i in range(100)]}}),
+        fill("[" + ",".join(["0"] * 10) + "]"),
+    ),
+    "many-keywords": many_keywords,
+    "one-of-many": lambda: (items({"oneOf": [{"type": "string"}] * 1990 + [True]}), fill("1")),
+    "additional-properties": lambda: (
+        {
+            "type": "object",
+            "additionalProperties": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10**9,
+                "multipleOf": 1,
+            },
+        },
+        json.dumps({f"k{i}": i for i in range(CAP // 17)}),
+    ),
+    "empty-arrays": lambda: ({"type": "object"}, fill("[]")),
+    "nested-items": nested_items,
+    "float-multiple": lambda: (items({"multipleOf": 5e-324}), fill("1.7976931348623157e308")),
+    "wide-strings": lambda: (items({"type": "string"}), fill('"\u00e9\u00e9\u00e9"')),
+}
+
+
+@pytest.mark.parametrize("name", WORST)
+def test_the_costliest_shapes_stop_at_the_budget_within_the_caps(name):
+    schema, text = WORST[name]()
+    assert len(text.encode()) <= MAX_OUTPUT_BYTES
+    data = _parse(text)
+    result = evaluate(schema, data, budget=VALIDATION_BUDGET, max_depth=MAX_OUTPUT_DEPTH)
+    assert result.failures[0].keyword == BUDGET_EXCEEDED
+    assert VALIDATION_BUDGET < result.steps_used < VALIDATION_BUDGET + 300
+    (out, errors), elapsed, peak = measured(schema, text)
+    assert (out, errors) == TOO_LARGE
+    assert elapsed < GENEROUS_SECONDS and peak < PEAK_BYTES
+
+
+def test_no_known_shape_costs_more_per_step_than_the_budget_assumes():
+    """The budget was derived from the cost of a step on the costliest shapes. Best of three,
+    with three times slack for a slower machine: a failure means a charge is too low for the
+    work it pays for (or the machine is far slower than the one the figure came from)."""
+    for name, make in {**WORST, **{k: HOSTILE[k] for k in ("anyof-1990-string",)}}.items():
+        schema, text = make()
+        data = _parse(text)
+        best = 1e9
+        for _ in range(3):
+            started = time.perf_counter()
+            r = evaluate(schema, data, budget=VALIDATION_BUDGET, max_depth=MAX_OUTPUT_DEPTH)
+            best = min(best, time.perf_counter() - started)
+        assert best / r.steps_used < 3 * MEASURED_SECONDS_PER_STEP, name
 
 
 def test_the_budget_allows_a_large_ordinary_answer():
@@ -185,13 +323,54 @@ def test_the_budget_allows_a_large_ordinary_answer():
     for j in range(4):
         out[f"list{j}"] = [{"id": k, "name": f"name {k}", "ok": k % 2 == 0} for k in range(2_000)]
     text = json.dumps(out)
-    assert len(text) > 250_000
-    (data, errors), elapsed, _ = measured(schema, text)
-    assert errors == [] and data == out and elapsed < SECONDS
+    assert len(text) > 370_000
+    assert check_output(build_validator(schema), text, MAX_TOKENS) == (out, [])
+    assert steps_for(schema, text) < VALIDATION_BUDGET * 0.8
 
 
 def test_the_budget_is_a_named_count_of_steps():
     assert isinstance(VALIDATION_BUDGET, int) and VALIDATION_BUDGET > 100_000
+
+
+# ---- the parse
+
+
+def test_the_collector_is_on_again_after_checking_and_off_stays_off():
+    assert gc.isenabled()
+    check_output(build_validator({"type": "object"}), fill("[]"), MAX_TOKENS)
+    assert gc.isenabled()
+    gc.disable()
+    try:
+        check_output(build_validator({"type": "object"}), fill("[]"), MAX_TOKENS)
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+def test_parses_in_several_threads_leave_the_collector_on():
+    errors = []
+
+    def work():
+        try:
+            for _ in range(5):
+                check_output(build_validator({"type": "object"}), fill("[1]"), MAX_TOKENS)
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == [] and gc.isenabled()
+
+
+def test_a_number_run_inside_a_string_only_changes_the_parsing_route():
+    text = json.dumps({"a": "1" * 100, "b": [1, 2.5, -3]})
+    assert check_output(build_validator({"type": "object"}), text, MAX_TOKENS) == (
+        {"a": "1" * 100, "b": [1, 2.5, -3]},
+        [],
+    )
 
 
 # ---- what failures say
@@ -266,7 +445,7 @@ async def test_cancelled_during_the_validation_thread_the_call_is_still_recorded
 
 
 async def test_a_budget_failure_is_a_schema_failure_with_the_single_retry(gw, fake):
-    text = json.dumps({"a": list(range(1_000_000, 1_000_000 + 200_000))})
+    text = json.dumps({"a": list(range(1_000_000, 1_000_000 + 50_000))})
     fake.script = [result(text), result('{"a": [1]}')]
     out = await gw.call(req(alias="fix-cheap", output_schema=at_the_node_cap(), max_tokens=128_000))
     assert out.output == {"a": [1]} and len(fake.requests) == 2

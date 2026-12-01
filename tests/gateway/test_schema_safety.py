@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from tars.gateway.errors import InvalidRequest, SchemaValidationFailed
 from tars.gateway.schema_check import (
+    MAX_OUTPUT_BYTES,
     MAX_OUTPUT_DEPTH,
     MAX_SCHEMA_BYTES,
     MAX_SCHEMA_DEPTH,
@@ -293,7 +294,8 @@ def test_a_schema_at_the_caps_applies_to_an_output_within_the_budget_in_well_und
 def test_an_output_beyond_the_budget_is_refused_as_too_large_quickly():
     validator = build_validator(at_the_node_cap())
     started = time.perf_counter()
-    data, errors = check_output(validator, json.dumps({"a": list(range(100_000))}), 128_000)
+    text = json.dumps({"a": list(range(1_000_000, 1_050_000))})  # just under the byte cap
+    data, errors = check_output(validator, text, 128_000)
     assert (data, errors) == (None, ["output is too large for the schema"])
     assert time.perf_counter() - started < 0.5
 
@@ -347,7 +349,7 @@ def test_a_schema_with_every_data_cap_met_applies_to_an_output_at_its_cap_quickl
     # either validated or refused as too large for the schema, but never slow
     assert time.perf_counter() - started < 1.0
     assert (data is not None) != bool(errors)
-    big = json.dumps({"a": list(range(100_000))})
+    big = json.dumps({"a": list(range(1_000_000, 1_050_000))})  # just under the byte cap
     assert check_output(validator, big, 128_000) == (None, ["output is too large for the schema"])
 
 
@@ -396,3 +398,102 @@ async def test_plain_text_with_a_lone_surrogate_is_returned_renderable(gw, fake)
     out = await gw.call(req(alias="fix-cheap"))
     out.model_dump_json().encode("utf-8")  # does not raise
     assert out.text is not None and "ok" in out.text and "\ud800" not in out.text
+
+
+# ---- numbers: literal length and finiteness, in schemas and in outputs
+
+LONG = int("3" + "1" * 2149)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"multipleOf": LONG},
+        {"minimum": 10**40},
+        {"maximum": -(10**40)},
+        {"enum": [1, 10**40]},
+        {"const": {"a": [10**40]}},
+        {"default": 10**40},
+        {"examples": [[10**40]]},
+    ],
+    ids=["multipleOf", "minimum", "maximum", "enum", "const", "default", "examples"],
+)
+def test_a_schema_number_beyond_the_literal_limit_is_refused(schema):
+    with pytest.raises(InvalidRequest) as e:
+        build_validator(schema)
+    assert e.value.reason == "schema_number_too_long"
+
+
+def test_schema_numbers_at_the_literal_limit_are_accepted():
+    assert build_validator({"multipleOf": 10**40 - 1, "enum": [-(10**40) + 1, 2.5e-308]})
+
+
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"]
+)
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda b: {"const": b},
+        lambda b: {"enum": [1, b]},
+        lambda b: {"const": {"x": [b]}},
+        lambda b: {"default": b},
+        lambda b: {"minimum": b},
+        lambda b: {"multipleOf": b},
+    ],
+    ids=["const", "enum", "nested", "default", "minimum", "multipleOf"],
+)
+def test_a_schema_number_that_is_not_finite_is_refused_in_process(bad, make):
+    with pytest.raises(InvalidRequest) as e:
+        build_validator(with_prop(make(bad)))
+    assert e.value.reason in ("schema_number_not_finite", "output_schema_invalid")
+
+
+@pytest.mark.parametrize(
+    "value", [(1, 2), {1, 2}, b"x", object()], ids=["tuple", "set", "bytes", "object"]
+)
+def test_schema_data_that_is_not_json_is_refused(value):
+    with pytest.raises(InvalidRequest):
+        build_validator({"const": value})
+
+
+@pytest.mark.parametrize(
+    "literal",
+    ["1" * 41, "-" + "1" * 41, "1." + "0" * 39, "1" * 30 + "e" + "1" * 10, "7" * 4300],
+    ids=["int", "negative-int", "float", "exponent", "4300-digits"],
+)
+def test_an_output_number_beyond_the_literal_limit_is_a_schema_failure(literal):
+    data, errors = check_output(build_validator({"type": "object"}), '{"a": ' + literal + "}", 4000)
+    assert data is None and errors == ["output has a number that is too long"]
+
+
+def test_output_numbers_at_the_literal_limit_are_accepted():
+    nines = "9" * 40
+    text = '{"a": ' + nines + ', "b": -' + nines + ', "c": 1.2345678901234567e-300}'
+    assert check_output(build_validator({"type": "object"}), text, 1000)[0] == {
+        "a": int("9" * 40),
+        "b": -int("9" * 40),
+        "c": 1.2345678901234567e-300,
+    }
+
+
+def test_the_reviewed_long_integer_case_ends_quickly_on_both_sides():
+    divisors = [{"multipleOf": LONG + i} for i in range(27)]
+    schema = {"type": "object", "properties": {"a": {"items": {"not": {"anyOf": divisors}}}}}
+    with pytest.raises(InvalidRequest):
+        build_validator(schema)
+    text = json.dumps({"a": [int("7" * 4300)] * 100})  # 2 MB of them is beyond the byte cap
+    started = time.perf_counter()
+    data, errors = check_output(build_validator({"type": "object"}), text, MAX_TOKENS)
+    assert errors == ["output has a number that is too long"]
+    assert time.perf_counter() - started < 0.1  # was 1.35 s
+
+
+def test_an_output_beyond_the_absolute_byte_cap_is_refused_whatever_the_token_budget():
+    text = json.dumps({"a": "x" * MAX_OUTPUT_BYTES})
+    assert check_output(build_validator({"type": "object"}), text, MAX_TOKENS) == (
+        None,
+        ["output is too long"],
+    )
+    fits = json.dumps({"a": "x" * (MAX_OUTPUT_BYTES - 20)})
+    assert check_output(build_validator({"type": "object"}), fits, MAX_TOKENS)[0] is not None

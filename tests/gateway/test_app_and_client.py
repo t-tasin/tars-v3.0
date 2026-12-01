@@ -284,3 +284,21 @@ async def test_an_output_that_parses_to_infinity_is_a_schema_failure_not_a_serve
     body = {**BODY, "output_schema": {"type": "object"}}
     r = await raw.post("/v1/calls", json=body, headers=auth())
     assert r.status_code == 422 and r.json()["error"]["code"] == "schema_validation_failed"
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize(
+    "where",
+    ['{"const": %s}', '{"enum": [1, %s]}', '{"minimum": %s}', '{"multipleOf": %s}',
+     '{"properties": {"a": {"const": [{"x": %s}]}}}'],
+    ids=["const", "enum", "minimum", "multipleOf", "nested"],
+)  # fmt: skip
+async def test_a_schema_holding_a_non_finite_number_is_refused_at_the_door(
+    raw, fake, literal, where
+):
+    body = json.dumps({**BODY, "output_schema": "SCHEMA"}).replace('"SCHEMA"', where % literal)
+    r = await raw.post(
+        "/v1/calls", content=body, headers={**auth(), "content-type": "application/json"}
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    assert fake.requests == []

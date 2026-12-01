@@ -3,6 +3,7 @@ nothing from the instance or the schema text reaches a failure."""
 
 import json
 import threading
+import time
 
 import pytest
 
@@ -505,3 +506,37 @@ def test_a_schema_number_that_is_not_finite_never_validates_and_never_raises(bad
         schema = {"items": schema}
     result = evaluate(schema, instance, budget=BIG)
     assert not result.valid
+
+
+HUGE = 10**20_000 + 1  # far beyond the literal limit; only an in-process caller can build it
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"minimum": HUGE},
+        {"maximum": -HUGE},
+        {"exclusiveMinimum": HUGE},
+        {"exclusiveMaximum": HUGE},
+        {"multipleOf": HUGE},
+        {"enum": [HUGE, [HUGE], {"a": HUGE}]},
+        {"const": {"a": [HUGE]}},
+    ],
+    ids=["minimum", "maximum", "xmin", "xmax", "multipleOf", "enum", "const"],
+)
+@pytest.mark.parametrize("instance", [1.5e300, 3, 2**60 + 1, [1.5e-300]], ids=str)
+def test_a_schema_integer_beyond_the_limit_passed_directly_does_bounded_work(schema, instance):
+    """Such a number equals nothing and satisfies no bound or `multipleOf`, at a fixed charge,
+    so no arithmetic ever runs on it."""
+    wrapped = {"items": schema} if isinstance(instance, list) else schema
+    started = time.perf_counter()
+    result = evaluate(wrapped, instance, budget=BIG)
+    assert time.perf_counter() - started < 0.05
+    assert not result.valid and result.steps_used < 200
+
+
+def test_the_reviewed_long_integer_schema_passed_directly_ends_in_few_steps():
+    instance = {"a": [int("7" * 39)] * 477}
+    result = evaluate(C1_SCHEMA, instance, budget=300_000)
+    # every divisor is beyond the limit, so `multipleOf` fails each, `anyOf` fails, `not` holds
+    assert result.valid and result.steps_used < 477 * 27 * 8
