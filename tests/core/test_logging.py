@@ -111,3 +111,74 @@ def test_standard_library_and_structlog_records_share_one_line_format():
     records = [json.loads(line) for line in lines]
     assert [r["event"] for r in records] == ["native", "foreign"]
     assert all("level" in r and "timestamp" in r for r in records)
+
+
+def _stderr_of(emit) -> str:
+    original, buffer = sys.stderr, io.StringIO()
+    try:
+        sys.stderr = buffer
+        configure_logging(json=False, cache_loggers=False)
+        emit(get_logger("test"))
+    finally:
+        sys.stderr = original
+        configure_logging(cache_loggers=False)
+    return buffer.getvalue()
+
+
+def test_a_record_with_the_wrong_number_of_arguments_is_not_printed_raw():
+    out = _stderr_of(lambda _log: logging.getLogger("lib").error("bad args %s %s", SECRET))
+
+    assert SECRET not in out
+    assert "log.format_failed" in out and "TypeError" in out and "lib" in out
+
+
+def test_an_event_that_breaks_redaction_is_not_printed_raw():
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Frozen:
+        note: str
+
+    out = _stderr_of(lambda log: log.info("x", s=frozenset({Frozen(SECRET)}), note=SECRET))
+
+    assert SECRET not in out
+
+
+def test_an_object_whose_repr_and_str_raise_does_not_break_logging():
+    class Bad:
+        def __repr__(self) -> str:
+            raise RuntimeError(SECRET)
+
+    out = _stderr_of(lambda log: log.info("after", obj=Bad(), note=SECRET))
+
+    assert SECRET not in out and "after" in out
+
+
+def test_the_handler_reports_a_failure_without_the_record():
+    handler = logging.getLogger().handlers[0]
+    record = logging.LogRecord("lib", logging.ERROR, __file__, 1, "secret %s", (SECRET,), None)
+    original, buffer = sys.stderr, io.StringIO()
+    try:
+        sys.stderr = buffer
+        try:
+            raise OSError("disk")
+        except OSError:
+            handler.handleError(record)
+    finally:
+        sys.stderr = original
+
+    assert SECRET not in buffer.getvalue() and "log.format_failed" in buffer.getvalue()
+    assert "OSError" in buffer.getvalue()
+
+
+def test_a_raising_formatter_never_reaches_the_default_error_printer(monkeypatch):
+    from tars.core import redaction
+
+    def boom(_obj):
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr("tars.core.logging.redact_obj", boom)
+    out = _stderr_of(lambda log: log.info("hello", note=SECRET))
+
+    assert SECRET not in out and "log.format_failed" in out
+    assert redaction  # imported only to show the module under test is the real one

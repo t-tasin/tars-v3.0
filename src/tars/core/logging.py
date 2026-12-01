@@ -12,6 +12,8 @@ of defence every string in a log event is redacted before it is rendered.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
 import sys
 from typing import Any
@@ -30,16 +32,64 @@ def redact_log_event(
     return redact_obj(event_dict)
 
 
+_format_failures = 0
+
+
+def _failure_line(name: str, level: str, error: str, *, json_output: bool) -> str:
+    """The only thing written when a record cannot be rendered: no message, args or fields."""
+    global _format_failures
+    _format_failures += 1
+    fields = {
+        "event": "log.format_failed",
+        "logger": name,
+        "level": level,
+        "error": error,
+        "count": _format_failures,
+    }
+    if json_output:
+        return json.dumps(fields)
+    details = " ".join(f"{k}={v}" for k, v in fields.items() if k != "event")
+    return f"log.format_failed {details}"
+
+
 class _RedactingFormatter(structlog.stdlib.ProcessorFormatter):
-    """Renders a record through the processor chain, then redacts the finished line."""
+    """Renders a record through the processor chain, then redacts the finished line.
+
+    It never raises and never lets a record through unrendered: any failure yields the
+    fixed `log.format_failed` line, naming only the logger, level and error class.
+    """
 
     def __init__(self, *, json_output: bool, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._json = json_output
 
     def format(self, record: logging.LogRecord) -> str:
-        line = super().format(record)
-        return redact_json_text(line) if self._json else redact_text(line)
+        try:
+            line = super().format(record)
+            return redact_json_text(line) if self._json else redact_text(line)
+        except Exception as exc:
+            return _failure_line(
+                str(record.name), str(record.levelname), type(exc).__name__, json_output=self._json
+            )
+
+
+class _SafeHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """A stream handler whose error path prints a fixed line, never the record."""
+
+    def __init__(self, stream: Any, *, json_output: bool) -> None:
+        super().__init__(stream)
+        self._json = json_output
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        error = sys.exc_info()[1]
+        line = _failure_line(
+            str(getattr(record, "name", "")),
+            str(getattr(record, "levelname", "")),
+            type(error).__name__,
+            json_output=self._json,
+        )
+        with contextlib.suppress(Exception):  # nowhere left to report to
+            sys.stderr.write(line + "\n")
 
 
 def _copy_exc_info(
@@ -93,7 +143,7 @@ def configure_logging(
         cache_logger_on_first_use=cache_loggers,
     )
 
-    handler = logging.StreamHandler(sys.stderr)
+    handler = _SafeHandler(sys.stderr, json_output=json)
     handler.setFormatter(
         _RedactingFormatter(
             json_output=json,
@@ -106,6 +156,7 @@ def configure_logging(
             ],
         )
     )
+    logging.raiseExceptions = False  # nothing may print a record's text on a logging error
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(log_level)
