@@ -3,6 +3,7 @@ import secrets
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import asyncpg
@@ -238,3 +239,40 @@ def tracer(in_memory_exporter: InMemorySpanExporter) -> Iterator[Tracer]:
     provider.add_span_processor(SimpleSpanProcessor(in_memory_exporter))
     yield provider.get_tracer("tests")
     provider.shutdown()
+
+
+class FakeClock:
+    """A settable, injectable clock: call it for the current test time (UTC)."""
+
+    def __init__(self, start: str) -> None:
+        self._now = datetime.fromisoformat(start)
+
+    def __call__(self) -> datetime:
+        return self._now
+
+    def set(self, iso: str) -> None:
+        moment = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        self._now = moment.astimezone(UTC)
+
+    def advance(self, **timedelta_kwargs: float) -> None:
+        self._now += timedelta(**timedelta_kwargs)
+
+
+# Fictitious time inside the first test cycle (2031-03-02 to 2031-04-05).
+CLOCK_START = "2031-03-10T12:00:00+00:00"
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    """The test time source passed to ledger objects as `clock=`."""
+    return FakeClock(CLOCK_START)
+
+
+@pytest.fixture
+def db_clock(clock: FakeClock) -> FakeClock:
+    """The same clock; a ledger built with `cycle_sql="test_clock"` also asks the database
+    for the charging cycle as of this time (`tars_ensure_cycle_at`, which only the migrator
+    role may call), so the database and the code agree on "now"."""
+    return clock

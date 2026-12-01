@@ -19,11 +19,15 @@ dependencies = [
     "structlog>=26.1.0",
 ]
 
+[project.scripts]
+tars-admin = "tars.ops.admin:cli"
+
 [dependency-groups]
 dev = [
     "hypothesis>=6.170.27",
     "pytest",
     "pytest-asyncio",
+    "pytest-repeat>=0.9.4",
     "ruff",
     "testcontainers[postgres,redis]>=4.15.0",
 ]

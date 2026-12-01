@@ -248,3 +248,46 @@ async def test_phoenix_role_has_no_access_to_core_tables(db_as):  # SEC-04
     for t in EXPECTED_TABLES:
         with pytest.raises(InsufficientPrivilege):
             await execute(db_as("tars_phoenix"), f"SELECT 1 FROM {t}")
+
+
+async def test_gateway_reads_only_day_and_provider_figure_of_reconciliations(db_as):  # COST-08
+    migrator, gateway = db_as("tars_migrator"), db_as("tars_gateway")
+    await execute(
+        migrator,
+        "INSERT INTO usage_reconciliations(day, model, workspace_id, ledger_usd, provider_usd,"
+        " delta) VALUES ('2031-03-10', 'm', 'w', 1, 2, 1)",
+    )
+    assert await execute(
+        gateway, "SELECT day, sum(provider_usd) FROM usage_reconciliations GROUP BY day"
+    ) == [(dt("2031-03-10T00:00Z").date(), Decimal(2))]
+    for column in (
+        "model", "workspace_id", "ledger_usd", "delta", "delta_ratio", "settled",
+        "data_refreshed_at", "revisions", "first_read_at", "last_read_at", "alerted",
+    ):  # fmt: skip
+        with pytest.raises(InsufficientPrivilege):
+            await execute(gateway, f"SELECT {column} FROM usage_reconciliations")
+    with pytest.raises(InsufficientPrivilege):
+        await execute(gateway, "SELECT * FROM usage_reconciliations")
+
+
+async def test_gateway_cannot_write_reconciliations(db_as):
+    migrator, gateway = db_as("tars_migrator"), db_as("tars_gateway")
+    await execute(
+        migrator,
+        "INSERT INTO usage_reconciliations(day, model, workspace_id, ledger_usd, provider_usd,"
+        " delta) VALUES ('2031-03-10', 'm', 'w', 1, 2, 1)",
+    )
+    for statement in (
+        "INSERT INTO usage_reconciliations(day, model, workspace_id, ledger_usd, provider_usd,"
+        " delta) VALUES ('2031-03-11', 'm', 'w', 1, 2, 1)",
+        "UPDATE usage_reconciliations SET provider_usd=0",
+        "DELETE FROM usage_reconciliations",
+    ):
+        with pytest.raises(InsufficientPrivilege):
+            await execute(gateway, statement)
+
+
+async def test_other_roles_gain_no_reconciliation_access_from_the_gateway_grant(db_as):
+    for role in ("tars_pipeline", "tars_evals", "tars_notifier", "tars_control"):
+        with pytest.raises(InsufficientPrivilege):
+            await execute(db_as(role), "SELECT day FROM usage_reconciliations")
