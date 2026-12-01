@@ -22,8 +22,10 @@ than a pattern so that a long run of `eyJ` cannot cost quadratic time.
 What each kind catches, and what it does not:
   email          ASCII addresses whose last domain label is alphabetic. Not quoted local
                  parts or internationalised domains; not SSH remotes (`git@host:org/repo`).
-  phone          `+` plus 8-15 digits with at most one separator between digit groups (a
-                 longer run of digits is left whole, untouched), and North American shapes
+  phone          `+` plus 8-15 digits with at most one separator between digit groups; in a
+                 longer run the leading space-separated units holding 8-15 digits (a number
+                 or date after them stays; a run of mostly single digits is left alone),
+                 and North American shapes
                  `(ddd) ddd-dddd`, `ddd-ddd-dddd`, `ddd.ddd.dddd`, `ddd ddd dddd` with an
                  optional leading `1`. National formats without a `+` outside North America
                  are NOT caught. Three digit groups shaped `ddd ddd dddd` are false positives.
@@ -82,7 +84,7 @@ _BASIC = re.compile(
 )
 # The password runs to the last "@" before the end of the authority (/, ?, # or space).
 _URL_PASSWORD = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s/:@?#]{1,256}:([^\s/?#]{1,512})@(?=[^\s/?#])"
+    r"[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s/:@?#]{0,256}:([^\s/?#]{1,512})@(?=[^\s/?#])"
 )
 # `git@host:org/repo.git` is an SSH remote, not an address.
 _SSH_TAIL = re.compile(r":[\w.~-]+(?:/[\w.~-]*)+|:[\w.-]*\.git\b")
@@ -225,12 +227,38 @@ def _ipv4(text: str) -> Iterator[Span]:
             yield m.start(), m.end(), "ipv4"
 
 
+def _intl_phone_end(run: str) -> int | None:
+    """Length of the phone at the head of a `+` run, or None if there is none.
+
+    8-15 digits: the whole run. More: the longest leading space-separated units holding
+    8-15 digits (a following number or date stays); but a run of mostly single digits is
+    not a phone at all.
+    """
+    digits = sum(c.isdigit() for c in run)
+    if 8 <= digits <= 15:
+        return len(run)
+    if digits < 16:
+        return None
+    units = run.split(" ")
+    counts = [sum(c.isdigit() for c in unit) for unit in units]
+    if sum(1 for n in counts if n == 1) * 2 > len(units):
+        return None
+    total, best = 0, None
+    for index, count in enumerate(counts):
+        total += count
+        if total > 15:
+            break
+        if total >= 8:
+            best = index
+    return None if best is None else len(" ".join(units[: best + 1]))
+
+
 def _phone(text: str) -> Iterator[Span]:
     if "+" in text:
         for m in _PHONE_INTL.finditer(text):
-            digits = sum(c.isdigit() for c in m.group(0))
-            if 8 <= digits <= 15:
-                yield m.start(), m.end(), "phone"
+            length = _intl_phone_end(m.group(0))
+            if length is not None:
+                yield m.start(), m.start() + length, "phone"
     for m in _PHONE_NA.finditer(text):
         yield m.start(), m.end(), "phone"
 
@@ -403,7 +431,7 @@ _SECRET_KEY_SUFFIXES = (
     "credentials",
 )
 # Keys that name a count of tokens, not a token. An exact list: `access_tokens` is a secret.
-_COUNT_KEYS = set(
+_COUNT_KEYS = frozenset(
     _normal(name)
     for name in (
         "input_tokens",
@@ -421,10 +449,7 @@ _COUNT_KEYS = set(
 )
 
 
-def register_count_keys(*names: str) -> None:
-    """Declare more exact key names as token counts (not secrets); the tracing module
-    registers the usage attribute names it writes."""
-    _COUNT_KEYS.update(_normal(name) for name in names)
+_COUNT_SUFFIXES = ("tokens", "tokencount", "tokensused", "maxtoken")
 
 
 def _is_secret_key(key: object, value: object) -> bool:
@@ -434,12 +459,13 @@ def _is_secret_key(key: object, value: object) -> bool:
         return False
     if name in _COUNT_KEYS:
         return False
+    # A number under a key like `prompt_tokens` or `max_token` is a count, on every path
+    # (the JSON path wraps numbers in `_Number`); a string there still follows the rules.
+    if name.endswith(_COUNT_SUFFIXES) and isinstance(value, bool | int | float | Decimal | _Number):
+        return False
     if "privatekey" in name:
         return True
-    if not name.endswith(_SECRET_KEY_SUFFIXES):
-        return False
-    # A bare number under a plural (`tokens: 5`) is a count.
-    return not (name.endswith("tokens") and isinstance(value, bool | int | float | Decimal))
+    return name.endswith(_SECRET_KEY_SUFFIXES)
 
 
 def redact_obj(obj: Any) -> Any:
@@ -482,8 +508,18 @@ def _redact(obj: Any, depth: int) -> Any:
         return "[REDACTED:error]"
 
 
-def _is_secret_pair(obj: list | tuple) -> bool:
-    return len(obj) == 2 and isinstance(obj[0], str) and _is_secret_key(obj[0], obj[1])
+def _is_header_list(obj: list | tuple) -> bool:
+    """A list OF pairs, every pair a two-item list or tuple led by a string."""
+    return bool(obj) and all(
+        isinstance(item, list | tuple) and len(item) == 2 and isinstance(item[0], str)
+        for item in obj
+    )
+
+
+def _redact_header(pair: list | tuple, depth: int) -> Any:
+    if _is_secret_key(pair[0], pair[1]):
+        return type(pair)((redact_text(pair[0]), _SECRET))
+    return _redact(pair, depth)
 
 
 def _redact_value(obj: Any, depth: int) -> Any:
@@ -502,9 +538,10 @@ def _redact_value(obj: Any, depth: int) -> Any:
             for k, v in obj.items()
         }
     if isinstance(obj, list | tuple):
-        if _is_secret_pair(obj):
-            return type(obj)((redact_text(obj[0]), _SECRET))
-        items = [_redact(item, depth + 1) for item in obj]
+        if _is_header_list(obj):
+            items = [_redact_header(item, depth + 1) for item in obj]
+        else:
+            items = [_redact(item, depth + 1) for item in obj]
         return items if isinstance(obj, list) else tuple(items)
     if isinstance(obj, set | frozenset):
         items = [_redact(item, depth + 1) for item in obj]

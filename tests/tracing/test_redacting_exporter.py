@@ -272,3 +272,28 @@ def test_the_placeholder_span_keeps_scope_and_service_name(inner, monkeypatch):
     assert out.instrumentation_scope.name == "scope-name"
     assert out.resource.attributes["service.name"] == "svc"
     assert ADDRESS not in repr(dict(out.resource.attributes))
+
+
+def test_usage_counts_survive_and_token_secrets_do_not(tracer, inner):
+    with tracer.start_as_current_span("s") as span:
+        for name, value in {
+            "gen_ai.usage.input_tokens": 9,
+            "gen_ai.usage.output_tokens": 8,
+            "gen_ai.usage.cache_read.input_tokens": 7,
+            "gen_ai.usage.cache_creation.input_tokens": 6,
+            "prompt_tokens": 12,
+            "completion_tokens": 5,
+            "num_tokens": 3,
+        }.items():
+            span.set_attribute(name, value)
+        span.set_attribute("access_tokens", "abc123")
+        span.set_attribute("refresh_tokens", ["abc123"])
+        span.set_attribute("password", 1234)
+
+    [out] = inner.get_finished_spans()
+    attrs = dict(out.attributes)
+    assert [attrs[k] for k in ("prompt_tokens", "completion_tokens", "num_tokens")] == [12, 5, 3]
+    assert attrs["gen_ai.usage.input_tokens"] == 9
+    assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 6
+    assert attrs["access_tokens"] == attrs["password"] == "[REDACTED:secret]"
+    assert attrs["refresh_tokens"] == "[REDACTED:secret]"

@@ -81,13 +81,16 @@ class _SafeHandler(logging.StreamHandler):  # type: ignore[type-arg]
         self._json = json_output
 
     def handleError(self, record: logging.LogRecord) -> None:
-        error = sys.exc_info()[1]
-        line = _failure_line(
-            str(getattr(record, "name", "")),
-            str(getattr(record, "levelname", "")),
-            type(error).__name__,
-            json_output=self._json,
-        )
+        try:
+            error = sys.exc_info()[1]
+            line = _failure_line(
+                str(getattr(record, "name", "")),
+                str(getattr(record, "levelname", "")),
+                type(error).__name__,
+                json_output=self._json,
+            )
+        except Exception:  # even building the line failed: a constant, never the record
+            line = "log.format_failed"
         with contextlib.suppress(Exception):  # nowhere left to report to
             sys.stderr.write(line + "\n")
 

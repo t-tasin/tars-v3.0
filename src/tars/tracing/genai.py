@@ -15,12 +15,7 @@ from uuid import UUID
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer
 
 from tars.core.errors import describe_error
-from tars.core.redaction import (
-    redact_json_text,
-    redact_obj,
-    redact_text,
-    register_count_keys,
-)
+from tars.core.redaction import redact_json_text, redact_obj, redact_text
 
 Operation = Literal["chat", "embeddings", "rerank"]
 
@@ -28,9 +23,6 @@ INPUT_TOKENS = "gen_ai.usage.input_tokens"
 OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
 CACHE_READ_TOKENS = "gen_ai.usage.cache_read.input_tokens"
 CACHE_WRITE_TOKENS = "gen_ai.usage.cache_creation.input_tokens"
-
-# These are counts, not credentials: keep redaction from treating them as secret-named keys.
-register_count_keys(INPUT_TOKENS, OUTPUT_TOKENS, CACHE_READ_TOKENS, CACHE_WRITE_TOKENS)
 
 
 @contextmanager

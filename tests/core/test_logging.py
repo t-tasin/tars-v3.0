@@ -182,3 +182,44 @@ def test_a_raising_formatter_never_reaches_the_default_error_printer(monkeypatch
 
     assert SECRET not in out and "log.format_failed" in out
     assert redaction  # imported only to show the module under test is the real one
+
+
+def test_token_counts_in_a_log_line_are_kept_and_token_secrets_are_not():
+    out = _rendered(
+        json_output=True,
+        emit=lambda log: log.info(
+            "llm.done",
+            prompt_tokens=12,
+            completion_tokens=5,
+            num_tokens=3,
+            input_tokens=4,
+            access_tokens="abc123",
+            password=1234,
+        ),
+    )
+
+    record = json.loads(out)
+    assert [record[k] for k in ("prompt_tokens", "completion_tokens", "num_tokens")] == [12, 5, 3]
+    assert record["input_tokens"] == 4
+    assert (
+        record["access_tokens"] == "[REDACTED:secret]" and record["password"] == "[REDACTED:secret]"
+    )
+
+
+def test_handle_error_falls_back_to_a_constant_when_the_failure_line_cannot_be_built(monkeypatch):
+    import tars.core.logging as module
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError(SECRET)
+
+    handler = next(h for h in logging.getLogger().handlers if hasattr(h, "_json"))
+    record = logging.LogRecord("lib", logging.ERROR, __file__, 1, "x %s", (SECRET,), None)
+    monkeypatch.setattr(module, "_failure_line", broken)
+    original, buffer = sys.stderr, io.StringIO()
+    try:
+        sys.stderr = buffer
+        handler.handleError(record)  # must not raise
+    finally:
+        sys.stderr = original
+
+    assert buffer.getvalue().strip() == "log.format_failed"

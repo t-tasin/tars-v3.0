@@ -9,7 +9,6 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel
 
-import tars.tracing.genai  # noqa: F401 - registers the usage attribute names as counts
 from tars.core.redaction import redact_json_text, redact_obj, redact_text
 
 # Samples are assembled at runtime so that no source line looks like a real credential.
@@ -551,8 +550,7 @@ def test_more_credential_key_names_are_replaced(key):
     "key",
     ["input_tokens", "output_tokens", "total_tokens", "max_tokens", "max_token", "tokens_used",
      "token_count", "cache_read_tokens", "cache_write_tokens", "cache_creation_input_tokens",
-     "cache_read_input_tokens", "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens",
-     "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens"],
+     "cache_read_input_tokens"],
 )  # fmt: skip
 def test_exact_count_keys_keep_even_string_values(key):
     assert redact_obj({key: "42"}) == {key: "42"}
@@ -649,3 +647,95 @@ def test_tuple_and_object_keys_fall_back_to_redacted_text():
 
 def test_a_leaf_whose_conversion_fails_becomes_the_error_marker():
     assert redact_obj({"x": _BadStr()}) == {"x": "[REDACTED:error]"}
+
+
+# -- counts, phones followed by numbers, pairs, URL userinfo -------------------------------------
+
+USAGE = {
+    "prompt_tokens": 12,
+    "completion_tokens": 5,
+    "tokens": 7,
+    "num_tokens": 3,
+    "input_tokens": 4,
+}
+USAGE_NAMES = {
+    "gen_ai.usage.input_tokens": 9,
+    "gen_ai.usage.output_tokens": 8,
+    "gen_ai.usage.cache_read.input_tokens": 7,
+    "gen_ai.usage.cache_creation.input_tokens": 6,
+    "total_tokens": 1.5,
+    "max_token": 3,
+    "token_count": Decimal("2"),
+    "tokens_used": 5,
+}
+
+
+def test_usage_counts_survive_as_an_object():
+    assert redact_obj({"usage": USAGE}) == {"usage": USAGE}
+    assert redact_obj(USAGE_NAMES) == USAGE_NAMES
+
+
+def test_usage_counts_survive_as_json_text():
+    text = json.dumps({"usage": USAGE})
+    assert redact_json_text(text) == text
+    assert json.loads(redact_json_text(json.dumps({"usage": USAGE, "to": EMAIL})))["usage"] == USAGE
+    wide = '{"usage":{"prompt_tokens":12,"completion_tokens":5,"tokens":7,"num_tokens":3}}'
+    assert redact_json_text(wide) == wide
+    assert json.loads(redact_json_text(json.dumps(USAGE_NAMES | {"m": EMAIL}, default=str)))
+
+
+def test_a_secret_under_a_token_key_is_redacted_on_the_object_and_json_paths():  # OBS-03
+    secrets = {"access_tokens": "abc123", "refresh_tokens": ["abc123"], "password": 1234}
+    marker = "[REDACTED:secret]"
+
+    assert redact_obj(secrets) == dict.fromkeys(secrets, marker)
+    out = json.loads(redact_json_text(json.dumps(secrets)))
+    assert out == dict.fromkeys(secrets, marker)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "+14155550100 12345",
+        "call +14155550100 2026-12-01 ok",
+        "+44 20 7946 0958 2024",
+        "row: +14155550100 123456 items",
+    ],
+)
+def test_a_phone_followed_by_a_number_is_still_redacted(text):  # OBS-03
+    out = redact_text(text)
+    assert "[REDACTED:phone]" in out
+    assert "4155550100" not in out and "7946" not in out
+    assert redact_text(out) == out
+
+
+def test_the_trailing_number_or_date_is_preserved_where_it_is_separate():
+    assert redact_text("call +14155550100 2026-12-01 ok") == "call [REDACTED:phone] 2026-12-01 ok"
+    assert redact_text("row: +14155550100 123456 items") == "row: [REDACTED:phone] 123456 items"
+    assert redact_text("+14155550100 12345") == "[REDACTED:phone] 12345"
+    assert redact_text("+44 20 7946 0958 2024") == "[REDACTED:phone] 2024"
+
+
+def test_chained_phones_stay_linear_at_several_sizes():
+    for megabytes in (1, 2):
+        text = "+14155550100" * (megabytes * 1_000_000 // 12) + "1"
+        start = time.perf_counter()
+        out = redact_text(text)
+        assert time.perf_counter() - start < 10.0 and "4155550100" not in out
+
+
+def test_a_flat_two_item_list_is_not_a_header_pair():
+    assert redact_obj(["password", "email"]) == ["password", "email"]
+    assert redact_obj({"x": ("authorization", "basic")}) == {"x": ("authorization", "basic")}
+
+
+def test_a_list_of_pairs_is_a_header_list_and_a_mixed_list_is_not():
+    pairs = [("Authorization", "Basic abc"), ["Accept", "text"]]
+    assert redact_obj(pairs) == [("Authorization", "[REDACTED:secret]"), ["Accept", "text"]]
+    mixed = [("Authorization", "x"), "plain"]
+    assert redact_obj(mixed) == mixed
+
+
+def test_a_url_with_an_empty_user_has_its_password_redacted():
+    out = redact_text("redis://:" + "pw123456" + "@host:6379/0")
+    assert out == "redis://:[REDACTED:secret]@host:6379/0"
