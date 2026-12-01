@@ -30,6 +30,30 @@ def _attributes(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
     return redact_obj(dict(attributes or {}))
 
 
+class _RedactedSpan(ReadableSpan):
+    """A redacted copy that reports the original's dropped-item counts."""
+
+    def __init__(self, original: ReadableSpan, **fields: Any) -> None:
+        super().__init__(**fields)
+        self._dropped = (
+            original.dropped_attributes,
+            original.dropped_events,
+            original.dropped_links,
+        )
+
+    @property
+    def dropped_attributes(self) -> int:
+        return self._dropped[0]
+
+    @property
+    def dropped_events(self) -> int:
+        return self._dropped[1]
+
+    @property
+    def dropped_links(self) -> int:
+        return self._dropped[2]
+
+
 def _redact_span(span: ReadableSpan) -> ReadableSpan:
     events = [
         Event(
@@ -44,7 +68,8 @@ def _redact_span(span: ReadableSpan) -> ReadableSpan:
     status = span.status
     description = None if status.description is None else redact_json_text(status.description)
     resource = Resource(_attributes(span.resource.attributes), span.resource.schema_url)
-    return ReadableSpan(
+    return _RedactedSpan(
+        span,
         name=redact_text(span.name),
         context=span.context,
         parent=span.parent,
@@ -67,11 +92,13 @@ def _placeholder_span(span: ReadableSpan) -> ReadableSpan:
         return {str(i): PLACEHOLDER for i, _ in enumerate(attributes or {})}
 
     status = span.status
-    return ReadableSpan(
+    service = span.resource.attributes.get("service.name")
+    return _RedactedSpan(
+        span,
         name=PLACEHOLDER,
         context=span.context,
         parent=span.parent,
-        resource=Resource({}),
+        resource=Resource({"service.name": service} if isinstance(service, str) else {}),
         attributes=blank(span.attributes),
         events=[
             Event(PLACEHOLDER, blank(e.attributes), e.timestamp, limit=None) for e in span.events
@@ -81,6 +108,7 @@ def _placeholder_span(span: ReadableSpan) -> ReadableSpan:
         status=Status(status.status_code, None if status.description is None else PLACEHOLDER),
         start_time=span.start_time,
         end_time=span.end_time,
+        instrumentation_scope=span.instrumentation_scope,
     )
 
 

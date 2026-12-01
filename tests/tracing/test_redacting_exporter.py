@@ -235,3 +235,40 @@ def test_redacting_many_spans_is_fast(tracer, inner):
         with tracer.start_as_current_span(f"s{i}") as span:
             span.set_attribute("a", "plain text " * 20)
     assert time.perf_counter() - start < 10.0
+
+
+def test_dropped_counts_and_scope_are_kept_on_the_redacted_span(inner):
+    from opentelemetry.sdk.trace import SpanLimits
+
+    provider = TracerProvider(span_limits=SpanLimits(max_attributes=1, max_events=1))
+    provider.add_span_processor(SimpleSpanProcessor(RedactingSpanExporter(inner)))
+    with provider.get_tracer("scope-name", "1.2").start_as_current_span("s") as span:
+        span.set_attribute("a", 1)
+        span.set_attribute("b", 2)
+        span.add_event("e1")
+        span.add_event("e2")
+    provider.shutdown()
+
+    [out] = inner.get_finished_spans()
+    assert out.dropped_attributes == 1 and out.dropped_events == 1
+    assert out.instrumentation_scope.name == "scope-name"
+
+
+def test_the_placeholder_span_keeps_scope_and_service_name(inner, monkeypatch):
+    from opentelemetry.sdk.resources import Resource
+
+    def failing(_obj):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(redacting, "redact_obj", failing)
+    provider = TracerProvider(resource=Resource.create({"service.name": "svc", "x": ADDRESS}))
+    provider.add_span_processor(SimpleSpanProcessor(RedactingSpanExporter(inner)))
+    with provider.get_tracer("scope-name").start_as_current_span("s") as span:
+        span.set_attribute("a", SECRET)
+    provider.shutdown()
+
+    [out] = inner.get_finished_spans()
+    assert out.name == PLACEHOLDER
+    assert out.instrumentation_scope.name == "scope-name"
+    assert out.resource.attributes["service.name"] == "svc"
+    assert ADDRESS not in repr(dict(out.resource.attributes))

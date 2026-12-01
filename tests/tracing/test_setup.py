@@ -103,3 +103,20 @@ def test_current_trace_id_generates_one_without_a_span():
     first, second = current_trace_id(), current_trace_id()
     assert re.fullmatch(r"[0-9a-f]{32}", first) and re.fullmatch(r"[0-9a-f]{32}", second)
     assert first != second
+
+
+def test_a_provider_installed_by_something_else_is_returned_with_one_warning(fake_exporter, caplog):
+    other = TracerProvider()
+    trace.set_tracer_provider(other)
+    try:
+        with caplog.at_level("WARNING"):
+            provider = setup.setup_tracing("svc", "http://127.0.0.1:4317")
+            again = setup.setup_tracing("svc", "http://127.0.0.1:4317")
+
+        assert provider is other and again is other
+        assert fake_exporter.created == []
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 2 and "not configured" in warnings[0].getMessage()
+        assert setup._installed is None
+    finally:
+        other.shutdown()
