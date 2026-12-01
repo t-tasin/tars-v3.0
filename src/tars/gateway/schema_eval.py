@@ -40,14 +40,23 @@ Semantics, keyword by keyword:
 - `minItems`, `maxItems`, `minProperties`, `maxProperties`: size bounds (arrays, objects)
 - `title`, `description`, `default`, `examples`, `$comment`, `$schema`: ignored
 
-A keyword that applies to one kind of value is satisfied by every other kind.
+A keyword that applies to one kind of value is satisfied by every other kind. A value that
+holds a number that is not finite (NaN, an infinity: not JSON) is invalid under every schema,
+with the single failure `value_not_json`, before any keyword is looked at.
 
-Metering: one step per subschema applied to a value plus one per eight keywords in it; one
-step per property or item visited by `properties`, `additionalProperties`, `prefixItems`,
-`items` and `contains`; one per four names checked by `required`; `enum` and `const` one per
-compared value plus one per 64 characters of a compared string; numeric keywords two steps,
-plus one per 512 bits of an integer, and `multipleOf` eight more. Lengths cost nothing more,
-because Python stores a string's length.
+Metering (each charge is made before the work it pays for):
+
+- one step per 16 values for the check that every number is finite;
+- one step per subschema applied to a value, plus one per keyword in it;
+- one step per property or item visited by `properties`, `additionalProperties`,
+  `prefixItems`, `items` and `contains`; one per four names checked by `required`;
+- `enum` and `const`: one per comparison, one per compared value, one per 64 characters of
+  a compared string;
+- comparing two numbers: one step when Python's own comparison is exact (two floats, two
+  integers, or a float and an integer up to 2**53), otherwise 16 plus a share for the size
+  of each (by bits for an integer, by decimal exponent for a float);
+- `multipleOf`: one step for two integers, otherwise 32 plus twice those shares;
+- lengths cost nothing more, because Python stores a string's length.
 
 The evaluation recurses once per schema level only (instance depth never adds a frame, and
 equality walks by an explicit stack), so the schema depth cap bounds the stack.
@@ -55,6 +64,7 @@ equality walks by an explicit stack), so the schema depth cap bounds the stack.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
@@ -62,6 +72,7 @@ from typing import Any
 
 MAX_FAILURES = 5
 BUDGET_EXCEEDED = "validation_budget_exceeded"
+NOT_JSON = "value_not_json"
 TYPE_NAMES = frozenset({"null", "boolean", "object", "array", "string", "number", "integer"})
 _SIZE_KEYWORDS = frozenset(
     {"minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"}
@@ -163,14 +174,52 @@ def _kind(x: Any) -> str:
     raise TypeError("not a JSON value")
 
 
+_EXACT_IN_FLOAT = 2**53  # every integer up to this size is a float exactly
+
+
 def _exact(x: int | float) -> int | Fraction:
     """A number's exact value: an integer as itself, a float as the decimal its shortest text
     spells."""
     return x if isinstance(x, int) else Fraction(repr(x))
 
 
-def _number_cost(x: Any) -> int:
-    return 2 + (x.bit_length() // 512 if isinstance(x, int) else 0)
+def _native_order_is_exact(a: int | float, b: int | float) -> bool:
+    """Whether Python's own comparison of `a` and `b` gives the order of their exact values.
+
+    Two floats: rounding a decimal to a float never reverses an order, and a float's shortest
+    text rounds back to that float, so floats compare as their texts do. Two integers: exact.
+    An integer that a float holds exactly against a float: the same argument."""
+    if isinstance(a, float) and isinstance(b, float):
+        return True
+    if isinstance(a, int) and isinstance(b, int):
+        return True
+    n = a if isinstance(a, int) else b
+    return -_EXACT_IN_FLOAT <= n <= _EXACT_IN_FLOAT
+
+
+def _compare_cost(a: int | float, b: int | float) -> int:
+    """Steps for comparing two numbers: one when Python's comparison is exact, more (by size)
+    when one side must become a fraction."""
+    if _native_order_is_exact(a, b):
+        return 1
+    return 16 + _size_cost(a) + _size_cost(b)
+
+
+def _size_cost(x: int | float) -> int:
+    """How much bigger than a small number `x` is to compute with exactly: by bits for an
+    integer, by the decimal exponent for a float (its fraction's terms grow with it)."""
+    if isinstance(x, int):
+        return x.bit_length() // 512
+    if x == 0:
+        return 0
+    return int(abs(math.log10(abs(x)))) // 4
+
+
+def _compare(a: int | float, b: int | float) -> int:
+    """-1, 0 or 1 as the exact value of `a` is below, equal to or above that of `b`."""
+    if not _native_order_is_exact(a, b):
+        a, b = _exact(a), _exact(b)  # type: ignore[assignment]
+    return (a > b) - (a < b)
 
 
 def _is_type(inst: Any, name: str) -> bool:
@@ -207,9 +256,29 @@ class _Evaluator:
                 raise _Enough
         return False
 
+    def is_json(self, value: Any) -> bool:
+        """Whether every number in `value` is finite (NaN and infinities are not JSON, and no
+        keyword is defined for them). One step per 16 values, by an explicit stack."""
+        stack = [value]
+        seen = 0
+        while stack:
+            x = stack.pop()
+            seen += 1
+            if seen % 16 == 0:
+                self.charge()
+            if isinstance(x, float):
+                if not math.isfinite(x):
+                    return False
+            elif isinstance(x, list):
+                stack.extend(x)
+            elif isinstance(x, dict):
+                stack.extend(x.values())
+        return True
+
     # -- equality, by an explicit stack
 
     def equal(self, a: Any, b: Any) -> bool:
+        self.charge()
         stack = [(a, b)]
         while stack:
             x, y = stack.pop()
@@ -218,8 +287,8 @@ class _Evaluator:
             if kind != _kind(y):
                 return False
             if kind == "number":
-                self.charge(_number_cost(x) + _number_cost(y))
-                if _exact(x) != _exact(y):
+                self.charge(_compare_cost(x, y))
+                if _compare(x, y) != 0:
                     return False
             elif kind == "string":
                 self.charge(min(len(x), len(y)) // 64)
@@ -252,7 +321,7 @@ class _Evaluator:
         if schema is False:
             self.charge()
             return self.fail("false", path, rec)
-        self.charge(1 + len(schema) // 8)
+        self.charge(1 + len(schema))
         ok = True
         for key, value in schema.items():
             handler = _KEYWORDS.get(key)
@@ -395,10 +464,11 @@ class _Evaluator:
     ) -> bool:
         if _kind(inst) != "number":
             return True
-        self.charge(8 + _number_cost(inst) + _number_cost(value))
         if isinstance(inst, int) and isinstance(value, int):
+            self.charge(1 + _size_cost(inst) + _size_cost(value))
             multiple = inst % value == 0
         else:
+            self.charge(32 + 2 * (_size_cost(inst) + _size_cost(value)))
             multiple = (Fraction(_exact(inst)) / _exact(value)).denominator == 1
         return multiple or self.fail("multipleOf", path, rec)
 
@@ -439,16 +509,17 @@ class _Evaluator:
         return self.fail("maxProperties", path, rec)
 
 
-def _bound(keyword: str, holds: Callable[[Any, Any], bool]) -> Handler:
-    """A numeric bound keyword: `holds(instance, bound)` on exact values."""
+def _bound(keyword: str, holds: Callable[[int], bool]) -> Handler:
+    """A numeric bound keyword: `holds(order)`, where `order` is -1, 0 or 1 as the instance's
+    exact value is below, at or above the bound."""
 
     def handler(
         ev: _Evaluator, schema: dict[str, Any], value: Any, inst: Any, path: Path, rec: bool
     ) -> bool:
         if _kind(inst) != "number":
             return True
-        ev.charge(_number_cost(inst) + _number_cost(value))
-        return holds(_exact(inst), _exact(value)) or ev.fail(keyword, path, rec)
+        ev.charge(_compare_cost(inst, value))
+        return holds(_compare(inst, value)) or ev.fail(keyword, path, rec)
 
     return handler
 
@@ -468,10 +539,10 @@ _KEYWORDS: dict[str, Handler] = {
     "oneOf": _Evaluator.one_of,
     "not": _Evaluator.not_,
     "if": _Evaluator.if_,
-    "minimum": _bound("minimum", lambda n, b: n >= b),
-    "maximum": _bound("maximum", lambda n, b: n <= b),
-    "exclusiveMinimum": _bound("exclusiveMinimum", lambda n, b: n > b),
-    "exclusiveMaximum": _bound("exclusiveMaximum", lambda n, b: n < b),
+    "minimum": _bound("minimum", lambda order: order >= 0),
+    "maximum": _bound("maximum", lambda order: order <= 0),
+    "exclusiveMinimum": _bound("exclusiveMinimum", lambda order: order > 0),
+    "exclusiveMaximum": _bound("exclusiveMaximum", lambda order: order < 0),
     "multipleOf": _Evaluator.multiple_of,
     "minLength": _Evaluator.min_length,
     "maxLength": _Evaluator.max_length,
@@ -492,6 +563,8 @@ def evaluate(
     the evaluation as invalid with the single failure `validation_budget_exceeded`."""
     evaluator = _Evaluator(budget, max_failures)
     try:
+        if not evaluator.is_json(instance):
+            return EvalResult(False, (Failure(NOT_JSON, ()),), evaluator.steps)
         valid = evaluator.check(schema, instance, (), True)
     except _Over:
         return EvalResult(False, (Failure(BUDGET_EXCEEDED, ()),), evaluator.steps)

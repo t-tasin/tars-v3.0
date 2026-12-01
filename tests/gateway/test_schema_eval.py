@@ -9,6 +9,7 @@ import pytest
 from tars.gateway.schema_eval import (
     BUDGET_EXCEEDED,
     MAX_FAILURES,
+    NOT_JSON,
     Failure,
     SchemaShapeError,
     check_keyword_shapes,
@@ -213,7 +214,8 @@ def test_combinators_report_themselves_and_conditionals_report_the_branch():
 def test_failures_are_limited_and_evaluation_stops_there():
     result = evaluate({"items": {"type": "string"}}, list(range(10_000)), budget=BIG)
     assert len(result.failures) == MAX_FAILURES
-    assert result.steps_used < 100  # it did not walk the rest
+    # the finiteness check reads every value (one step per 16); the keywords stopped early
+    assert result.steps_used < 10_000 // 16 + 100
     result = evaluate({"items": {"type": "string"}}, [1, 2], budget=BIG, max_failures=1)
     assert len(result.failures) == 1
 
@@ -256,9 +258,19 @@ def test_comparing_long_strings_is_charged_by_length():
 
 
 def test_arithmetic_on_large_integers_is_charged_by_size():
-    small = evaluate({"multipleOf": 3, "minimum": 0}, 9, budget=BIG).steps_used
-    large = evaluate({"multipleOf": 3, "minimum": 0}, 3 * 10**4000, budget=BIG).steps_used
-    assert large >= small + 2 * (13_000 // 512)
+    small = evaluate({"multipleOf": 3}, 9, budget=BIG).steps_used
+    large = evaluate({"multipleOf": 3}, 3 * 10**4000, budget=BIG).steps_used
+    assert large >= small + 13_000 // 512  # 10**4000 has over 13,000 bits
+
+
+def test_exact_comparison_beyond_what_a_float_holds_is_charged_by_size():
+    native = evaluate({"minimum": 0.5}, 2**53, budget=BIG).steps_used
+    exact = evaluate({"minimum": 0.5}, 2**53 + 1, budget=BIG).steps_used
+    huge = evaluate({"minimum": 0.5}, 3 * 10**4000, budget=BIG).steps_used
+    assert native < exact - 10 < huge - 30
+    tiny = evaluate({"multipleOf": 1e-300}, 3, budget=BIG).steps_used
+    plain = evaluate({"multipleOf": 0.5}, 3, budget=BIG).steps_used
+    assert tiny >= plain + 2 * (300 // 4)
 
 
 def test_a_large_number_of_required_names_is_charged():
@@ -356,3 +368,40 @@ def test_neither_a_marker_in_the_output_nor_one_in_the_schema_reaches_a_failure(
     }
     result = evaluate(schema, json.loads(json.dumps({"a": marker, marker: marker})), budget=BIG)
     assert not result.valid and marker not in repr(result)
+
+
+# ---- numbers that are not JSON
+
+NON_FINITE = [float("nan"), float("inf"), float("-inf")]
+NUMBER_SCHEMAS = [
+    {},
+    True,
+    {"type": "number"},
+    {"minimum": 0},
+    {"maximum": 0},
+    {"exclusiveMinimum": 0, "exclusiveMaximum": 1},
+    {"multipleOf": 1},
+    {"multipleOf": 0.5},
+    {"enum": [1, 2.5]},
+    {"const": 1},
+    {"not": {"type": "string"}},
+]
+
+
+@pytest.mark.parametrize("schema", NUMBER_SCHEMAS)
+@pytest.mark.parametrize("number", NON_FINITE, ids=["nan", "inf", "-inf"])
+@pytest.mark.parametrize("where", ["alone", "in-array", "in-object", "deep"])
+def test_a_number_that_is_not_finite_is_never_valid_and_never_raises(schema, number, where):
+    """Such a value cannot come from parsing JSON (parsing refuses it), but the evaluator does
+    not rely on that: the value is invalid wherever it is, with a fixed failure."""
+    instance = {
+        "alone": number,
+        "in-array": [1, number],
+        "in-object": {"a": number},
+        "deep": {"a": [{"b": [number]}]},
+    }[where]
+    nested = schema if where == "alone" else {"items": schema, "additionalProperties": schema}
+    result = evaluate(nested, instance, budget=BIG)
+    assert not result.valid
+    assert result.failures == (Failure(NOT_JSON, ()),)
+    assert "nan" not in repr(result).lower() and "inf" not in repr(result).lower()
