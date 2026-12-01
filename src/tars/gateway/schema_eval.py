@@ -11,7 +11,11 @@ names, array indices, and `*` for an additional property (whose name comes from 
 The instance is what `json.loads` returns: `None`, `bool`, `int`, `float`, `str`, `list` and
 `dict`. A float is read as the decimal its shortest text spells (`repr`), so `0.1` is one
 tenth, the same value the caller is given back; all arithmetic on numbers is exact (Python
-integers and `Fraction`), never binary floating point.
+integers and `Fraction`), never binary floating point. A float beyond 2**53 is judged by that
+text too, not by its binary value: `2.0**71` prints as `2.3611832414348226e+21`, so it is
+below `maximum: 2361183241434822600000` here although the binary value is above, and it is
+not a `multipleOf: 2**70`. Callers over HTTP receive the same text, so they see the value
+that was judged; an in-process caller holding the float sees the binary value.
 
 Semantics, keyword by keyword:
 
@@ -40,24 +44,32 @@ Semantics, keyword by keyword:
 - `minItems`, `maxItems`, `minProperties`, `maxProperties`: size bounds (arrays, objects)
 - `title`, `description`, `default`, `examples`, `$comment`, `$schema`: ignored
 
-A keyword that applies to one kind of value is satisfied by every other kind. A value that
-holds a number that is not finite (NaN, an infinity: not JSON) is invalid under every schema,
-with the single failure `value_not_json`, before any keyword is looked at.
+A keyword that applies to one kind of value is satisfied by every other kind.
 
-Metering (each charge is made before the work it pays for):
+Before any keyword is looked at, the value is scanned once. It is invalid under every schema,
+with a single failure, when it is not JSON the gateway can return: `value_not_json` for a
+number that is not finite (NaN, an infinity), an integer of more than `MAX_NUMBER_CHARS`
+digits, or text with a lone surrogate; `value_too_deep` for nesting beyond `max_depth`. A
+schema passed straight to `evaluate` (not through `schema_check`) that holds a non-finite
+number never raises: that number equals nothing and satisfies no bound or `multipleOf`.
 
-- the check that every number is finite: one step per array or object, plus one per four
-  values in it;
+Metering. Every charge is made before the work it pays for, and is an upper bound on that
+work's cost in units of the costliest step measured (see `schema_check.VALIDATION_BUDGET`):
+
+- the scan: one step per array or object plus one per four entries in it; one more per 1,024
+  characters of a string that is not ASCII (the encoding check);
 - one step per subschema applied to a value, plus one per keyword in it;
 - one step per property or item visited by `properties`, `additionalProperties`,
   `prefixItems`, `items` and `contains`; one per name checked by `required`;
-- `enum` and `const`: one per comparison, one per compared value, one per 64 characters of
-  a compared string;
+- `enum` and `const`: one per comparison, one per value popped, one per pair an array
+  comparison queues (charged when it queues them), one per object key looked up, one per 64
+  characters of a compared string;
 - comparing two numbers: one step when Python's own comparison is exact (two floats, two
-  integers, or a float and an integer up to 2**53), otherwise 16 plus a share for the size
-  of each (by bits for an integer, by decimal exponent for a float);
-- `multipleOf`: one step for two integers, otherwise 32 plus twice those shares;
-- lengths cost nothing more, because Python stores a string's length.
+  integers, or a float and an integer up to 2**53), otherwise a fixed 32 (an exact fraction
+  of numbers within the literal limit, measured at most about 7 microseconds);
+- `multipleOf`: one step for two integers, otherwise a fixed 64 (measured at most about 16
+  microseconds);
+- lengths and sizes cost nothing more, because Python stores them.
 
 The evaluation recurses once per schema level only (instance depth never adds a frame, and
 equality walks by an explicit stack), so the schema depth cap bounds the stack.
@@ -74,6 +86,13 @@ from typing import Any
 MAX_FAILURES = 5
 BUDGET_EXCEEDED = "validation_budget_exceeded"
 NOT_JSON = "value_not_json"
+TOO_DEEP = "value_too_deep"
+# The longest number literal (digits, point and exponent; the sign is not counted) accepted.
+# Every finite double's shortest text fits in 23 characters ("2.2250738585072014e-308"
+# without its sign), and integers up to 39 digits cover 128-bit values, so ordinary numbers
+# pass. Longer integers make arithmetic cost grow with the square of their length.
+MAX_NUMBER_CHARS = 40
+_INT_LIMIT = 10**MAX_NUMBER_CHARS
 TYPE_NAMES = frozenset({"null", "boolean", "object", "array", "string", "number", "integer"})
 _SIZE_KEYWORDS = frozenset(
     {"minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"}
@@ -198,26 +217,30 @@ def _native_order_is_exact(a: int | float, b: int | float) -> bool:
     return -_EXACT_IN_FLOAT <= n <= _EXACT_IN_FLOAT
 
 
+# Measured costs of exact arithmetic on numbers within the literal limit (integers below
+# 10**40, floats of any finite exponent): a comparison through fractions takes at most about
+# 7 microseconds and a `multipleOf` through fractions about 16, so they are charged at the
+# rate of the budget's costliest steps.
+_FRACTION_COMPARE_STEPS = 32
+_FRACTION_MULTIPLE_STEPS = 64
+
+
 def _compare_cost(a: int | float, b: int | float) -> int:
-    """Steps for comparing two numbers: one when Python's comparison is exact, more (by size)
-    when one side must become a fraction."""
-    if _native_order_is_exact(a, b):
-        return 1
-    return 16 + _size_cost(a) + _size_cost(b)
+    """Steps for comparing two numbers: one when Python's comparison is exact, a fixed larger
+    charge when one side must become a fraction."""
+    return 1 if _native_order_is_exact(a, b) else _FRACTION_COMPARE_STEPS
 
 
-def _size_cost(x: int | float) -> int:
-    """How much bigger than a small number `x` is to compute with exactly: by bits for an
-    integer, by the decimal exponent for a float (its fraction's terms grow with it)."""
-    if isinstance(x, int):
-        return x.bit_length() // 512
-    if x == 0:
-        return 0
-    return int(abs(math.log10(abs(x)))) // 4
+def _finite(x: int | float) -> bool:
+    return isinstance(x, int) or math.isfinite(x)
 
 
-def _compare(a: int | float, b: int | float) -> int:
-    """-1, 0 or 1 as the exact value of `a` is below, equal to or above that of `b`."""
+def _compare(a: int | float, b: int | float) -> int | None:
+    """-1, 0 or 1 as the exact value of `a` is below, equal to or above that of `b`; None when
+    either is not a finite number (only a schema passed straight to `evaluate` can hold one),
+    which satisfies no comparison."""
+    if not (_finite(a) and _finite(b)):
+        return None
     if not _native_order_is_exact(a, b):
         a, b = _exact(a), _exact(b)  # type: ignore[assignment]
     return (a > b) - (a < b)
@@ -257,24 +280,49 @@ class _Evaluator:
                 raise _Enough
         return False
 
-    def is_json(self, value: Any) -> bool:
-        """Whether every number in `value` is finite (NaN and infinities are not JSON, and no
-        keyword is defined for them). One step per container plus one per four values in it,
-        charged before the container is read; containers wait on an explicit stack."""
-        if isinstance(value, float):
-            return math.isfinite(value)
-        if not isinstance(value, list | dict):
-            return True
-        stack: list[Any] = [value]
+    def scan(self, value: Any, max_depth: int | None) -> str | None:
+        """The failure keyword for a value that cannot be evaluated or returned, or None.
+
+        `value_not_json`: a number that is not finite (NaN, an infinity), an integer of more
+        than `MAX_NUMBER_CHARS` digits, or a string (value or key) with a lone surrogate.
+        `value_too_deep`: arrays and objects nested deeper than `max_depth`.
+        Charged before each container is read: one step plus one per four entries; a string
+        that is not ASCII costs one more step per 1,024 characters (the encoding check)."""
+        stack: list[tuple[Any, int]] = [([value], 0)]  # a wrapper, so the root is an entry
         while stack:
-            container = stack.pop()
+            container, depth = stack.pop()
+            if max_depth is not None and depth > max_depth:
+                return TOO_DEEP
             self.charge(1 + len(container) // 4)
-            for item in container.values() if isinstance(container, dict) else container:
+            if isinstance(container, dict):
+                for key in container:
+                    if not self._returnable_text(key):
+                        return NOT_JSON
+                items = container.values()
+            else:
+                items = container
+            for item in items:
                 if isinstance(item, float):
                     if not math.isfinite(item):
-                        return False
+                        return NOT_JSON
+                elif isinstance(item, int):
+                    if not isinstance(item, bool) and not -_INT_LIMIT < item < _INT_LIMIT:
+                        return NOT_JSON
+                elif isinstance(item, str):
+                    if not self._returnable_text(item):
+                        return NOT_JSON
                 elif isinstance(item, list | dict):
-                    stack.append(item)
+                    stack.append((item, depth + 1))
+        return None
+
+    def _returnable_text(self, text: str) -> bool:
+        if text.isascii():
+            return True
+        self.charge(len(text) // 1024)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
         return True
 
     # -- equality, by an explicit stack
@@ -290,7 +338,7 @@ class _Evaluator:
                 return False
             if kind == "number":
                 self.charge(_compare_cost(x, y))
-                if _compare(x, y) != 0:
+                if _compare(x, y) != 0:  # None (not finite) is never equal
                     return False
             elif kind == "string":
                 self.charge(min(len(x), len(y)) // 64)
@@ -299,6 +347,7 @@ class _Evaluator:
             elif kind == "array":
                 if len(x) != len(y):
                     return False
+                self.charge(len(x))  # every pair queued is paid for now
                 stack.extend(zip(x, y, strict=True))
             elif kind == "object":
                 if len(x) != len(y):
@@ -466,11 +515,13 @@ class _Evaluator:
     ) -> bool:
         if _kind(inst) != "number":
             return True
+        if not (_finite(value) and value > 0):  # possible only if `evaluate` is called directly
+            return self.fail("multipleOf", path, rec)
         if isinstance(inst, int) and isinstance(value, int):
-            self.charge(1 + _size_cost(inst) + _size_cost(value))
+            self.charge()
             multiple = inst % value == 0
         else:
-            self.charge(32 + 2 * (_size_cost(inst) + _size_cost(value)))
+            self.charge(_FRACTION_MULTIPLE_STEPS)
             multiple = (Fraction(_exact(inst)) / _exact(value)).denominator == 1
         return multiple or self.fail("multipleOf", path, rec)
 
@@ -521,7 +572,8 @@ def _bound(keyword: str, holds: Callable[[int], bool]) -> Handler:
         if _kind(inst) != "number":
             return True
         ev.charge(_compare_cost(inst, value))
-        return holds(_compare(inst, value)) or ev.fail(keyword, path, rec)
+        order = _compare(inst, value)
+        return (order is not None and holds(order)) or ev.fail(keyword, path, rec)
 
     return handler
 
@@ -558,15 +610,21 @@ IGNORED_KEYWORDS = frozenset({"title", "description", "default", "examples", "$c
 
 
 def evaluate(
-    schema: Any, instance: Any, *, budget: int, max_failures: int = MAX_FAILURES
+    schema: Any,
+    instance: Any,
+    *,
+    budget: int,
+    max_failures: int = MAX_FAILURES,
+    max_depth: int | None = None,
 ) -> EvalResult:
     """Whether `instance` satisfies `schema` (a schema already checked by `schema_check`), and
     at most `max_failures` places where it does not. Spending more than `budget` steps ends
     the evaluation as invalid with the single failure `validation_budget_exceeded`."""
     evaluator = _Evaluator(budget, max_failures)
     try:
-        if not evaluator.is_json(instance):
-            return EvalResult(False, (Failure(NOT_JSON, ()),), evaluator.steps)
+        refused = evaluator.scan(instance, max_depth)
+        if refused is not None:
+            return EvalResult(False, (Failure(refused, ()),), evaluator.steps)
         valid = evaluator.check(schema, instance, (), True)
     except _Over:
         return EvalResult(False, (Failure(BUDGET_EXCEEDED, ()),), evaluator.steps)

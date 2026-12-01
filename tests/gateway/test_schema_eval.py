@@ -7,9 +7,13 @@ import threading
 import pytest
 
 from tars.gateway.schema_eval import (
+    _FRACTION_COMPARE_STEPS,
+    _FRACTION_MULTIPLE_STEPS,
     BUDGET_EXCEEDED,
     MAX_FAILURES,
+    MAX_NUMBER_CHARS,
     NOT_JSON,
+    TOO_DEEP,
     Failure,
     SchemaShapeError,
     check_keyword_shapes,
@@ -155,8 +159,9 @@ CASES = [
     ({"multipleOf": 0.5}, "1e300", True),
     ({"multipleOf": 7}, "1e-300", False),
     ({"multipleOf": 1e-300}, "3", True),
-    ({"multipleOf": 3}, str(3 * 10**4000), True),
-    ({"multipleOf": 3}, str(3 * 10**4000 + 1), False),
+    ({"multipleOf": 3}, str(3 * 10**38), True),
+    ({"multipleOf": 3}, str(3 * 10**38 + 1), False),
+    ({"multipleOf": 10**39 + 7}, str((10**39 + 7) * 9), True),
     ({"multipleOf": 3}, '"x"', True),
     ({"multipleOf": 3}, "true", True),
     # lengths count code points
@@ -257,20 +262,15 @@ def test_comparing_long_strings_is_charged_by_length():
     assert cheap >= short + 1000 // 64
 
 
-def test_arithmetic_on_large_integers_is_charged_by_size():
-    small = evaluate({"multipleOf": 3}, 9, budget=BIG).steps_used
-    large = evaluate({"multipleOf": 3}, 3 * 10**4000, budget=BIG).steps_used
-    assert large >= small + 13_000 // 512  # 10**4000 has over 13,000 bits
-
-
-def test_exact_comparison_beyond_what_a_float_holds_is_charged_by_size():
+def test_exact_comparison_through_fractions_costs_its_fixed_charge():
+    """With numbers bounded in length, every numeric operation takes bounded time; the ones
+    that need fractions are charged their measured share."""
     native = evaluate({"minimum": 0.5}, 2**53, budget=BIG).steps_used
     exact = evaluate({"minimum": 0.5}, 2**53 + 1, budget=BIG).steps_used
-    huge = evaluate({"minimum": 0.5}, 3 * 10**4000, budget=BIG).steps_used
-    assert native < exact - 10 < huge - 30
-    tiny = evaluate({"multipleOf": 1e-300}, 3, budget=BIG).steps_used
-    plain = evaluate({"multipleOf": 0.5}, 3, budget=BIG).steps_used
-    assert tiny >= plain + 2 * (300 // 4)
+    assert exact - native == _FRACTION_COMPARE_STEPS - 1
+    integers = evaluate({"multipleOf": 3}, 10**39, budget=BIG).steps_used
+    fractions = evaluate({"multipleOf": 1e-300}, 3, budget=BIG).steps_used
+    assert fractions - integers == _FRACTION_MULTIPLE_STEPS - 1
 
 
 def test_a_large_number_of_required_names_is_charged():
@@ -405,3 +405,103 @@ def test_a_number_that_is_not_finite_is_never_valid_and_never_raises(schema, num
     assert not result.valid
     assert result.failures == (Failure(NOT_JSON, ()),)
     assert "nan" not in repr(result).lower() and "inf" not in repr(result).lower()
+
+
+# ---- numbers beyond the literal limit, and other values that are not returnable JSON
+
+C1_DIVISOR = int("3" + "1" * 2149)
+C1_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "a": {"items": {"not": {"anyOf": [{"multipleOf": C1_DIVISOR + i} for i in range(27)]}}}
+    },
+}
+
+
+def test_integers_beyond_the_literal_limit_are_not_evaluated():
+    """Long integers would make arithmetic cost grow with the square of their size; a value
+    holding one is refused by the scan before any keyword runs."""
+    instance = {"a": [int("7" * 4300)] * 477}
+    result = evaluate(C1_SCHEMA, instance, budget=300_000)
+    assert result.failures == (Failure(NOT_JSON, ()),)
+    assert result.steps_used < 200
+
+
+@pytest.mark.parametrize(
+    "number",
+    [10**MAX_NUMBER_CHARS, -(10**MAX_NUMBER_CHARS)],
+    ids=["positive", "negative"],
+)
+def test_the_integer_limit_is_the_literal_limit(number):
+    assert evaluate({}, {"n": number - (1 if number > 0 else -1)}, budget=BIG).valid
+    assert evaluate({}, {"n": number}, budget=BIG).failures == (Failure(NOT_JSON, ()),)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["\ud800", "x\udfffy", {"\ud800": 1}, ["ok", "\udc00"]],
+    ids=["high", "low", "key", "nested"],
+)
+def test_a_lone_surrogate_anywhere_is_not_returnable_json(value):
+    result = evaluate({}, {"a": value}, budget=BIG)
+    assert result.failures == (Failure(NOT_JSON, ()),)
+
+
+def test_paired_surrogates_and_other_text_are_fine():
+    assert evaluate({}, {"a": "café \U0001f600", "é": 1}, budget=BIG).valid
+
+
+def test_nesting_beyond_the_given_depth_is_its_own_failure():
+    deep: list = []
+    for _ in range(9):
+        deep = [deep]
+    assert evaluate({}, deep, budget=BIG, max_depth=10).valid
+    assert evaluate({}, [deep], budget=BIG, max_depth=10).failures == (Failure(TOO_DEEP, ()),)
+
+
+# ---- equality pays for what it queues
+
+
+def test_array_equality_is_charged_for_every_pair_it_queues():
+    """A difference in the last element ends the comparison after one pair; the queued pairs
+    must already be paid for."""
+    entries = [[*range(199), 10**6 + i] for i in range(50)]
+    one = evaluate({"enum": entries}, list(range(200)), budget=BIG).steps_used
+    assert one >= 50 * 200
+
+
+def test_the_reviewed_array_equality_shape_stops_at_the_budget_in_steps():
+    entries = [[*range(199), 10**6 + i] for i in range(50)]
+    schema = {"items": {"not": {"enum": entries}}}
+    result = evaluate(schema, [list(range(200))] * 2_000, budget=300_000)
+    assert result.failures == (Failure(BUDGET_EXCEEDED, ()),)
+    assert 300_000 < result.steps_used < 300_000 + 300
+
+
+# ---- schema values that are not JSON, when evaluate is called directly
+
+
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"]
+)
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda b: {"const": b},
+        lambda b: {"enum": [1, b]},
+        lambda b: {"const": [b]},
+        lambda b: {"minimum": b},
+        lambda b: {"maximum": b},
+        lambda b: {"exclusiveMinimum": b},
+        lambda b: {"exclusiveMaximum": b},
+        lambda b: {"multipleOf": b},
+    ],
+    ids=["const", "enum", "const-nested", "min", "max", "xmin", "xmax", "multipleOf"],
+)
+@pytest.mark.parametrize("instance", [5, 123.5, 99999999999999999999, [5]], ids=str)
+def test_a_schema_number_that_is_not_finite_never_validates_and_never_raises(bad, make, instance):
+    schema = make(bad)
+    if isinstance(instance, list):
+        schema = {"items": schema}
+    result = evaluate(schema, instance, budget=BIG)
+    assert not result.valid
