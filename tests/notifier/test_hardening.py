@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 from email.message import EmailMessage
 
 import pytest
@@ -282,3 +283,117 @@ async def test_credit_warnings_go_out_lowest_threshold_first_then_alerts_in_orde
     subjects = [m["Subject"].split(" for ")[0] for m, _ in recording_sender.sent]
     assert subjects[:3] == ["TARS credit at 50%", "TARS credit at 75%", "TARS credit at 90%"]
     assert len(subjects) == 5
+
+
+# A send past its deadline is stopped in every mode ---------------------------------------
+
+
+@pytest.mark.parametrize("stage", ["ehlo", "auth", "data"])
+@pytest.mark.parametrize("kind", ["starttls", "implicit"])
+async def test_the_deadline_stops_a_stalled_send_in_every_mode(kind, stage, request):
+    server = request.getfixturevalue(
+        "starttls_server" if kind == "starttls" else "implicit_tls_server"
+    )
+    server.stall = stage
+    server.stall_ehlo_index = 2 if kind == "starttls" else 1  # the EHLO after the handshake
+    sender = server.sender(deadline_seconds=1.0)
+    with pytest.raises(SmtpDeliveryError) as caught:
+        await asyncio.wait_for(sender.send(message(), OWNER), 15)
+    assert "TimeoutError" in str(caught.value)
+    # Only a message whose data was already on the wire may have been delivered.
+    assert caught.value.outcome_unknown is (stage == "data")
+    # The connection in use was closed, so the worker cannot finish the send afterwards.
+    assert server.stalled.is_set()
+    assert await asyncio.to_thread(server.connection_lost.wait, 5)
+    server.release()
+    if stage != "data":
+        assert server.received == []
+
+
+async def test_an_unknown_outcome_is_resent_once_and_then_given_up_on(
+    notifier_db, migrator, bus, recording_sender, log_entries
+):
+    await insert_notification(migrator)
+    recording_sender.fail_with = SmtpDeliveryError("TimeoutError", outcome_unknown=True)
+    await deliver_pending(notifier_db, recording_sender, OWNER, bus)
+    (row,) = await notification_rows(notifier_db)
+    assert row["delivery_status"] == "pending" and "may have been delivered" in row["last_error"]
+    await deliver_pending(
+        notifier_db, recording_sender, OWNER, bus
+    )  # the one resend, unknown again
+    (row,) = await notification_rows(notifier_db)
+    assert row["delivery_status"] == "failed" and row["attempts"] == 2
+    assert "may have been delivered" in row["last_error"]
+    ((_, first), (_, second)) = await event_types(migrator, "notification.failed")
+    assert (first["final"], second["final"]) == (False, True)
+    recording_sender.fail_with = None
+    assert await deliver_pending(notifier_db, recording_sender, OWNER, bus) == 0
+
+
+async def test_an_unknown_outcome_then_a_success_is_sent(
+    notifier_db, migrator, bus, recording_sender
+):
+    await insert_notification(migrator)
+    recording_sender.fail_with = SmtpDeliveryError("TimeoutError", outcome_unknown=True)
+    await deliver_pending(notifier_db, recording_sender, OWNER, bus)
+    recording_sender.fail_with = None
+    assert await deliver_pending(notifier_db, recording_sender, OWNER, bus) == 1
+    (row,) = await notification_rows(notifier_db)
+    assert row["delivery_status"] == "sent" and row["attempts"] == 2
+
+
+async def test_the_unknown_outcome_is_remembered_across_a_known_failure(
+    notifier_db, migrator, bus, recording_sender
+):
+    await insert_notification(migrator)
+    recording_sender.fail_with = SmtpDeliveryError("TimeoutError", outcome_unknown=True)
+    await deliver_pending(notifier_db, recording_sender, OWNER, bus)
+    recording_sender.fail_with = SmtpDeliveryError("SMTPServerDisconnected")
+    await deliver_pending(notifier_db, recording_sender, OWNER, bus)
+    (row,) = await notification_rows(notifier_db)
+    assert row["delivery_status"] == "pending" and "may have been delivered" in row["last_error"]
+    recording_sender.fail_with = SmtpDeliveryError("TimeoutError", outcome_unknown=True)
+    await deliver_pending(notifier_db, recording_sender, OWNER, bus)
+    (row,) = await notification_rows(notifier_db)
+    assert row["delivery_status"] == "failed"
+
+
+# A wedged holder of the delivery lock is noticed ------------------------------------------
+
+
+async def hold_lock(db):
+    conn = await db.engine.connect()
+    await conn.exec_driver_sql(f"SELECT pg_advisory_lock({delivery.DELIVERY_LOCK})")
+    return conn
+
+
+async def test_a_lock_held_too_long_is_logged_and_alerted_once(
+    db_as, migrator, bus, recording_sender, log_entries
+):
+    holder = await hold_lock(db_as("tars_notifier"))
+    try:
+        other = db_as("tars_notifier")
+        for _ in range(3):
+            assert (
+                await deliver_pending(
+                    other, recording_sender, OWNER, bus, lock_warn_after=timedelta(0)
+                )
+                == 0
+            )
+        alerts = [p for t, p in await event_types(migrator, "alert.raised")]
+        assert [a["kind"] for a in alerts] == ["notifier_delivery_stuck"]
+        assert any(e["event"] == "notifier.delivery_stuck" for e in log_entries)
+    finally:
+        await holder.invalidate()
+
+
+async def test_a_lock_held_briefly_is_only_noted(
+    db_as, migrator, bus, recording_sender, log_entries
+):
+    holder = await hold_lock(db_as("tars_notifier"))
+    try:
+        assert await deliver_pending(db_as("tars_notifier"), recording_sender, OWNER, bus) == 0
+        assert await event_types(migrator, "alert.raised") == []
+        assert not any(e["event"] == "notifier.delivery_stuck" for e in log_entries)
+    finally:
+        await holder.invalidate()

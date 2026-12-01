@@ -34,9 +34,9 @@ INTERVAL_SECONDS = 30
 
 
 class NotifierSettings(ServiceSettings):
-    smtp_host: str
+    smtp_host: str = Field(repr=False)
     smtp_port: int = 587
-    smtp_username: str
+    smtp_username: str = Field(repr=False)
     smtp_password: SecretStr
     smtp_starttls: bool = True
     smtp_implicit_tls: bool = False
@@ -76,7 +76,16 @@ def load_settings(**overrides: Any) -> NotifierSettings:
     try:
         return NotifierSettings(**overrides)
     except ValidationError as exc:
-        names = sorted({"TARS_" + str(e["loc"][0]).upper() for e in exc.errors() if e["loc"]})
+        names = {"TARS_" + str(e["loc"][0]).upper() for e in exc.errors() if e["loc"]}
+        if any(not e["loc"] for e in exc.errors()):  # the combination of settings is refused
+            names |= {
+                "TARS_SMTP_HOST",
+                "TARS_SMTP_USERNAME",
+                "TARS_SMTP_PASSWORD",
+                "TARS_SMTP_STARTTLS",
+                "TARS_SMTP_IMPLICIT_TLS",
+            }
+        names = sorted(names)
         raise SettingsError("missing or invalid settings: " + ", ".join(names)) from None
 
 

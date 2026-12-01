@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from email.message import EmailMessage
+from itertools import islice
 from typing import Any
 
 from tars.core.models import NotificationRow
@@ -183,11 +184,28 @@ def _render_credit(row: NotificationRow, line_order: Sequence[str]) -> EmailMess
     return _message(subject, lines)
 
 
+def _bounded(value: object, depth: int = 0) -> object:
+    """A copy of the value cut to what could be shown (depth, item count, text length), made
+    before redaction so that redaction never walks more than that."""
+    if isinstance(value, dict | list | tuple):
+        if depth > MAX_DEPTH:
+            return TRUNCATED
+        if isinstance(value, dict):
+            items = islice(value.items(), MAX_ITEMS + 1)
+            return {str(k)[:60]: _bounded(v, depth + 1) for k, v in items}
+        return [_bounded(v, depth + 1) for v in islice(value, MAX_ITEMS + 1)]
+    if isinstance(value, str):
+        return value[: MAX_VALUE_CHARS * 2]
+    return value
+
+
 def _fields(payload: dict[str, Any], skip: tuple[str, ...] = ("kind",)) -> list[str]:
-    shown = redact_obj({k: v for k, v in payload.items() if k not in skip})
+    wanted = islice((k for k in payload if k not in skip), MAX_FIELDS + 1)
+    shown = redact_obj({str(k)[:60]: _bounded(payload[k]) for k in wanted})
     lines = [f"{one_line(k, 60)}: {one_line(v)}" for k, v in list(shown.items())[:MAX_FIELDS]]
-    if len(shown) > MAX_FIELDS:
-        lines.append(f"... and {len(shown) - MAX_FIELDS} more fields ({TRUNCATED})")
+    total = sum(1 for k in payload if k not in skip)
+    if total > MAX_FIELDS:
+        lines.append(f"... and {total - MAX_FIELDS} more fields ({TRUNCATED})")
     return lines
 
 

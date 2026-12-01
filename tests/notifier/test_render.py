@@ -267,3 +267,32 @@ def test_too_many_fields_are_cut_with_a_visible_marker():
 def test_a_long_value_ends_with_the_marker():
     body = body_of(alert_row("something_new", {"detail": "a" * 1_000}))
     assert "[truncated]" in body
+
+
+def test_the_work_before_redaction_is_bounded_by_the_caps_not_the_payload(monkeypatch):
+    from tars.notifier import render as render_module
+
+    walked: list[int] = []
+    real = render_module.redact_obj
+
+    def count(obj):
+        def nodes(value) -> int:
+            if isinstance(value, dict):
+                return 1 + sum(nodes(k) + nodes(v) for k, v in value.items())
+            if isinstance(value, list | tuple):
+                return 1 + sum(nodes(v) for v in value)
+            return 1
+
+        walked.append(nodes(obj))
+        return real(obj)
+
+    monkeypatch.setattr(render_module, "redact_obj", count)
+    deep: object = "leaf"
+    for _ in range(300):
+        deep = {"k": deep}
+    payload = {f"f{i}": "x" * 100_000 for i in range(100)}
+    payload |= {"big": list(range(1_000_000)), "deep": deep}
+    body = body_of(alert_row("something_new", payload))
+    assert "truncated" in body
+    assert walked and max(walked) < 5_000
+    assert sum(len(str(v)) for v in payload.values() if isinstance(v, str)) > 5_000_000
