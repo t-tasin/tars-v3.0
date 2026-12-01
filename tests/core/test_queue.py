@@ -375,6 +375,21 @@ async def test_a_successful_job_stores_its_output_but_events_carry_none(redis, w
     assert "the answer" not in str([e.payload for _, e in events])
 
 
+async def test_secrets_and_addresses_in_job_output_are_not_stored(redis, worker_bus, gateway):
+    secret = "sk" + "-ant-" + "api03-" + "FAKE" * 3
+    address = "jane.doe@example.com"
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    canned = JobResult(
+        job_id=job.id, status="succeeded", output=f"use {secret}, then write to {address}"
+    )
+    await make_worker(redis, worker_bus, gateway, FakeExecutor(canned)).run_once(timeout=1.0)
+
+    stored = (await _row(gateway, job.id)).result["output"]
+    assert secret not in stored and address not in stored
+    assert stored == "use [REDACTED:anthropic_key], then write to [REDACTED:email]"
+
+
 # -- Delivery: at least once, bounded ---------------------------------------------------------
 
 

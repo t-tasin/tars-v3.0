@@ -6,7 +6,8 @@ Everything else does `log = get_logger(__name__)` and logs with key-value pairs:
     log.info("job.dispatched", job_id=str(job.id), purpose=job.purpose)
 
 Development renders a console view; production (`json=True`) renders one JSON object per
-line. Secrets must never be logged: log identifiers and counts, not payloads.
+line. Secrets must never be logged: log identifiers and counts, not payloads. As a last line
+of defence every string in a log event is redacted before it is rendered.
 """
 
 from __future__ import annotations
@@ -16,7 +17,16 @@ import sys
 
 import structlog
 
+from tars.core.redaction import redact_obj
+
 _configured = False
+
+
+def redact_log_event(
+    _logger: object, _method: str, event_dict: structlog.types.EventDict
+) -> structlog.types.EventDict:
+    """Structlog processor: redact every string in the event, including the message."""
+    return redact_obj(event_dict)
 
 
 def configure_logging(
@@ -46,7 +56,12 @@ def configure_logging(
     )
 
     structlog.configure(
-        processors=[*shared_processors, structlog.processors.format_exc_info, renderer],
+        processors=[
+            *shared_processors,
+            structlog.processors.format_exc_info,
+            redact_log_event,  # after exception formatting, so tracebacks are covered
+            renderer,
+        ],
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
         logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
         cache_logger_on_first_use=cache_loggers,

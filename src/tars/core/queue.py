@@ -35,6 +35,7 @@ from tars.core.events import Event
 from tars.core.jobspec import Executor, JobResult, JobSpec
 from tars.core.logging import get_logger
 from tars.core.models import JobRow
+from tars.core.redaction import redact_text
 
 log = get_logger(__name__)
 
@@ -215,7 +216,7 @@ class Worker:
             "artifacts_path": result.artifacts_path,
         }
         if result.status == "succeeded":
-            stored["output"] = result.output
+            stored["output"] = redact_text(result.output)
         else:
             stored["error_type"] = result.error_type
         stmt = (
