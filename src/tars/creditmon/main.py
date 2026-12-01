@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -27,7 +27,7 @@ from tars.core.settings import ServiceSettings
 from tars.creditmon.alerts import raise_alert_daily
 from tars.creditmon.reconcile import reconcile_window
 from tars.creditmon.thresholds import check_cycle_boundary, check_thresholds
-from tars.creditmon.usage_source import AnthropicAnalyticsSource, UsageSource
+from tars.creditmon.usage_source import AnthropicAnalyticsSource, UsageSource, UsageSourceError
 from tars.ledger.budget import BudgetConfig, load_budget_config
 from tars.ledger.reservations import Ledger, utcnow
 
@@ -35,6 +35,9 @@ log = get_logger(__name__)
 
 EVERY_MINUTE = {"second": 0}
 RECONCILE_SCHEDULE = {"hour": "0,6,12,18", "minute": 30}
+# One read may take a few minutes (the request limiter paces the pages); past this it is
+# abandoned so that it cannot block the runs after it.
+RECONCILE_DEADLINE = timedelta(minutes=15)
 
 
 class CreditmonSettings(ServiceSettings):
@@ -95,6 +98,7 @@ def build_creditmon(
     http: httpx.AsyncClient | None = None,
     clock: Callable[[], datetime] = utcnow,
     cycle_sql: Literal["server_now", "test_clock"] = "server_now",
+    reconcile_deadline: timedelta = RECONCILE_DEADLINE,
 ) -> CreditmonApp:
     """Wire the jobs. `source` is the provider reader; when None and the settings hold an
     Admin key, the real reader is built on `http`."""
@@ -104,12 +108,34 @@ def build_creditmon(
         )
     workspace = settings.anthropic_workspace_id
 
-    def guarded(name: str, work: Callable[[], Awaitable[object]]) -> Callable[[], Awaitable[None]]:
+    def guarded(
+        name: str,
+        work: Callable[[], Awaitable[object]],
+        *,
+        deadline: timedelta | None = None,
+        on_failure: Callable[[Exception, str], Awaitable[None]] | None = None,
+    ) -> Callable[[], Awaitable[None]]:
         async def run() -> None:
             try:
-                await work()
+                if deadline is None:
+                    await work()
+                else:
+                    async with asyncio.timeout(deadline.total_seconds()):
+                        await work()
             except Exception as exc:  # one failed run must not stop the others
-                log.error("creditmon.job_failed", job=name, error=describe_error(exc))
+                message = _safe_message(exc, deadline)
+                log.error(
+                    "creditmon.job_failed", job=name, error=describe_error(exc), message=message
+                )
+                if on_failure is not None:
+                    try:
+                        await on_failure(exc, message)
+                    except Exception as alert_exc:
+                        log.error(
+                            "creditmon.failure_alert_not_raised",
+                            job=name,
+                            error=describe_error(alert_exc),
+                        )
 
         return run
 
@@ -130,6 +156,19 @@ def build_creditmon(
             "reconciliation_unavailable",
             {"reason": "no_admin_key"},
             now=clock(),
+            subject={"reason": "no_admin_key"},
+        )
+
+    async def reconcile_failed(exc: Exception, message: str) -> None:
+        provider_side = isinstance(exc, UsageSourceError | TimeoutError | httpx.HTTPError)
+        reason = "provider_error" if provider_side else "internal_error"
+        await raise_alert_daily(
+            db,
+            bus,
+            "reconciliation_unavailable",
+            {"reason": reason, "detail": message or describe_error(exc)},
+            now=clock(),
+            subject={"reason": reason},
         )
 
     runners = {
@@ -141,7 +180,12 @@ def build_creditmon(
     for name in runners:
         registry.register(name, runners[name], **EVERY_MINUTE)
     if source is not None:
-        runners["reconcile_window"] = guarded("reconcile_window", reconcile)
+        runners["reconcile_window"] = guarded(
+            "reconcile_window",
+            reconcile,
+            deadline=reconcile_deadline,
+            on_failure=reconcile_failed,
+        )
         registry.register("reconcile_window", runners["reconcile_window"], **RECONCILE_SCHEDULE)
     else:
         # Hourly, but the alert goes out only if none was raised in the last 24 hours.
@@ -160,6 +204,16 @@ def build_creditmon(
     return CreditmonApp(
         registry=registry, runners=runners, reconcile_enabled=source is not None, announce=announce
     )
+
+
+def _safe_message(exc: Exception, deadline: timedelta | None) -> str:
+    """What may be logged about a failure besides its class. The reader's own errors are
+    built from constants and a status code only, never from the request or the response."""
+    if isinstance(exc, UsageSourceError):
+        return str(exc)
+    if isinstance(exc, TimeoutError) and deadline is not None:
+        return f"the job's deadline of {deadline.total_seconds():.0f} seconds passed"
+    return ""
 
 
 async def run() -> None:

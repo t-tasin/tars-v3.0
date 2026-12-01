@@ -1,6 +1,6 @@
 """The credit monitor process without an Admin key, and with one."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from pydantic import SecretStr
 
@@ -51,7 +51,6 @@ async def test_the_unavailable_alert_is_once_a_day(db, bus, budget):
     clock_now[0] = datetime(2031, 3, 11, 7, tzinfo=UTC)
     await app.announce_start()
     assert await alert_kinds(db) == ["reconciliation_unavailable"] * 2
-    await alerts(db)
 
 
 async def test_with_a_key_reconciliation_is_scheduled_at_half_past_every_sixth_hour(
@@ -119,3 +118,79 @@ async def test_creditmon_role_can_do_every_statement_it_needs(db, bus, budget, m
     assert await check_thresholds(db, budget, datetime.now(UTC), bus) == []
     assert await Ledger(db, budget, bus).sweep_orphans() == 0
     assert await alerts(db) == []
+
+
+KEY = "sk-ant-admin-test-FAKEKEY"
+
+
+class FailingSource(FakeSource):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    async def daily_costs(self, start, end_exclusive):
+        raise self.error
+
+
+async def test_a_failing_reconciliation_logs_each_run_and_alerts_once_a_day(
+    db, bus, budget, log_entries
+):
+    from tars.creditmon.usage_source import UsageSourceError
+    from tests.creditmon.conftest import last_alert
+
+    error = UsageSourceError("the provider refused the request (HTTP 401)")
+    now = [datetime(2031, 3, 10, 6, tzinfo=UTC)]
+    app = app_for(settings(KEY), db, bus, budget, clock=lambda: now[0], source=FailingSource(error))
+    for _ in range(3):
+        await app.run_job("reconcile_window")
+        now[0] += timedelta(hours=6)
+    failed = [e for e in log_entries if e["event"] == "creditmon.job_failed"]
+    assert len(failed) == 3
+    assert all(e["error"] == "UsageSourceError" and "HTTP 401" in e["message"] for e in failed)
+    assert KEY not in str(log_entries) and "x-api-key" not in str(log_entries)
+    assert await alert_kinds(db) == ["reconciliation_unavailable"]
+    kind, payload = await last_alert(db)
+    assert payload["reason"] == "provider_error" and "HTTP 401" in payload["detail"]
+    now[0] += timedelta(hours=24)
+    await app.run_job("reconcile_window")
+    assert len(await alert_kinds(db)) == 2
+
+
+async def test_a_missing_key_and_a_failing_provider_are_told_apart(db, bus, budget):
+    from tars.creditmon.usage_source import UsageSourceError
+    from tests.creditmon.conftest import last_alert
+
+    quiet = app_for(settings(None), db, bus, budget)
+    await quiet.announce_start()
+    assert (await last_alert(db))[1]["reason"] == "no_admin_key"
+    failing = app_for(
+        settings(KEY), db, bus, budget, source=FailingSource(UsageSourceError("bad shape"))
+    )
+    await failing.run_job("reconcile_window")
+    assert (await last_alert(db))[1]["reason"] == "provider_error"
+    assert len(await alert_kinds(db)) == 2
+
+
+async def test_a_stuck_read_hits_the_deadline_and_later_runs_still_happen(
+    db, bus, budget, log_entries
+):
+    import asyncio
+
+    class Stuck(FakeSource):
+        async def daily_costs(self, start, end_exclusive):
+            await asyncio.sleep(3600)
+
+    ledger = Ledger(db, budget, bus)
+    app = build_creditmon(
+        settings(KEY),
+        db=db,
+        bus=bus,
+        budget=budget,
+        ledger=ledger,
+        source=Stuck(),
+        reconcile_deadline=timedelta(milliseconds=50),
+    )
+    await asyncio.wait_for(app.run_job("reconcile_window"), timeout=5)
+    failed = [e for e in log_entries if e["event"] == "creditmon.job_failed"]
+    assert failed and failed[0]["error"] == "TimeoutError" and "deadline" in failed[0]["message"]
+    assert (await alerts(db))[-1]["reason"] == "provider_error"
