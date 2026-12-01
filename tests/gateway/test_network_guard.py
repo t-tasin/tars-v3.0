@@ -79,3 +79,71 @@ def test_a_caught_error_still_leaves_a_violation_for_the_test_to_fail_on(guard):
     sock.close()
     assert guard.violations == ["connection to ('203.0.113.9', 80)"]
     guard.violations.clear()
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        lambda: socket.gethostbyname("example.com"),
+        lambda: socket.gethostbyname_ex("example.com"),
+        lambda: socket.gethostbyaddr("203.0.113.9"),
+        lambda: socket.gethostbyaddr("127.0.0.1"),
+        lambda: socket.getnameinfo(("203.0.113.9", 80), 0),
+    ],
+    ids=[
+        "gethostbyname",
+        "gethostbyname_ex",
+        "gethostbyaddr",
+        "gethostbyaddr-loopback",
+        "getnameinfo",
+    ],
+)
+def test_every_kind_of_name_lookup_is_refused_and_recorded(guard, lookup):
+    with pytest.raises(OSError, match="not available"):
+        lookup()
+    assert len(guard.violations) == 1
+    guard.violations.clear()
+
+
+def test_a_forward_lookup_of_localhost_is_still_allowed(guard):
+    assert socket.gethostbyname("localhost")
+    assert guard.violations == []
+
+
+def test_a_datagram_sent_with_sendmsg_is_refused_and_recorded(guard):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        with pytest.raises(OSError, match="not available"):
+            sock.sendmsg([b"x"], [], 0, ("127.0.0.1", 53))
+    finally:
+        sock.close()
+    assert guard.violations == ["a datagram was sent"]
+    guard.violations.clear()
+
+
+def test_a_message_to_an_address_on_a_stream_socket_is_refused(guard):
+    sock = socket.socket()
+    try:
+        with pytest.raises(OSError, match="not available"):
+            sock.sendmsg([b"x"], [], 0, ("203.0.113.9", 80))
+    finally:
+        sock.close()
+    assert len(guard.violations) == 1
+    guard.violations.clear()
+
+
+def test_container_hosts_are_resolved_once_and_only_their_addresses_allowed(monkeypatch):
+    resolved = []
+
+    def resolve(host):
+        resolved.append(host)
+        return {"192.0.2.60"}
+
+    inner = NetworkGuard({"db.test"}, {5432}, resolve=resolve)
+    inner.install(monkeypatch)
+    inner.check_connect(("192.0.2.60", 5432))
+    inner.check_connect(("db.test", 5432))
+    with pytest.raises(OSError, match="not available"):
+        inner.check_connect(("192.0.2.61", 5432))
+    assert resolved == ["db.test"]
+    assert len(inner.violations) == 1

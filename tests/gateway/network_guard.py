@@ -1,24 +1,43 @@
 """A guard that fails a test which touches the network.
 
 Only loopback addresses and the addresses of the test's own database and cache containers may
-be connected to, and only on those containers' ports. Names other than `localhost` and the
-containers' hosts are never looked up, and no datagram is ever sent. Every violation is
-recorded as well as raised, so code that catches the error still fails the test.
+be connected to, and only on those containers' ports. The containers' host names are resolved
+once, when the guard is made, and only the addresses found are allowed. Names other than
+`localhost` and the containers' hosts are never looked up (by any of the socket module's
+lookup functions), no reverse lookup is made, and no datagram or message to an address is ever
+sent. Every violation is recorded as well as raised, so code that catches the error still fails
+the test.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import socket
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import pytest
 
 
+def resolve_host(host: str) -> set[str]:
+    """The addresses a host name stands for, looked up now (before the guard is installed)."""
+    return {info[4][0] for info in socket.getaddrinfo(host, None)}
+
+
 class NetworkGuard:
-    def __init__(self, hosts: Iterable[str], ports: Iterable[int]) -> None:
+    def __init__(
+        self,
+        hosts: Iterable[str],
+        ports: Iterable[int],
+        resolve: Callable[[str], Iterable[str]] = resolve_host,
+    ) -> None:
         self.hosts = {"localhost", *hosts}
+        self.addresses: set[str] = set()
+        for host in self.hosts:
+            if self._ip(host) is not None:
+                self.addresses.add(str(self._ip(host)))
+            elif host and host != "localhost":  # loopback is allowed anyway
+                self.addresses.update(str(ipaddress.ip_address(a)) for a in resolve(host))
         self.ports = set(ports)
         self.violations: list[str] = []
 
@@ -31,7 +50,7 @@ class NetworkGuard:
     def host_allowed(self, host: Any) -> bool:
         ip = self._ip(host)
         if ip is not None:
-            return ip.is_loopback or str(ip) in self.hosts
+            return ip.is_loopback or str(ip) in self.addresses
         return host in self.hosts
 
     def fail(self, what: str) -> OSError:
@@ -67,9 +86,35 @@ class NetworkGuard:
             self.check_connect(address)
             return real_connect_ex(sock, address)
 
+        def gethostbyname(host, *args, **kwargs):
+            self.check_lookup(host)
+            return real_gethostbyname(host, *args, **kwargs)
+
+        def gethostbyname_ex(host, *args, **kwargs):
+            self.check_lookup(host)
+            return real_gethostbyname_ex(host, *args, **kwargs)
+
+        def reverse_lookup(*args, **kwargs):
+            raise self.fail("a reverse lookup")
+
         def sendto(sock, *args):
             raise self.fail("a datagram was sent")
 
+        def sendmsg(sock, buffers, *args, **kwargs):
+            if sock.type == socket.SOCK_DGRAM:
+                raise self.fail("a datagram was sent")
+            if len(args) >= 3 or "address" in kwargs:
+                raise self.fail("a message to an address was sent")
+            return real_sendmsg(sock, buffers, *args, **kwargs)
+
+        real_gethostbyname = socket.gethostbyname
+        real_gethostbyname_ex = socket.gethostbyname_ex
+        real_sendmsg = socket.socket.sendmsg
+        monkeypatch.setattr(socket, "gethostbyname", gethostbyname)
+        monkeypatch.setattr(socket, "gethostbyname_ex", gethostbyname_ex)
+        monkeypatch.setattr(socket, "gethostbyaddr", reverse_lookup)
+        monkeypatch.setattr(socket, "getnameinfo", reverse_lookup)
+        monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
         monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
         monkeypatch.setattr(socket.socket, "connect", connect)
         monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
