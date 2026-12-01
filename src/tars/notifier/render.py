@@ -25,6 +25,12 @@ MAX_KIND_CHARS = 64
 MAX_FIELDS = 40
 MAX_DEPTH = 4
 MAX_ITEMS = 20
+# What may be handed to redaction (see `_bounded`): a value or key longer than these is
+# never cut and shown in part; it is withheld whole.
+MAX_REDACT_STRING = 2_000
+MAX_REDACT_KEY = 200
+MAX_REDACT_NODES = 500
+MAX_REDACT_CHARS = 20_000
 TRUNCATED = "[truncated]"
 
 _CENT = Decimal("0.01")
@@ -184,25 +190,51 @@ def _render_credit(row: NotificationRow, line_order: Sequence[str]) -> EmailMess
     return _message(subject, lines)
 
 
-def _bounded(value: object, depth: int = 0) -> object:
-    """A copy of the value cut to what could be shown (depth, item count, text length), made
-    before redaction so that redaction never walks more than that."""
+def _bounded(value: object, budget: list[int], depth: int = 0) -> object:
+    """A copy of the value to hand to redaction, with the structure bounded and no value split.
+
+    The structure is cut before redaction (depth, items per container, and a total of
+    `MAX_REDACT_NODES` values and `MAX_REDACT_CHARS` characters), and a cut drops whole items
+    and leaves a visible marker. A string is never cut: it is passed whole when it is at most
+    `MAX_REDACT_STRING` characters, so the redactor sees every credential in full, and above
+    that it is replaced entirely by a marker. A key is passed whole when it is at most
+    `MAX_REDACT_KEY` characters (the redactor decides from the whole name whether the value
+    under it is a secret); a longer key is not shown, and the value under it is withheld.
+    Only after redaction is anything shortened for display, and then only the redacted text.
+    """
+    budget[0] -= 1
+    if budget[0] < 0 or depth > MAX_DEPTH:
+        return TRUNCATED
     if isinstance(value, dict | list | tuple):
-        if depth > MAX_DEPTH:
-            return TRUNCATED
         if isinstance(value, dict):
-            items = islice(value.items(), MAX_ITEMS + 1)
-            return {str(k)[:60]: _bounded(v, depth + 1) for k, v in items}
-        return [_bounded(v, depth + 1) for v in islice(value, MAX_ITEMS + 1)]
+            out: dict[str, object] = {}
+            for index, (key, item) in enumerate(islice(value.items(), MAX_ITEMS + 1)):
+                name = str(key)
+                if len(name) > MAX_REDACT_KEY:
+                    out[f"[key too long: {len(name)} characters]#{index}"] = "[REDACTED:key]"
+                else:
+                    budget[1] -= len(name)
+                    out[name] = _bounded(item, budget, depth + 1)
+            return out
+        return [_bounded(v, budget, depth + 1) for v in islice(value, MAX_ITEMS + 1)]
     if isinstance(value, str):
-        return value[: MAX_VALUE_CHARS * 2]
+        if len(value) > MAX_REDACT_STRING:
+            return f"[value too long, omitted: {len(value)} characters]"
+        budget[1] -= len(value)
+        return value if budget[1] >= 0 else TRUNCATED
     return value
 
 
 def _fields(payload: dict[str, Any], skip: tuple[str, ...] = ("kind",)) -> list[str]:
-    wanted = islice((k for k in payload if k not in skip), MAX_FIELDS + 1)
-    shown = redact_obj({str(k)[:60]: _bounded(payload[k]) for k in wanted})
-    lines = [f"{one_line(k, 60)}: {one_line(v)}" for k, v in list(shown.items())[:MAX_FIELDS]]
+    """`name: value` lines for the payload, redacted. The work done is bounded by the caps
+    above, not by the size of the payload."""
+    budget = [MAX_REDACT_NODES, MAX_REDACT_CHARS]
+    bounded = _bounded(
+        {k: v for k, v in islice(((k, payload[k]) for k in payload if k not in skip), MAX_FIELDS)},
+        budget,
+    )
+    shown = redact_obj(bounded)
+    lines = [f"{one_line(k, 60)}: {one_line(v)}" for k, v in shown.items()]
     total = sum(1 for k in payload if k not in skip)
     if total > MAX_FIELDS:
         lines.append(f"... and {total - MAX_FIELDS} more fields ({TRUNCATED})")

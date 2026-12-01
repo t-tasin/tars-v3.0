@@ -3,6 +3,7 @@ event-derived text (it is data, shown as plain text, and can never add mail head
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -296,3 +297,89 @@ def test_the_work_before_redaction_is_bounded_by_the_caps_not_the_payload(monkey
     assert "truncated" in body
     assert walked and max(walked) < 5_000
     assert sum(len(str(v)) for v in payload.values() if isinstance(v, str)) > 5_000_000
+
+
+# Bounding must never leave a secret partly visible ---------------------------------------
+
+FAKE_KEY = "sk-ant-api03-Zq7Kp2Xw9Lm4Nv8Rt3Yb6Hc1Gd5Fs0JaEuIoPQ"
+
+
+def leaked(body: str, secret: str = FAKE_KEY, size: int = 6) -> list[str]:
+    """Every piece of the secret, `size` characters long, that appears in the body."""
+    return [
+        secret[i : i + size] for i in range(len(secret) - size + 1) if secret[i : i + size] in body
+    ]
+
+
+OFFSETS = [0, 100, 250, 280, 295, 300, 305, 400, 540, 560, 580, 590, 595, 599, 600, 601, 700, 1500]
+
+
+@pytest.mark.parametrize("offset", OFFSETS)
+def test_a_key_straddling_a_cut_in_a_plain_string_is_never_partly_shown(offset):
+    detail = "x" * offset + FAKE_KEY + "y" * 50
+    body = body_of(alert_row("something_new", {"detail": detail}))
+    assert leaked(body) == []
+
+
+@pytest.mark.parametrize("offset", OFFSETS)
+def test_a_key_straddling_a_cut_in_a_json_looking_string_is_never_partly_shown(offset):
+    detail = json.dumps({"note": "x" * offset + FAKE_KEY + "y" * 50, "n": 1})
+    body = body_of(alert_row("something_new", {"detail": detail}))
+    assert leaked(body) == []
+
+
+@pytest.mark.parametrize("offset", [0, 590, 1190, 1950])
+def test_a_key_in_a_nested_value_is_never_partly_shown(offset):
+    detail = {"inner": ["x" * offset + FAKE_KEY]}
+    assert leaked(body_of(alert_row("something_new", {"detail": detail}))) == []
+
+
+def test_a_value_over_the_hard_limit_is_replaced_whole_by_a_marker():
+    body = body_of(alert_row("something_new", {"detail": "x" * 50_000 + FAKE_KEY}))
+    assert "[value too long, omitted: 50051 characters]" in body
+    assert leaked(body) == []
+
+
+def test_a_key_name_whose_secret_word_is_beyond_sixty_characters_still_hides_its_value():
+    name = "a" * 70 + "_password"
+    body = body_of(alert_row("something_new", {name: "hunter2-FAKE-value"}))
+    assert "hunter2-FAKE-value" not in body
+
+
+def test_a_key_name_over_the_hard_limit_hides_its_value_and_is_not_shown():
+    name = "b" * 500 + "_note"
+    body = body_of(alert_row("something_new", {name: "visible-or-not-FAKE"}))
+    assert "visible-or-not-FAKE" not in body and "bbbbbbbbbb" not in body
+    assert "[key too long" in body
+
+
+def test_a_long_secret_key_name_in_a_nested_mapping_hides_its_value():
+    name = "c" * 90 + "_api_key"
+    body = body_of(alert_row("something_new", {"detail": {name: "nested-FAKE-secret"}}))
+    assert "nested-FAKE-secret" not in body
+
+
+def test_the_characters_handed_to_redaction_are_bounded():
+    from tars.notifier import render as render_module
+
+    seen: list[int] = []
+    real = render_module.redact_obj
+
+    def count(obj):
+        def chars(value) -> int:
+            if isinstance(value, dict):
+                return sum(chars(k) + chars(v) for k, v in value.items())
+            if isinstance(value, list | tuple):
+                return sum(chars(v) for v in value)
+            return len(value) if isinstance(value, str) else 0
+
+        seen.append(chars(obj))
+        return real(obj)
+
+    import pytest as _pytest
+
+    with _pytest.MonkeyPatch.context() as patch:
+        patch.setattr(render_module, "redact_obj", count)
+        payload = {f"f{i}": ["z" * 1_900] * 20 for i in range(60)}
+        body_of(alert_row("something_new", payload))
+    assert seen and max(seen) <= 25_000

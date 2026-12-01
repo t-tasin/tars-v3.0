@@ -63,6 +63,10 @@ their values.
 - At least once: if the process dies after the mail server accepted a message and before the
   row is marked sent, that message is sent again after the restart. The attempt limit bounds
   how often.
+- Alert payloads are bounded before redaction by dropping whole items (depth 4, 20 items per
+  container, 40 fields, 500 values, 20,000 characters in all) and never by cutting a value: a
+  string over 2,000 characters, or a key over 200, is withheld whole with a marker, so a secret
+  is never shown in part. Only redacted text is shortened for display.
 - Order: credit warnings by threshold, then alerts by event sequence.
 
 ## Events in
