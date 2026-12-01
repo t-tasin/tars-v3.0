@@ -1,7 +1,9 @@
 """The reminder that a cycle ended and the next one is not confirmed."""
 
+import asyncio
+
 from tars.creditmon.thresholds import CYCLE_BOUNDARY_TEXT, check_cycle_boundary
-from tests.creditmon.conftest import alerts, last_alert
+from tests.creditmon.conftest import alerts, last_alert, seed_ended_cycle
 from tests.ledger.helpers import confirm_pending, count
 
 
@@ -66,7 +68,7 @@ async def test_the_next_unconfirmed_boundary_alerts_again_straight_away(
     assert (await boundary_alerts(migrator))[-1]["proposed_start"] == "2031-05-05T00:00:00+00:00"
 
 
-async def test_a_lost_publish_is_retried_on_the_next_check(
+async def test_the_alert_is_recorded_in_the_table_when_redis_is_down(
     migrator, seeded, db_clock, db_as, dead_redis
 ):
     from tars.core.bus import EventBus
@@ -81,3 +83,29 @@ async def test_a_lost_publish_is_retried_on_the_next_check(
 def test_the_alert_text_says_old_cycle_keeps_charging():
     assert "keep charging the old cycle" in CYCLE_BOUNDARY_TEXT
     assert "confirm" in CYCLE_BOUNDARY_TEXT
+
+
+async def test_the_monitors_own_role_proposes_and_alerts_once_on_a_really_ended_cycle(
+    db, bus, budget, migrator
+):
+    await seed_ended_cycle(migrator, budget)
+    assert await check_cycle_boundary(db, bus) is True  # the database's own clock
+    assert await count(db, "budget_cycles") == 2
+    assert await check_cycle_boundary(db, bus) is False
+    assert len(await boundary_alerts(db)) == 1
+    assert await count(db, "budget_cycles") == 2
+
+
+async def test_concurrent_checks_on_separate_connections_send_one_alert(
+    db_as, redis, budget, migrator
+):
+    from tars.core.bus import EventBus
+
+    await seed_ended_cycle(migrator, budget)
+    callers = []
+    for _ in range(4):
+        own = db_as("tars_creditmon")
+        callers.append((own, EventBus(redis, own)))
+    sent = await asyncio.gather(*[check_cycle_boundary(d, b) for d, b in callers])
+    assert sorted(sent) == [False, False, False, True]
+    assert len(await boundary_alerts(migrator)) == 1

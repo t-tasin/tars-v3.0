@@ -185,3 +185,23 @@ def test_payload_is_strings_and_iso_timestamps():
 def test_a_naive_now_is_refused(bad):
     with pytest.raises(ValueError):
         facts(now=bad)
+
+
+async def test_a_threshold_row_without_its_event_is_announced_by_the_next_run(
+    db, migrator, seeded, budget, bus, redis
+):
+    from tars.core.bus import EventBus
+
+    class Failing(EventBus):
+        async def publish(self, event):
+            raise RuntimeError("event insert failed")
+
+    await bump_to(migrator, "50")
+    with pytest.raises(RuntimeError):
+        await check_thresholds(db, budget, NOW, Failing(redis, db))
+    assert len(await notified(db)) == 1 and await crossed_events(db) == []
+    crossings = await check_thresholds(db, budget, NOW, bus)
+    assert [c.threshold for c in crossings] == [Decimal("0.5")]
+    assert len(await crossed_events(db)) == 1 and len(await notified(db)) == 1
+    assert await check_thresholds(db, budget, NOW, bus) == []
+    assert len(await crossed_events(db)) == 1

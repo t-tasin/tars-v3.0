@@ -7,6 +7,8 @@ recent alert of the same kind and subject, so the check survives a restart.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -31,23 +33,45 @@ async def raise_alert(
     )
 
 
-async def alert_raised_since(
-    db: Database, kind: str, since: datetime, subject: dict[str, str] | None = None
+@asynccontextmanager
+async def exclusive(db: Database, name: str) -> AsyncIterator[None]:
+    """Hold a database-wide lock named `name` for the block, so that a check followed by an
+    insert cannot be interleaved with the same pair in another process. The lock lives in its
+    own transaction, separate from whatever the block does, and is released at the end."""
+    async with db.session() as session:
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": name}
+        )
+        try:
+            yield
+        finally:
+            await session.rollback()
+
+
+async def event_recorded(
+    db: Database, event_type: str, since: datetime, subset: dict[str, Any] | None = None
 ) -> bool:
-    """Whether an alert of this kind (and whose payload holds every `subject` pair) was
+    """Whether an event of this type, whose payload holds every pair of `subset`, was
     recorded after `since`."""
     async with db.session() as session:
         row = (
             await session.execute(
                 text(
-                    "SELECT 1 FROM events WHERE type = 'alert.raised'"
-                    " AND payload ->> 'kind' = :kind AND created_at > :since"
-                    " AND payload @> CAST(:subject AS jsonb) LIMIT 1"
+                    "SELECT 1 FROM events WHERE type = :type AND created_at > :since"
+                    " AND payload @> CAST(:subset AS jsonb) LIMIT 1"
                 ),
-                {"kind": kind, "since": since, "subject": json.dumps(subject or {})},
+                {"type": event_type, "since": since, "subset": json.dumps(subset or {})},
             )
         ).first()
     return row is not None
+
+
+async def alert_raised_since(
+    db: Database, kind: str, since: datetime, subject: dict[str, str] | None = None
+) -> bool:
+    """Whether an alert of this kind (and whose payload holds every `subject` pair) was
+    recorded after `since`."""
+    return await event_recorded(db, "alert.raised", since, {**(subject or {}), "kind": kind})
 
 
 async def raise_alert_daily(
@@ -61,7 +85,9 @@ async def raise_alert_daily(
 ) -> bool:
     """Raise the alert unless one of the same kind and subject was raised in the last 24 hours.
     Returns whether one was raised."""
-    if await alert_raised_since(db, kind, now - REPEAT_AFTER, subject):
-        return False
-    await raise_alert(bus, kind, payload, created_at=now)
-    return True
+    lock = f"alert:{kind}:{json.dumps(subject or {}, sort_keys=True)}"
+    async with exclusive(db, lock):
+        if await alert_raised_since(db, kind, now - REPEAT_AFTER, subject):
+            return False
+        await raise_alert(bus, kind, payload, created_at=now)
+        return True

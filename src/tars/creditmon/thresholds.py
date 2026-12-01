@@ -18,7 +18,7 @@ from sqlalchemy import text
 from tars.core.bus import EventBus
 from tars.core.db import Database
 from tars.core.events import Event
-from tars.creditmon.alerts import SOURCE, raise_alert_daily
+from tars.creditmon.alerts import SOURCE, event_recorded, exclusive, raise_alert_daily
 from tars.ledger.budget import BudgetConfig
 from tars.ledger.reservations import current_cycle, ensure_cycle, utcnow
 from tars.ledger.spend import cycle_spend, spend_by_line
@@ -132,9 +132,9 @@ async def check_thresholds(
     """Record and announce every configured threshold the charging cycle's spend has reached
     and that has not been announced yet this cycle. Returns the new crossings.
 
-    The notification row is the once-per-cycle record; the event follows it. If publishing
-    fails the exception propagates and the threshold is not announced again (the row exists):
-    the failure is the caller's to log."""
+    The notification row is the once-per-cycle record and the event follows it. If publishing
+    fails the exception propagates; the next run finds the row without its event and emits
+    it, so nothing is lost. The new crossings (including a repaired one) are returned."""
     charging = (await current_cycle(db)).charging
     spend = await cycle_spend(db, charging.start)
     crossings: list[ThresholdCrossing] = []
@@ -155,11 +155,22 @@ async def check_thresholds(
             now=now,
             by_line=by_line,
         )
-        if not await _record_once(db, facts):
-            continue
-        await bus.publish(
-            Event(type="credit.threshold_crossed", source=SOURCE, payload=facts.to_payload())
-        )
+        await _record_once(db, facts)
+        # The row and the event are two writes (the bus owns its own transaction). So every
+        # run checks that a recorded threshold has its event, and emits it when it has not:
+        # a failure between the two writes loses nothing, it is repaired by the next run.
+        key = {"threshold": str(threshold), "cycle_start": charging.start.isoformat()}
+        async with exclusive(db, f"threshold:{key['cycle_start']}:{key['threshold']}"):
+            if await event_recorded(db, "credit.threshold_crossed", charging.start, key):
+                continue
+            await bus.publish(
+                Event(
+                    type="credit.threshold_crossed",
+                    source=SOURCE,
+                    payload=facts.to_payload(),
+                    created_at=now,
+                )
+            )
         crossings.append(ThresholdCrossing(threshold, charging.start))
     return crossings
 

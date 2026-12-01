@@ -150,3 +150,15 @@ async def reconciliation(db: Database, day: date, model: str, workspace: str = W
 
 async def add_spend(migrator: Database, amount: Decimal, at: datetime) -> None:
     await set_effective_spend(migrator, amount, at)
+
+
+async def seed_ended_cycle(migrator: Database, budget: BudgetConfig) -> None:
+    """A confirmed cycle in real time that ended five days ago, so the database's own clock
+    sees an ended cycle and proposes the next one."""
+    today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    env = {
+        "TARS_CYCLE_START_AT": (today - timedelta(days=40)).isoformat(),
+        "TARS_CYCLE_END_AT": (today - timedelta(days=5)).isoformat(),
+        "TARS_CYCLE_START_DAY": "5",
+    }
+    await apply_budget_config(migrator, budget, env)
