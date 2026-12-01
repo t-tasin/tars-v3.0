@@ -160,8 +160,12 @@ def build_creditmon(
         )
 
     async def reconcile_failed(exc: Exception, message: str) -> None:
-        provider_side = isinstance(exc, UsageSourceError | TimeoutError | httpx.HTTPError)
-        reason = "provider_error" if provider_side else "internal_error"
+        if isinstance(exc, TimeoutError):
+            reason = "deadline_exceeded"
+        elif isinstance(exc, UsageSourceError | httpx.HTTPError):
+            reason = "provider_error"
+        else:
+            reason = "internal_error"
         await raise_alert_daily(
             db,
             bus,
@@ -171,10 +175,29 @@ def build_creditmon(
             subject={"reason": reason},
         )
 
+    def job_failed(name: str) -> Callable[[Exception, str], Awaitable[None]]:
+        async def alert(exc: Exception, message: str) -> None:
+            await raise_alert_daily(
+                db,
+                bus,
+                "creditmon_job_failed",
+                {"job": name, "detail": message or describe_error(exc)},
+                now=clock(),
+                subject={"job": name},
+            )
+
+        return alert
+
     runners = {
-        "check_thresholds": guarded("check_thresholds", thresholds),
-        "sweep_orphans": guarded("sweep_orphans", ledger.sweep_orphans),
-        "check_cycle_boundary": guarded("check_cycle_boundary", boundary),
+        "check_thresholds": guarded(
+            "check_thresholds", thresholds, on_failure=job_failed("check_thresholds")
+        ),
+        "sweep_orphans": guarded(
+            "sweep_orphans", ledger.sweep_orphans, on_failure=job_failed("sweep_orphans")
+        ),
+        "check_cycle_boundary": guarded(
+            "check_cycle_boundary", boundary, on_failure=job_failed("check_cycle_boundary")
+        ),
     }
     registry = CronRegistry()
     for name in runners:

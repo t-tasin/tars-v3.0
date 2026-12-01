@@ -7,6 +7,7 @@ from pydantic import SecretStr
 from tars.creditmon.main import CreditmonSettings, build_creditmon
 from tars.ledger.reservations import Ledger
 from tests.creditmon.conftest import FakeSource, alert_kinds, alerts
+from tests.ledger.helpers import count
 
 FAKE_DSN = "postgresql://tars_creditmon:x@127.0.0.1:1/tars"
 
@@ -171,26 +172,56 @@ async def test_a_missing_key_and_a_failing_provider_are_told_apart(db, bus, budg
     assert len(await alert_kinds(db)) == 2
 
 
-async def test_a_stuck_read_hits_the_deadline_and_later_runs_still_happen(
+async def test_a_stuck_read_hits_the_deadline_and_the_next_run_still_executes(
     db, bus, budget, log_entries
 ):
     import asyncio
 
-    class Stuck(FakeSource):
-        async def daily_costs(self, start, end_exclusive):
-            await asyncio.sleep(3600)
+    from tests.creditmon.conftest import D
 
-    ledger = Ledger(db, budget, bus)
+    class Stuck(FakeSource):
+        stuck = True
+
+        async def daily_costs(self, start, end_exclusive):
+            if self.stuck:
+                await asyncio.sleep(3600)
+            return await super().daily_costs(start, end_exclusive)
+
+    source = Stuck()
+    source.report(day=D, provider_usd="1.00")
     app = build_creditmon(
         settings(KEY),
         db=db,
         bus=bus,
         budget=budget,
-        ledger=ledger,
-        source=Stuck(),
-        reconcile_deadline=timedelta(milliseconds=50),
+        ledger=Ledger(db, budget, bus),
+        source=source,
+        clock=lambda: datetime(2031, 3, 15, 12, tzinfo=UTC),
+        reconcile_deadline=timedelta(seconds=1),
     )
     await asyncio.wait_for(app.run_job("reconcile_window"), timeout=5)
     failed = [e for e in log_entries if e["event"] == "creditmon.job_failed"]
     assert failed and failed[0]["error"] == "TimeoutError" and "deadline" in failed[0]["message"]
-    assert (await alerts(db))[-1]["reason"] == "provider_error"
+    assert (await alerts(db))[-1]["reason"] == "deadline_exceeded"
+    assert await count(db, "usage_reconciliations") == 0
+    source.stuck = False
+    await app.run_job("reconcile_window")
+    assert await count(db, "usage_reconciliations") == 1
+
+
+async def test_a_failing_threshold_or_boundary_job_alerts_once_a_day_naming_the_job(
+    db, bus, budget
+):
+    """Nothing is seeded, so both jobs fail on every run (there is no current cycle)."""
+    now = [datetime(2031, 3, 10, 6, tzinfo=UTC)]
+    app = app_for(settings(None), db, bus, budget, clock=lambda: now[0])
+    for _ in range(3):
+        await app.run_job("check_thresholds")
+        await app.run_job("check_cycle_boundary")
+        now[0] += timedelta(hours=6)
+    failed = [a for a in await alerts(db) if a["kind"] == "creditmon_job_failed"]
+    assert sorted(a["job"] for a in failed) == ["check_cycle_boundary", "check_thresholds"]
+    assert all(a["detail"] == "NoCurrentCycle" for a in failed)
+    now[0] += timedelta(hours=24)
+    await app.run_job("check_thresholds")
+    assert len([a for a in await alerts(db) if a["kind"] == "creditmon_job_failed"]) == 3
