@@ -208,10 +208,12 @@ async def test_large_bytes_but_small_token_count_is_base_tier(gw, fake, gw_db):
     fake.token_count = 30_000
     fake.script = [result("x")]
     r = await gw.call(
-        req(alias="fix-cheap", messages=[user("x" * 120_000)], max_tokens=0, max_cost_usd=D("1"))
+        req(alias="fix-cheap", messages=[user("x" * 120_000)], max_tokens=1, max_cost_usd=D("1"))
     )
     assert fake.count_calls == 1
-    assert (await reservation_for(gw_db, r.call_id))[2] == D("0.03")  # 30,000 tokens at 1.00
+    assert (await reservation_for(gw_db, r.call_id))[2] == D(
+        "0.030002"
+    )  # 30,000 tokens at 1.00 plus one output token
     assert (await llm_call(gw_db, r.call_id)).price_tier == "base"
 
 
@@ -219,9 +221,9 @@ async def test_count_exactly_at_threshold_is_still_base_tier(gw, fake, gw_db):
     fake.token_count = 100_000
     fake.script = [result("x")]
     r = await gw.call(
-        req(alias="fix-cheap", messages=[user("x" * 100_001)], max_tokens=0, max_cost_usd=D("1"))
+        req(alias="fix-cheap", messages=[user("x" * 100_001)], max_tokens=1, max_cost_usd=D("1"))
     )
-    assert (await reservation_for(gw_db, r.call_id))[2] == D("0.1")
+    assert (await reservation_for(gw_db, r.call_id))[2] == D("0.100002")
 
 
 async def test_request_over_tier_threshold_is_refused_by_default(gw, fake, gw_db):
@@ -242,7 +244,7 @@ async def test_request_over_tier_threshold_allowed_when_flag_set_and_reserved_at
             alias="fix-cheap",
             messages=[user("x" * 100_001)],
             allow_upper_tier=True,
-            max_tokens=0,
+            max_tokens=1,
             max_cost_usd=D("1"),
         )
     )
@@ -271,12 +273,16 @@ async def test_a_nonsense_token_count_refuses_the_request(gw, fake, gw_db, bad):
 async def test_request_bound_counts_the_system_prompt_and_the_schema(gw, fake):
     """Neither is in `messages`, and both are sent: each alone can push a request over."""
     fake.token_count = 10
-    fake.script = [result('{"category":"bug"}')] * 2
+    fake.script = [result('{"category":"bug"}')] * 3
     h = await gw.register_prompt("core.smoke", "s" * 120_000)
     await gw.call(req(alias="fix-cheap", system_prompt_hash=h))
     assert fake.count_calls == 1
-    big_schema = {**TRIAGE_SCHEMA, "description": "d" * 120_000}
-    await gw.call(req(alias="fix-cheap", output_schema=big_schema))
+    # a schema may be at most 64 KiB, so it takes a message to carry the request over
+    big_schema = {**TRIAGE_SCHEMA, "description": "d" * 60_000}
+    small = [user("x" * 45_000)]
+    await gw.call(req(alias="fix-cheap", messages=small))
+    assert fake.count_calls == 1  # the message alone is under the threshold
+    await gw.call(req(alias="fix-cheap", messages=small, output_schema=big_schema))
     assert fake.count_calls == 2
 
 

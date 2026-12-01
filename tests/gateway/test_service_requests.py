@@ -85,16 +85,6 @@ async def test_an_invalid_output_schema_is_refused_before_any_call(gw, fake):
     assert fake.requests == []
 
 
-async def test_a_schema_that_cannot_be_applied_fails_typed_not_raw(gw, fake):
-    fake.script = [result('{"a":1}')] * 2
-    schema = {"type": "object", "properties": {"a": {"$ref": "https://example.invalid/x.json"}}}
-    from tars.gateway.errors import SchemaValidationFailed
-
-    with pytest.raises(SchemaValidationFailed) as e:
-        await gw.call(req(output_schema=schema))
-    assert e.value.errors == ["the schema could not be applied"]
-
-
 async def test_register_prompt_needs_a_known_purpose(gw):
     with pytest.raises(PurposeUnknown):
         await gw.register_prompt("nonsense.thing", "text")

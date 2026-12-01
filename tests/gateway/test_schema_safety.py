@@ -1,0 +1,245 @@
+"""A caller's schema and a model's output are untrusted input to the gateway."""
+
+import json
+import time
+
+import pytest
+from pydantic import ValidationError
+
+from tars.gateway.errors import InvalidRequest, SchemaValidationFailed
+from tars.gateway.schema_check import (
+    MAX_OUTPUT_DEPTH,
+    MAX_SCHEMA_BYTES,
+    MAX_SCHEMA_DEPTH,
+    MAX_SCHEMA_NODES,
+    build_validator,
+    check_output,
+)
+from tars.gateway.schemas import MAX_TOKENS
+from tests.gateway.helpers import TRIAGE_SCHEMA, all_calls, req, reservations, result
+
+
+def with_prop(sub: dict) -> dict:
+    return {"type": "object", "properties": {"a": sub}}
+
+
+def nested(depth: int) -> dict:
+    schema: dict = {"type": "string"}
+    for _ in range(depth):
+        schema = {"type": "array", "items": schema}
+    return schema
+
+
+def in_every_position(sub: dict) -> dict[str, dict]:
+    """The same subschema placed in each position where a subschema may appear."""
+    return {
+        "top": dict(sub),
+        "items": {"items": sub},
+        "additionalProperties": {"additionalProperties": sub},
+        "contains": {"contains": sub},
+        "not": {"not": sub},
+        "if": {"if": sub},
+        "then": {"then": sub},
+        "else": {"else": sub},
+        "allOf": {"allOf": [{"type": "object"}, sub]},
+        "anyOf": {"anyOf": [sub]},
+        "oneOf": {"oneOf": [sub]},
+        "prefixItems": {"prefixItems": [sub]},
+        "properties": {"properties": {"a": sub}},
+        "$defs": {"$defs": {"a": sub}},
+        "deep": {"properties": {"a": {"items": {"anyOf": [{"$defs": {"b": sub}}]}}}},
+    }
+
+
+REFUSED = {
+    "http-ref": (with_prop({"$ref": "http://127.0.0.1:9/x.json"}), "schema_ref_not_local"),
+    "https-ref": (with_prop({"$ref": "https://example.invalid/x.json"}), "schema_ref_not_local"),
+    "file-ref": (with_prop({"$ref": "file:///etc/hosts"}), "schema_ref_not_local"),
+    "relative-ref": (with_prop({"$ref": "other.json"}), "schema_ref_not_local"),
+    "non-string-ref": (with_prop({"$ref": 5}), "schema_ref_not_local"),
+    "dynamic-ref": (with_prop({"$dynamicRef": "http://x/y"}), "schema_keyword_$dynamicRef"),
+    "recursive-ref": (with_prop({"$recursiveRef": "http://x/y"}), "schema_keyword_$recursiveRef"),
+    "id": ({"$id": "http://example.invalid/s", "type": "object"}, "schema_keyword_$id"),
+    "nested-id": (with_prop({"$id": "file:///tmp/", "type": "string"}), "schema_keyword_$id"),
+    "pattern": (with_prop({"type": "string", "pattern": "^(a+)+$"}), "schema_keyword_pattern"),
+    "pattern-properties": (
+        {"type": "object", "patternProperties": {"^(a+)+$": {}}},
+        "schema_keyword_patternProperties",
+    ),
+    "property-names-pattern": (
+        {"type": "object", "propertyNames": {"pattern": "^(a+)+$"}},
+        "schema_keyword_propertyNames",
+    ),
+    "pattern-in-combinator": (
+        with_prop({"anyOf": [{"type": "integer"}, {"pattern": "(a|aa)+$"}]}),
+        "schema_keyword_pattern",
+    ),
+    "format": (with_prop({"type": "string", "format": "regex"}), "schema_keyword_format"),
+    "too-deep": (nested(MAX_SCHEMA_DEPTH + 1), "schema_too_deep"),
+    "far-too-deep": (nested(150), "schema_too_deep"),
+    "too-many-nodes": (
+        {"properties": {f"p{i}": {"type": "string"} for i in range(MAX_SCHEMA_NODES + 1)}},
+        "schema_too_many_nodes",
+    ),
+    "too-large": ({"description": "d" * (MAX_SCHEMA_BYTES + 1)}, "schema_too_large"),
+    "large-enum": ({"enum": ["e" * 1000] * 100}, "schema_too_large"),
+    "not-a-schema": ({"type": "no-such-type"}, "output_schema_invalid"),
+    "list-items": ({"items": [{"type": "string"}]}, "schema_shape"),
+    "list-where-map": ({"properties": [{"type": "string"}]}, "schema_shape"),
+    "string-where-schema": ({"not": "string"}, "schema_shape"),
+    "empty-allof": ({"allOf": []}, "schema_shape"),
+    "other-draft": (
+        {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object"},
+        "schema_draft_not_supported",
+    ),
+    "unknown": (with_prop({"x-custom": 1}), "schema_keyword_x-custom"),
+    "unknown-odd-name": (with_prop({"bad keyword/\u00e9": 1}), "schema_keyword_?"),
+}
+UNVISITED = [
+    "dependentSchemas", "dependencies", "contentSchema", "unevaluatedProperties",
+    "unevaluatedItems", "additionalItems", "definitions", "$anchor", "$dynamicAnchor",
+    "$vocabulary", "dependentRequired", "contentEncoding", "minContains", "if-pattern",
+]  # fmt: skip
+REFUSED.update(
+    {
+        f"unsupported-{k}": (with_prop({k: {"pattern": "x"}}), f"schema_keyword_{k}")
+        for k in UNVISITED
+    }
+)
+
+
+@pytest.mark.parametrize("name", REFUSED)
+async def test_an_unsafe_schema_is_refused_before_anything_is_reserved_or_called(
+    gw, fake, gw_db, name
+):
+    schema, reason = REFUSED[name]
+    started = time.perf_counter()
+    with pytest.raises(InvalidRequest) as e:
+        await gw.call(req(alias="fix-cheap", output_schema=schema))
+    assert e.value.reason == reason
+    assert time.perf_counter() - started < 0.05
+    assert fake.requests == [] and await reservations(gw_db) == [] and await all_calls(gw_db) == []
+
+
+@pytest.mark.parametrize("position", list(in_every_position({})))
+@pytest.mark.parametrize("keyword", ["pattern", "patternProperties", "format", "propertyNames"])
+def test_a_forbidden_keyword_is_refused_in_every_position(position, keyword):
+    schema = in_every_position({keyword: {} if keyword != "pattern" else "^(a+)+$"})[position]
+    with pytest.raises(InvalidRequest) as e:
+        build_validator(schema)
+    assert e.value.reason == f"schema_keyword_{keyword}"
+
+
+@pytest.mark.parametrize("position", list(in_every_position({})))
+def test_every_position_accepts_plain_subschemas(position):
+    sub = {"type": "string", "minLength": 1, "description": "d", "enum": ["a", "b"]}
+    assert build_validator(in_every_position(sub)[position]) is not None
+
+
+@pytest.mark.parametrize("name", ["pattern", "format", "$ref", "$id", "patternProperties"])
+def test_a_property_named_like_a_keyword_is_a_name_not_a_keyword(name):
+    schema = {"type": "object", "properties": {name: {"type": "string"}}, "required": [name]}
+    validator = build_validator(schema)
+    assert check_output(validator, json.dumps({name: "x"}), 100)[0] == {name: "x"}
+    assert build_validator({"$defs": {name: {"type": "string"}}}) is not None
+
+
+def test_the_2020_12_schema_uri_is_accepted():
+    schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object"}
+    assert build_validator(schema) is not None
+
+
+def test_the_draft_is_always_2020_12():
+    import jsonschema
+
+    assert isinstance(build_validator({"type": "object"}), jsonschema.Draft202012Validator)
+
+
+@pytest.mark.parametrize("name", ["http-ref", "https-ref", "file-ref", "dynamic-ref"])
+async def test_a_remote_reference_is_never_looked_up(gw, fake, name):
+    """Looking anything up (or connecting) fails the test through the directory-wide guard."""
+    with pytest.raises(InvalidRequest):
+        await gw.call(req(alias="fix-cheap", output_schema=REFUSED[name][0]))
+
+
+async def test_the_validator_itself_can_retrieve_nothing():
+    """Even a reference that got past the up-front check could not fetch anything."""
+    validator = build_validator(with_prop({"$ref": "#/$defs/missing"}))
+    data, errors = check_output(validator, '{"a": 1}', 100)
+    assert data is None and errors == ["the schema could not be applied"]
+    with pytest.raises(Exception, match="http://x/y"):
+        validator._registry.get_or_retrieve("http://x/y")
+
+
+async def test_references_inside_the_document_work(gw, fake):
+    schema = {
+        "type": "object",
+        "$defs": {"kind": {"enum": ["bug", "feature"]}},
+        "properties": {"category": {"$ref": "#/$defs/kind"}},
+        "required": ["category"],
+    }
+    fake.script = [result('{"category":"bug"}')]
+    out = await gw.call(req(alias="fix-cheap", output_schema=schema))
+    assert out.output == {"category": "bug"}
+
+
+def test_a_schema_at_the_limits_is_accepted():
+    assert build_validator(nested(MAX_SCHEMA_DEPTH - 1)) is not None
+    assert build_validator({"description": "d" * (MAX_SCHEMA_BYTES - 100)}) is not None
+
+
+@pytest.mark.parametrize("failure", [RecursionError, MemoryError, ValueError])
+def test_any_failure_of_schema_checking_is_the_typed_error(monkeypatch, failure):
+    import jsonschema
+
+    def broken(schema):
+        raise failure("SECRET")
+
+    monkeypatch.setattr(jsonschema.Draft202012Validator, "check_schema", staticmethod(broken))
+    with pytest.raises(InvalidRequest) as e:
+        build_validator(TRIAGE_SCHEMA)
+    assert e.value.reason == "output_schema_invalid" and "SECRET" not in repr(e.value.detail())
+
+
+@pytest.mark.parametrize("failure", [RecursionError, MemoryError, KeyError])
+def test_any_failure_of_output_checking_becomes_a_schema_failure(failure):
+    class Broken:
+        def iter_errors(self, data):
+            raise failure("SECRET")
+
+    data, errors = check_output(Broken(), '{"a": 1}', 100)
+    assert data is None and errors == ["the schema could not be applied"]
+
+
+def test_output_longer_than_its_token_budget_is_refused_unparsed():
+    text = '{"category":"' + "x" * 5000 + '"}'
+    assert check_output(build_validator(TRIAGE_SCHEMA), text, 10)[1] == ["output is too long"]
+    assert check_output(build_validator({"type": "object"}), text, 1000)[0] is not None
+
+
+def test_output_nested_beyond_the_limit_is_refused_without_recursion():
+    deep = '{"a":' + "[" * 100_000 + "]" * 100_000 + "}"
+    data, errors = check_output(build_validator({"type": "object"}), deep, MAX_TOKENS)
+    assert data is None and errors == ["output is nested too deeply"]
+    ok = '{"a":' + "[" * (MAX_OUTPUT_DEPTH - 2) + "]" * (MAX_OUTPUT_DEPTH - 2) + "}"
+    assert check_output(build_validator({"type": "object"}), ok, 1000)[0] is not None
+
+
+def test_brackets_inside_strings_do_not_count_as_nesting():
+    text = '{"a":"' + "[" * 500 + '\\"' + "{" * 500 + '"}'
+    assert check_output(build_validator({"type": "object"}), text, 1000)[0] is not None
+
+
+async def test_deep_model_output_is_a_typed_schema_failure_and_is_settled(gw, fake, gw_db):
+    fake.script = [result('{"a":' + "[" * 5000 + "]" * 5000 + "}")] * 2
+    with pytest.raises(SchemaValidationFailed) as e:
+        await gw.call(req(alias="fix-cheap", output_schema={"type": "object"}, max_tokens=5000))
+    assert e.value.errors == ["output is nested too deeply"]
+    assert [r[1] for r in await reservations(gw_db)] == ["settled", "settled"]
+
+
+@pytest.mark.parametrize("bad", [0, -1, MAX_TOKENS + 1])
+def test_max_tokens_is_between_one_and_the_maximum(bad):
+    with pytest.raises(ValidationError):
+        req(max_tokens=bad)
+    assert req(max_tokens=MAX_TOKENS).max_tokens == MAX_TOKENS

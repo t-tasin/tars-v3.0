@@ -10,6 +10,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from tars.gateway.config import Usage
 
+MAX_TOKENS = 128_000
 MAX_TEXTS = 256
 MAX_TEXT_CHARS = 100_000
 MAX_PROMPT_CHARS = 200_000
@@ -39,7 +40,7 @@ class GatewayRequest(_Strict):
     cache_policy: Literal["none", "stable_prefix"] = "none"
     batch: bool = False
     max_cost_usd: Money
-    max_tokens: int = Field(ge=0, strict=True)
+    max_tokens: int = Field(ge=1, le=MAX_TOKENS, strict=True)
     escalated_from: UUID | None = None
     allow_upper_tier: bool = False
     # Provider-side tools are never allowed; the field exists so a request that carries

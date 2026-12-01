@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from collections.abc import Coroutine, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -32,8 +31,6 @@ from decimal import Decimal, localcontext
 from typing import Any
 from uuid import UUID
 
-import jsonschema
-from jsonschema.exceptions import SchemaError
 from opentelemetry.trace import Tracer
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
@@ -67,6 +64,7 @@ from tars.gateway.providers.base import (
     provider_key,
 )
 from tars.gateway.providers.llamacpp import check_local_url
+from tars.gateway.schema_check import build_validator, check_output
 from tars.gateway.schemas import EmbedRequest, EmbedResponse, GatewayRequest, GatewayResponse
 from tars.ledger.budget import UnknownPurpose
 from tars.ledger.errors import (
@@ -154,39 +152,6 @@ def _ledger_errors() -> Iterator[None]:
         raise gerr.LedgerUnavailable from None
     except OSError:
         raise gerr.LedgerUnavailable from None
-
-
-def _safe_path(path: Any) -> str:
-    parts = []
-    for part in path:
-        text = str(part)
-        parts.append(text[:40] if set(text) <= _SAFE_KEY else "?")
-    return "/" + "/".join(parts)
-
-
-def _reject_constant(name: str) -> Any:
-    raise ValueError(name)
-
-
-def _check_output(validator: Any, text: str) -> tuple[dict[str, Any] | None, list[str]]:
-    """The parsed output and no errors, or no output and error lines that name the failing
-    place and rule only: never the offending value, which is model text."""
-    try:
-        data = json.loads(text, parse_constant=_reject_constant)
-    except ValueError:
-        return None, ["output is not valid JSON"]
-    if not isinstance(data, dict):
-        return None, ["output must be a JSON object"]
-    try:
-        found = sorted(validator.iter_errors(data), key=lambda e: [str(p) for p in e.path])
-    except Exception:  # an unresolvable reference in the schema, for instance
-        return None, ["the schema could not be applied"]
-    if not found:
-        return data, []
-    return None, [
-        f"{_safe_path(e.absolute_path)}: {e.validator} constraint failed"
-        for e in found[:_MAX_SCHEMA_ERRORS]
-    ]
 
 
 class Gateway:
@@ -296,20 +261,6 @@ class Gateway:
             out.append({"role": role, "content": content})
         return out
 
-    @staticmethod
-    def _schema_validator(schema: dict[str, Any] | None) -> Any:
-        if schema is None:
-            return None
-        try:
-            cls = jsonschema.validators.validator_for(
-                schema, default=jsonschema.Draft202012Validator
-            )
-            cls.check_schema(schema)
-            json.dumps(schema)
-            return cls(schema)
-        except (SchemaError, TypeError, ValueError):
-            raise gerr.InvalidRequest("output_schema_invalid") from None
-
     # ------------------------------------------------------------------ call
 
     async def call(self, req: GatewayRequest) -> GatewayResponse:
@@ -326,7 +277,7 @@ class Gateway:
             if req.batch:
                 raise gerr.InvalidRequest("batch_not_supported")
             messages = self._check_messages(req.messages)
-            validator = self._schema_validator(req.output_schema)
+            validator = build_validator(req.output_schema)
             system = await self._load_prompt(req.system_prompt_hash)
             if target.paid and not self._prices.is_complete(target.model):
                 raise gerr.PriceTableIncomplete(target.model)
@@ -442,7 +393,7 @@ class Gateway:
 
         output, errors = (None, [])
         if validator is not None:
-            output, errors = _check_output(validator, result.text)
+            output, errors = check_output(validator, result.text, preq.max_tokens)
         status = "ok" if not errors else ("schema_failed" if last else "schema_invalid")
         call_id, recorded = await self._record(
             c, status, result=result, usage=usage, usd=usd, tier=tier, reservation=reservation
