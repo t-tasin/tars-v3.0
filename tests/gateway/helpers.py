@@ -107,7 +107,7 @@ class LocalServer:
         return httpx.Response(200, json=chat_payload(self.content))
 
     def client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.MockTransport(self.handler))
+        return httpx.AsyncClient(transport=httpx.MockTransport(self.handler), trust_env=False)
 
 
 async def llm_call(db: Database, call_id: UUID) -> LlmCallRow:

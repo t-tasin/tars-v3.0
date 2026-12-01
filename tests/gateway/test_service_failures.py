@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import asyncpg
 import pytest
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, InvalidRequestError
+from sqlalchemy.exc import TimeoutError as SATimeout
 
 from tars.core.events_query import events_after
 from tars.gateway.errors import (
@@ -253,6 +254,10 @@ async def test_cancelled_while_reserving_when_the_reservation_is_refused_leaves_
 @pytest.mark.parametrize(
     ("error", "expected", "retryable"),
     [
+        (SATimeout("pool"), LedgerBusy, True),
+        (TimeoutError(), LedgerBusy, True),
+        (InvalidRequestError("x"), LedgerUnavailable, False),
+        (RuntimeError("SECRET"), GatewayInternalError, False),
         (dbapi(asyncpg.exceptions.DeadlockDetectedError("d")), LedgerBusy, True),
         (dbapi(asyncpg.exceptions.SerializationError("s")), LedgerBusy, True),
         (dbapi(wrapped(asyncpg.exceptions.DeadlockDetectedError("d"))), LedgerBusy, True),
@@ -260,7 +265,18 @@ async def test_cancelled_while_reserving_when_the_reservation_is_refused_leaves_
         (dbapi(asyncpg.exceptions.UndefinedTableError("t")), LedgerUnavailable, False),
         (ConnectionRefusedError(), LedgerUnavailable, False),
     ],
-    ids=["deadlock", "serialization", "wrapped-deadlock", "cycle-changed", "other-db", "refused"],
+    ids=[
+        "pool-timeout",
+        "asyncio-timeout",
+        "sqlalchemy-error",
+        "unknown",
+        "deadlock",
+        "serialization",
+        "wrapped-deadlock",
+        "cycle-changed",
+        "other-db",
+        "refused",
+    ],  # fmt: skip
 )
 async def test_reserve_failures_are_typed_and_say_whether_to_retry(
     build_gateway, ledger, fake, gw_db, error, expected, retryable
@@ -460,3 +476,39 @@ async def test_aclose_waits_for_a_release_that_a_cancellation_interrupted(
     gate.open.set()
     await gw.aclose()
     assert [r[1] for r in await reservations(gw_db)] == ["released"]
+
+
+class BrokenDb:
+    """A database whose connection pool times out."""
+
+    def session(self):
+        raise SATimeout("pool exhausted: SECRET")
+
+
+async def test_a_pool_timeout_while_registering_or_loading_a_prompt_is_typed(build_gateway, fake):
+    gw = build_gateway(db=BrokenDb())
+    with pytest.raises(LedgerBusy):
+        await gw.register_prompt("core.smoke", "text")
+    with pytest.raises(LedgerBusy):
+        await gw.call(req(system_prompt_hash="a" * 64))
+    assert fake.requests == []
+
+
+async def test_a_pool_timeout_while_settling_does_not_lose_the_answer(
+    build_gateway, ledger, fake, gw_db
+):
+    fake.script = [result("answer")]
+    gw = build_gateway(ledger=LedgerProxy(ledger, settle=SATimeout("pool")))
+    assert (await gw.call(req(alias="fix-cheap"))).text == "answer"
+    assert [x[1] for x in await reservations(gw_db)] == ["open"]
+
+
+async def test_a_pool_timeout_while_recording_still_settles(gw, fake, gw_db, monkeypatch):
+    async def broken(db, row):
+        raise SATimeout("pool")
+
+    monkeypatch.setattr("tars.gateway.service.record_call", broken)
+    fake.script = [result("answer", tokens_in=1000, tokens_out=500)]
+    with pytest.raises(GatewayInternalError):
+        await gw.call(req(alias="fix-cheap"))
+    await settled_at(gw_db, "0.002")

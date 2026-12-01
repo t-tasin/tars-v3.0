@@ -14,7 +14,7 @@ URL = "http://127.0.0.1:8081"
 def provider(handler, *, timer=None) -> LlamaCppProvider:
     kwargs = {} if timer is None else {"timer": timer}
     return LlamaCppProvider(
-        URL, httpx.AsyncClient(transport=httpx.MockTransport(handler)), **kwargs
+        URL, httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False), **kwargs
     )
 
 
@@ -84,7 +84,7 @@ def test_a_reply_without_text_is_a_provider_error(payload):
     "url",
     ["http://127.0.0.1:8081", "http://localhost:8081/", "http://[::1]:8081", "http://10.1.2.3:80",
      "http://172.20.0.5", "http://192.168.1.9:8080", "http://100.101.102.103:8080",
-     "http://[fd7a:115c:a1e0::1]:8080", "http://box.tail1234.ts.net:8080", "https://127.0.0.1:9"],
+     "http://[fd7a:115c:a1e0::1]:8080", "https://127.0.0.1:9"],
 )  # fmt: skip
 def test_loopback_private_and_tailnet_addresses_are_accepted(url):
     assert check_local_url(url) == url.rstrip("/")
@@ -95,7 +95,8 @@ def test_loopback_private_and_tailnet_addresses_are_accepted(url):
     ["http://8.8.8.8", "http://example.com", "http://169.254.169.254", "http://0.0.0.0:8080",
      "http://172.32.0.1", "http://100.128.0.1", "http://[2001:db8::1]", "http://[::ffff:8.8.8.8]",
      "ftp://127.0.0.1", "http://", "127.0.0.1:8080", "http://user:pw@127.0.0.1", "http://127.0.0.1?x=1",
-     "http://127.0.0.1:99999", "http://localhost.evil.com", "http://evil.ts.net.example.com"],
+     "http://127.0.0.1:99999", "http://localhost.evil.com", "http://box.tail1234.ts.net:8080", "http://llama",
+     "http://evil.ts.net.example.com"],
 )  # fmt: skip
 def test_public_or_odd_addresses_are_refused_at_construction(url):
     with pytest.raises(GatewayConfigError):
@@ -225,3 +226,17 @@ async def test_local_models_have_no_token_count():
     with pytest.raises(ProviderError) as e:
         await provider(lambda r: httpx.Response(500)).count_tokens(preq())
     assert e.value.retryable is False
+
+
+def test_a_client_that_reads_proxy_settings_from_the_environment_is_refused():
+    with pytest.raises(GatewayConfigError):
+        LlamaCppProvider(URL, httpx.AsyncClient(trust_env=True))
+
+
+async def test_connect_builds_a_client_that_ignores_the_environment(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://203.0.113.9:3128")
+    monkeypatch.setenv("ALL_PROXY", "http://203.0.113.9:3128")
+    p = LlamaCppProvider.connect(URL)
+    assert p._http.trust_env is False
+    assert not p._http._mounts  # no proxy transport was mounted from the environment
+    await p._http.aclose()

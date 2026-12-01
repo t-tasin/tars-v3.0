@@ -15,8 +15,10 @@ from tars.gateway.config import InvalidUsage, Usage
 from tars.gateway.errors import GatewayConfigError, ProviderError
 from tars.gateway.providers.base import ProviderRequest, ProviderResult
 
-# Where a local model may live: loopback, private ranges, the tailnet's shared address space
-# (100.64.0.0/10) and its IPv6 unique-local range. A public address is refused.
+# Where a local model may live: an IP literal on loopback, a private range, the tailnet's
+# shared address space (100.64.0.0/10) or the IPv6 unique-local range, or the name
+# `localhost`. Every other host name is refused without being looked up, and so is a public
+# address.
 _ALLOWED_NETWORKS = tuple(
     ipaddress.ip_network(n)
     for n in (
@@ -36,8 +38,7 @@ DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=120.0, write=30.0, pool=5.0)
 
 def _host_allowed(host: str) -> bool:
     host = host.lower()
-    # "localhost" is loopback; a MagicDNS name ends .ts.net and resolves only inside the tailnet
-    if host == "localhost" or host.endswith(".ts.net"):
+    if host == "localhost":
         return True
     try:
         ip = ipaddress.ip_address(host)
@@ -62,7 +63,9 @@ def check_local_url(url: str) -> str:
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
         raise GatewayConfigError("the local model URL may not carry credentials, query or fragment")
     if not _host_allowed(host):
-        raise GatewayConfigError("the local model URL must be loopback, private or tailnet")
+        raise GatewayConfigError(
+            "the local model URL must be loopback, private or tailnet IP, or localhost"
+        )
     return url.rstrip("/")
 
 
@@ -149,9 +152,20 @@ class LlamaCppProvider:
         timer: Callable[[], float] = time.perf_counter,
     ) -> None:
         self._base = check_local_url(base_url)
+        if http.trust_env:
+            # proxy settings and certificate paths from the environment could redirect a call
+            raise GatewayConfigError("the local model's HTTP client must not read the environment")
         self._http = http
         self._timeout = timeout
         self._timer = timer
+
+    @classmethod
+    def connect(
+        cls, base_url: str, *, timeout: httpx.Timeout = DEFAULT_TIMEOUT
+    ) -> LlamaCppProvider:
+        """A provider with its own client, which ignores proxy settings in the environment."""
+        client = httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False)
+        return cls(base_url, client, timeout=timeout)
 
     async def _post(self, path: str, body: dict[str, Any]) -> tuple[Mapping[str, Any], int]:
         started = self._timer()

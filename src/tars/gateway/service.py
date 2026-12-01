@@ -34,7 +34,8 @@ from uuid import UUID
 from opentelemetry.trace import Tracer
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeout
 
 from tars.core.bus import EventBus
 from tars.core.db import Database
@@ -86,6 +87,13 @@ log = get_logger(__name__)
 _RETRYABLE_SQLSTATES = frozenset({"40P01", "40001"})  # deadlock, serialization failure
 _SETTLE_ATTEMPTS = 3
 _RECORD_ATTEMPTS = 2
+_REFUSALS = (
+    gerr.GatewayError,
+    gerr.BudgetExhausted,
+    gerr.HardStopReached,
+    gerr.NoCurrentCycle,
+    gerr.RunIdRequired,
+)
 _MAX_SCHEMA_ERRORS = 10
 _SAFE_KEY = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
@@ -147,12 +155,18 @@ def _ledger_errors() -> Iterator[None]:
         raise gerr.InvalidRequest("invalid_amount") from None
     except LedgerError:
         raise gerr.GatewayInternalError from None
+    except gerr.GatewayError:
+        raise
     except DBAPIError as exc:
         if _sqlstate(exc) in _RETRYABLE_SQLSTATES:
             raise gerr.LedgerBusy from None
         raise gerr.LedgerUnavailable from None
-    except OSError:
+    except (SQLAlchemyTimeout, TimeoutError):  # no connection from the pool in time
+        raise gerr.LedgerBusy from None
+    except (SQLAlchemyError, OSError):
         raise gerr.LedgerUnavailable from None
+    except Exception:  # whatever else the ledger raised: never raw
+        raise gerr.GatewayInternalError from None
 
 
 class Gateway:
@@ -267,12 +281,11 @@ class Gateway:
     async def call(self, req: GatewayRequest) -> GatewayResponse:
         with (
             ensure_trace_id(),
-            self._tracer.start_as_current_span(
-                "gateway call", attributes={"tars.purpose": req.purpose}
-            ),
+            self._tracer.start_as_current_span("gateway call") as span,
         ):
             target = self._resolve(req.alias)
             line = self._line_for(req.purpose)
+            span.set_attribute("tars.purpose", req.purpose)  # only a validated purpose
             if req.tools:
                 raise gerr.ServerToolsNotAllowed
             if req.batch:
@@ -311,11 +324,15 @@ class Gateway:
                     ceiling = req.max_cost_usd - spent
                 try:
                     done = await self._attempt(ctx, preq, ceiling, validator, last=attempt == 2)
-                except gerr.CostCeilingExceeded:
+                except (gerr.ProviderError, gerr.GatewayInternalError):
+                    raise  # what happened to the provider call is what the caller is told
+                except _REFUSALS as exc:
                     if attempt == 1:
                         raise
-                    # the retry does not fit the caller's ceiling: report the schema failure
-                    raise gerr.SchemaValidationFailed(1, errors) from None
+                    # The retry was refused before any call (cost ceiling, size tier, token
+                    # count, budget, ledger): the caller is told what its first attempt
+                    # implied, that the output failed the schema, with the refusal as cause.
+                    raise gerr.SchemaValidationFailed(1, errors) from exc
                 if not done.errors:
                     return GatewayResponse(
                         call_id=done.call_id,
@@ -457,7 +474,11 @@ class Gateway:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                raise gerr.TokenCountFailed(model, describe_error(exc)) from None
+                raise gerr.TokenCountFailed(
+                    model,
+                    describe_error(exc),
+                    retryable=isinstance(exc, gerr.GatewayError) and exc.retryable,
+                ) from None
             if counted > threshold:
                 if not c.allow_upper_tier:
                     raise gerr.UpperTierNotAllowed(model, counted, threshold)
@@ -677,12 +698,11 @@ class Gateway:
     async def embed(self, req: EmbedRequest) -> EmbedResponse:
         with (
             ensure_trace_id(),
-            self._tracer.start_as_current_span(
-                "gateway embed", attributes={"tars.purpose": req.purpose}
-            ),
+            self._tracer.start_as_current_span("gateway embed") as span,
         ):
             target = self._resolve(req.alias)
             line = self._line_for(req.purpose)
+            span.set_attribute("tars.purpose", req.purpose)
             if target.paid:
                 raise gerr.InvalidRequest("paid_embeddings_not_supported")
             provider = self._providers[provider_key(target)]

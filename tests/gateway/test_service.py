@@ -13,6 +13,7 @@ from tars.gateway.errors import (
     PriceTableIncomplete,
     PromptNotFound,
     ProviderError,
+    PurposeUnknown,
     SchemaValidationFailed,
     TokenCountFailed,
     UpperTierNotAllowed,
@@ -371,3 +372,100 @@ async def test_paid_embedding_aliases_are_refused(gw):
 
     with pytest.raises(InvalidRequest):
         await gw.embed(EmbedRequest(purpose="core.smoke", alias="fix-cheap", texts=["a"]))
+
+
+def first_attempt_content(n: int) -> list[dict[str, str]]:
+    return [user("x" * n)]
+
+
+def largest_message_within_threshold() -> int:
+    """The longest single message whose request stays within the 100,000-unit threshold."""
+    from tars.gateway.providers.base import ProviderRequest, input_byte_bound
+
+    def bound(n: int) -> int:
+        preq = ProviderRequest(
+            "fake-tiered", None, first_attempt_content(n), TRIAGE_SCHEMA, 100, "none", {}
+        )
+        return input_byte_bound(preq)
+
+    n = 80_000
+    while bound(n + 1) <= 100_000:
+        n += 1
+    return n
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [ProviderError(retryable=True), RuntimeError("SECRET"), 100_001],
+    ids=["count-failure", "count-crash", "upper-tier"],
+)
+async def test_a_retry_that_is_refused_is_reported_as_the_schema_failure_with_the_cause(
+    gw, fake, gw_db, refusal
+):
+    """The retry grows the request past the tier threshold. Whatever refuses it, the caller
+    sees the schema failure its first attempt implied, with the refusal as its cause."""
+    fake.script = [result("not json")]
+    fake.token_count = refusal
+    messages = first_attempt_content(largest_message_within_threshold())
+    with pytest.raises(SchemaValidationFailed) as e:
+        await gw.call(req(alias="fix-cheap", messages=messages, output_schema=TRIAGE_SCHEMA))
+    assert e.value.attempts == 1 and len(fake.requests) == 1 and fake.count_calls == 1
+    expected = UpperTierNotAllowed if refusal == 100_001 else TokenCountFailed
+    assert isinstance(e.value.__cause__, expected)
+    assert [r[1] for r in await reservations(gw_db)] == ["settled"]
+
+
+async def test_a_retry_refused_for_budget_is_the_schema_failure_with_the_cause(
+    build_gateway, ledger, fake, gw_db
+):
+    class SecondRefused:
+        def __init__(self, inner):
+            self.inner, self.calls = inner, 0
+            self.budget = inner.budget
+
+        async def reserve(self, **kw):
+            self.calls += 1
+            if self.calls == 2:
+                raise BudgetExhausted("line", "experiments", D("1"), D("0"))
+            return await self.inner.reserve(**kw)
+
+        async def settle(self, *a):
+            return await self.inner.settle(*a)
+
+        async def release(self, *a):
+            return await self.inner.release(*a)
+
+    fake.script = [result("not json")]
+    gw = build_gateway(ledger=SecondRefused(ledger))
+    with pytest.raises(SchemaValidationFailed) as e:
+        await gw.call(req(alias="fix-cheap", output_schema=TRIAGE_SCHEMA))
+    assert e.value.attempts == 1 and isinstance(e.value.__cause__, BudgetExhausted)
+
+
+async def test_a_provider_failure_on_the_retry_is_still_the_provider_error(gw, fake):
+    fake.script = [result("not json"), ProviderError(retryable=True)]
+    with pytest.raises(ProviderError):
+        await gw.call(req(alias="fix-cheap", output_schema=TRIAGE_SCHEMA))
+
+
+@pytest.mark.parametrize(
+    ("failure", "retryable"),
+    [
+        (ProviderError(retryable=True), True),
+        (ProviderError(retryable=False), False),
+        (RuntimeError("x"), False),
+    ],
+)
+async def test_token_count_failure_is_retryable_only_if_the_cause_was(gw, fake, failure, retryable):
+    fake.token_count = failure
+    with pytest.raises(TokenCountFailed) as e:
+        await gw.call(req(alias="fix-cheap", messages=[user("x" * 100_001)]))
+    assert e.value.retryable is retryable
+
+
+async def test_the_span_names_a_purpose_only_after_it_was_validated(gw, in_memory_exporter):
+    with pytest.raises(PurposeUnknown):
+        await gw.call(req(purpose="SECRET-nonsense.x"))
+    assert "SECRET" not in repr(
+        [dict(s.attributes) for s in in_memory_exporter.get_finished_spans()]
+    )

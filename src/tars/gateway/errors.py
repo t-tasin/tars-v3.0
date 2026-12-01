@@ -162,8 +162,8 @@ class TokenCountFailed(GatewayError):
     """The provider could not count the prompt, so its price tier is unknown: nothing was
     reserved and no model was called."""
 
-    def __init__(self, model: str, reason: str) -> None:
-        super().__init__("token_count_failed", retryable=True)
+    def __init__(self, model: str, reason: str, *, retryable: bool = False) -> None:
+        super().__init__("token_count_failed", retryable=retryable)
         self.model = model
         self.reason = reason
 
@@ -331,7 +331,7 @@ def _rebuild(code: str, d: dict[str, Any]) -> Exception:
                 str(d["model"]), int(d["prompt_tokens"]), int(d["threshold_tokens"])
             )
         case "token_count_failed":
-            return TokenCountFailed(str(d["model"]), str(d["reason"]))
+            return TokenCountFailed(str(d["model"]), str(d["reason"]), retryable=retry)
         case "purpose_unknown":
             return PurposeUnknown(str(d["purpose"]))
         case "server_tools_not_allowed":
