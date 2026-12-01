@@ -47,7 +47,8 @@ What each kind catches, and what it does not:
   secret         `sk-` plus 20+ key characters (at a word start), AWS access key ids,
                  `Authorization: Basic <base64>`, and the password of `scheme://user:pw@host`
                  (up to the last `@` of the authority).
-Not caught: names, street addresses, any secret with no recognisable shape and no key name
+Not caught: a card written as a number in exponent notation (`4.1e15`), names, street
+addresses, any secret with no recognisable shape and no key name
 (`redact_obj` replaces the value of a mapping key named like a credential), and, in raw
 text, digit-based data glued to the letter of an escape sequence (`\\n415-555-0100`); text
 that is JSON is parsed first, so that case is handled there.
@@ -57,6 +58,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 from collections.abc import Callable, Iterator, Mapping
@@ -151,11 +153,29 @@ def _is_card_number(digits: str) -> bool:
 
 
 def _integer_card(obj: Any) -> bool:
-    """True for an integer value (a Python int that is not a bool, or a JSON number written
-    as digits with an optional leading minus) whose digits satisfy the card rule."""
+    """True for an integer value whose digits satisfy the card rule.
+
+    Integer values are a Python int that is not a bool, an integral finite Decimal, an
+    integral float below 2**53, or a JSON number written as digits with an optional leading
+    minus and, optionally, a fraction of zeros only. Exponent notation is not examined.
+    """
     if isinstance(obj, _Number):
         text = obj.text[1:] if obj.text.startswith("-") else obj.text
-        return _is_card_number(text)
+        whole, dot, fraction = text.partition(".")
+        if dot and (not fraction or fraction.strip("0")):
+            return False  # a real fraction (or a malformed one): a quantity, not a card
+        return _is_card_number(whole)
+    if isinstance(obj, float):
+        # An integral float below 2**53 holds its digits exactly; beyond that it cannot.
+        if not (math.isfinite(obj) and obj.is_integer() and abs(obj) < 2**53):
+            return False
+        return _is_card_number(str(abs(int(obj))))
+    if isinstance(obj, Decimal):
+        # Only an integral, finite value counts; any fractional digit makes it a quantity.
+        exponent = obj.as_tuple().exponent
+        if not isinstance(exponent, int) or exponent < 0 or obj.adjusted() > 19:
+            return False
+        return _is_card_number(str(abs(int(obj))))
     if isinstance(obj, int) and not isinstance(obj, bool):
         if abs(obj).bit_length() > 64:  # too long to be a card, and str() could refuse it
             return False
@@ -512,9 +532,10 @@ def redact_obj(obj: Any) -> Any:
     `*_token`, ...) is replaced whole, whatever its type; count-like keys such as
     `max_tokens` are left alone. Lists, tuples, sets, frozensets and mappings keep their
     type; bytes become redacted text; dataclasses and pydantic models become dicts; any
-    other object is converted with `str()` and redacted. `None`, bool, float and
-    `Decimal` pass through, as do integers unless their digits pass the card rule (they
-    become `[REDACTED:card]`). Depth is capped.
+    other object is converted with `str()` and redacted. `None` and bool pass
+    through. An integer, an integral `Decimal` or float (below 2**53), or a JSON number with
+    only zeros after the point becomes `[REDACTED:card]` when its digits pass the card rule
+    (under count keys too); all other numbers pass through. Depth is capped.
     """
     return _redact(obj, 0)
 
@@ -549,7 +570,8 @@ def _mapping_value(key: object, value: Any, depth: int) -> Any:
     if _is_secret_key(key, value):
         return _SECRET
     if _is_count_number(key, value):
-        return value
+        # A real count is never card-sized, so only a card-like integer is redacted here.
+        return _CARD_MARK if _integer_card(value) else value
     return _redact(value, depth + 1)
 
 

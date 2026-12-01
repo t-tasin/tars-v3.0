@@ -795,8 +795,7 @@ def test_numbers_that_are_not_cards_are_left_alone():  # OBS-03
         0,
         -7,
         1.5,
-        float(_card_digits()),
-        Decimal(_card_digits()),
+        Decimal(_card_digits() + ".5"),
         True,
         False,
         int(_card_digits("4", 12)),
@@ -811,13 +810,65 @@ def test_numbers_that_are_not_cards_are_left_alone():  # OBS-03
 
 def test_a_json_float_or_exponent_that_looks_like_a_card_is_untouched():  # OBS-03
     digits = _card_digits()
-    for text in (f'{{"x": {digits}.0}}', f'{{"x": {digits}e0}}', f'{{"x": 0.{digits}}}'):
+    for text in (f'{{"x": {digits}.5}}', f'{{"x": {digits}e0}}', f'{{"x": 0.{digits}}}'):
         assert redact_json_text(text) == text
 
 
-def test_a_number_under_a_token_count_key_is_never_altered():  # OBS-03
+def test_a_card_under_a_token_count_key_is_redacted_and_real_counts_are_kept():  # OBS-03
     number = int(_card_digits())
-    assert redact_obj({"prompt_tokens": number}) == {"prompt_tokens": number}
-    assert redact_obj({"max_tokens": number}) == {"max_tokens": number}
+    assert redact_obj({"prompt_tokens": number}) == {"prompt_tokens": CARD_MARK}
+    assert redact_obj({"max_tokens": number}) == {"max_tokens": CARD_MARK}
     text = f'{{"prompt_tokens": {number}, "other": {number}}}'
-    assert json.loads(redact_json_text(text)) == {"prompt_tokens": number, "other": CARD_MARK}
+    assert json.loads(redact_json_text(text)) == {
+        "prompt_tokens": CARD_MARK,
+        "other": CARD_MARK,
+    }
+    counts = {"prompt_tokens": 12, "max_tokens": 200000, "total_tokens": 1234567890}
+    assert redact_obj(counts) == counts
+    assert redact_json_text(json.dumps(counts)) == json.dumps(counts)
+
+
+def test_an_integral_decimal_that_passes_the_card_rule_is_redacted():  # OBS-03
+    digits = _card_digits()
+    assert redact_obj(Decimal(digits)) == CARD_MARK
+    assert redact_obj({"amount": Decimal("-" + digits)}) == {"amount": CARD_MARK}
+    assert redact_obj({"prompt_tokens": Decimal(digits)}) == {"prompt_tokens": CARD_MARK}
+    exponent_form = Decimal(digits[:-3]).scaleb(3) + Decimal(digits[-3:])
+    assert redact_obj(exponent_form) == CARD_MARK
+
+
+def test_fractional_decimals_and_floats_are_never_altered():  # OBS-03
+    digits = _card_digits()
+    for value in (
+        Decimal("1234.50"),
+        Decimal("0.000001"),
+        Decimal(digits + ".5"),
+        Decimal(digits + ".0"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("1E+30"),
+        float(_card_digits("4", 19)),
+    ):
+        result = redact_obj(value)
+        assert type(result) is type(value)
+        assert str(result) == str(value)
+
+
+def test_an_integral_float_or_zero_fraction_json_number_is_redacted():  # OBS-03
+    digits = _card_digits()
+    assert redact_obj(float(digits)) == CARD_MARK
+    assert redact_obj({"prompt_tokens": float(digits)}) == {"prompt_tokens": CARD_MARK}
+    for suffix in (".0", ".000"):
+        out = redact_json_text(f'{{"card": {digits}{suffix}, "n": 2}}')
+        assert json.loads(out) == {"card": CARD_MARK, "n": 2}
+
+
+def test_other_floats_and_exponent_numbers_are_unchanged():  # OBS-03
+    epoch_ms = float(_card_digits("1", 13))
+    for value in (1234.5, 0.1, 1e15, 12.0, 1796000000.0, epoch_ms, float("nan"), float("inf")):
+        result = redact_obj(value)
+        assert repr(result) == repr(value)
+    text = json.dumps({"a": 1234.5, "b": 12.0, "c": 1796000000.0, "d": epoch_ms})
+    assert redact_json_text(text) == text
+    exponent = f'{{"x": {_card_digits()}e0, "y": 1e15}}'
+    assert redact_json_text(exponent) == exponent
