@@ -134,6 +134,17 @@ class _Attempt:
     errors: list[str]
 
 
+def prompt_digest(purpose: str, text: str) -> str:
+    """SHA-256 (hex) of the UTF-8 purpose's length as 8 bytes big-endian, then the purpose
+    bytes, then the text bytes. The length fixes where the purpose ends, so no two different
+    (purpose, text) pairs give the same input."""
+    purpose_bytes = purpose.encode("utf-8")
+    text_bytes = text.encode("utf-8")
+    return hashlib.sha256(
+        len(purpose_bytes).to_bytes(8, "big") + purpose_bytes + text_bytes
+    ).hexdigest()
+
+
 def _purpose_covers(registered: str, used: str) -> bool:
     """Whether a prompt registered for `registered` may be used by a call for `used`."""
     return used == registered or (registered.endswith(".") and used.startswith(registered))
@@ -215,15 +226,16 @@ class Gateway:
     # ------------------------------------------------------------------ prompts
 
     async def register_prompt(self, purpose: str, text: str) -> str:
-        """Store a prompt under its SHA-256 and return the hash; an existing hash is kept."""
+        """Store a prompt and return its hash (see `prompt_digest`). The purpose is part of the
+        prompt's identity: the same text under two purposes is two prompts. Registering the
+        same purpose and text again changes nothing and returns the same hash."""
         self._line_for(purpose)
         try:
-            data = text.encode("utf-8")
+            digest = prompt_digest(purpose, text)
         except UnicodeEncodeError:
             raise gerr.InvalidRequest("prompt_not_utf8") from None
         if "\x00" in text:
             raise gerr.InvalidRequest("prompt_has_nul")
-        digest = hashlib.sha256(data).hexdigest()
         with _ledger_errors():
             async with self._db.session() as session:
                 await session.execute(

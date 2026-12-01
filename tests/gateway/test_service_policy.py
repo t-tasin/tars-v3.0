@@ -13,6 +13,7 @@ from tars.gateway.client import GatewayClient
 from tars.gateway.config import load_alias_table
 from tars.gateway.policy import ServicePolicy, ServicePolicyError, load_service_policies
 from tars.gateway.schemas import EmbedRequest
+from tars.gateway.service import prompt_digest
 from tars.ledger.budget import load_budget_config
 from tars.ledger.recorder import LlmCallRecord, record_call
 from tests.gateway.helpers import all_calls, req, reservations, result
@@ -313,3 +314,49 @@ async def test_over_http_a_wrong_purpose_and_a_missing_hash_are_byte_identical(g
     swapped = missing.content.replace(b"b" * 64, h.encode())
     assert wrong.content == swapped
     assert fake.requests == [] and await reservations(gw_db) == []
+
+
+# ---- the purpose is part of a prompt's identity
+
+
+async def prompt_rows(db) -> list[tuple[str, str]]:
+    from sqlalchemy import text
+
+    async with db.session() as s:
+        return [
+            tuple(r) for r in await s.execute(text("SELECT hash, purpose FROM prompt_versions"))
+        ]
+
+
+async def test_the_same_text_under_two_purposes_is_two_prompts_each_usable_only_under_its_own(
+    gw, fake, gw_db
+):
+    a = await gw.register_prompt("core.smoke", "Shared text.\n")
+    b = await gw.register_prompt("core.other", "Shared text.\n")
+    assert a != b and len(await prompt_rows(gw_db)) == 2
+    fake.script = [result("x"), result("x")]
+    await gw.call(req(purpose="core.smoke", system_prompt_hash=a))
+    await gw.call(req(purpose="core.other", system_prompt_hash=b))
+    for purpose, wrong in (("core.smoke", b), ("core.other", a)):
+        with pytest.raises(gerr.PromptNotFound):
+            await gw.call(req(purpose=purpose, system_prompt_hash=wrong))
+
+
+async def test_registering_the_same_pair_twice_is_idempotent(gw, gw_db):
+    first = await gw.register_prompt("core.smoke", "Same.\n")
+    assert await gw.register_prompt("core.smoke", "Same.\n") == first
+    assert await prompt_rows(gw_db) == [(first, "core.smoke")]
+
+
+def test_a_purpose_and_text_that_could_be_joined_differently_give_different_hashes():
+    assert prompt_digest("ab", "c") != prompt_digest("a", "bc")
+    assert prompt_digest("a", "b") != prompt_digest("ab", "")
+    assert prompt_digest("core.smoke", "t") == prompt_digest("core.smoke", "t")
+
+
+async def test_the_first_to_register_a_text_cannot_squat_it_for_another_purpose(gw, fake):
+    await gw.register_prompt("core.other", "Needed elsewhere.\n")
+    mine = await gw.register_prompt("core.smoke", "Needed elsewhere.\n")
+    fake.script = [result("x")]
+    await gw.call(req(purpose="core.smoke", system_prompt_hash=mine))
+    assert fake.requests[0].system == "Needed elsewhere.\n"

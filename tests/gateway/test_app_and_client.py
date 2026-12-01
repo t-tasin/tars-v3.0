@@ -12,6 +12,7 @@ from tars.gateway.app import MAX_BODY_BYTES, create_app
 from tars.gateway.client import GatewayClient
 from tars.gateway.policy import ServicePolicy
 from tars.gateway.schemas import EmbedRequest
+from tars.gateway.service import prompt_digest
 from tests.gateway.helpers import TRIAGE_SCHEMA, req, result
 
 TOKEN = "service-token-for-tests"
@@ -137,7 +138,7 @@ async def test_a_local_call_and_an_embedding_over_http(app_client):
 
 async def test_prompts_are_registered_and_used_over_http(app_client, fake):
     h = await app_client.register_prompt("core.smoke", "You are a test.\n")
-    assert h == hashlib.sha256(b"You are a test.\n").hexdigest()
+    assert h == prompt_digest("core.smoke", "You are a test.\n")
     fake.script = [result("x")]
     await app_client.call(req(system_prompt_hash=h))
     assert fake.requests[0].system == "You are a test.\n"
