@@ -14,6 +14,7 @@ gateway fetch anything, run for long, or recurse without bound. This module
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
 import jsonschema
@@ -26,28 +27,35 @@ MAX_SCHEMA_BYTES = 64 * 1024
 MAX_SCHEMA_DEPTH = 32
 MAX_SCHEMA_NODES = 2_000
 MAX_OUTPUT_DEPTH = 64
+# schema nodes x output values: about 6 microseconds each in the worst case measured, so
+# validation stays well under half a second.
+MAX_VALIDATION_WORK = 60_000
 OUTPUT_BYTES_PER_TOKEN = 16
 OUTPUT_BYTES_SLACK = 4096
 MAX_REPORTED_ERRORS = 10
 
 # The only keywords a schema object may use, grouped by what their value is. Everything else
 # is refused by name: that covers regular expressions (`pattern`, `patternProperties`, which
-# can take exponential time on a crafted value), `format`, `propertyNames`, `dependencies`,
-# `dependentSchemas`, `contentSchema`, `unevaluated*`, `additionalItems`, `definitions`,
-# `$id`, `$anchor`, `$dynamicRef`, `$vocabulary` and anything unknown. Each allowed keyword
-# is evaluated in time linear in the instance (apart from `uniqueItems` in the library, which
-# the output size cap bounds).
+# can take exponential time on a crafted value), `format`, `propertyNames`, `uniqueItems`
+# (quadratic in the array), `$ref` and `$defs` (a reference can expand a small schema
+# exponentially, or reach into data the walk never inspects), `$id`, `$anchor`,
+# `$dynamicRef`, `$vocabulary`, `dependencies`, `dependentSchemas`, `contentSchema`,
+# `unevaluated*`, `additionalItems`, `definitions` and anything unknown.
+#
+# With no references the schema is a tree, and each subschema is applied to each place in the
+# instance at most once, so evaluating costs at most (schema nodes) x (instance values). That
+# product is capped below (`MAX_VALIDATION_WORK`) before any validation runs.
 SUBSCHEMA_KEYWORDS = frozenset(
     {"items", "additionalProperties", "contains", "not", "if", "then", "else"}
 )
 SUBSCHEMA_LIST_KEYWORDS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
-SUBSCHEMA_MAP_KEYWORDS = frozenset({"properties", "$defs"})  # the keys are names, not keywords
+SUBSCHEMA_MAP_KEYWORDS = frozenset({"properties"})  # the keys are names, not keywords
 PLAIN_KEYWORDS = frozenset(
     {
         "type", "enum", "const", "required", "title", "description", "default", "examples",
         "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-        "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "minProperties",
-        "maxProperties", "$ref", "$schema", "$comment",
+        "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
+        "$schema", "$comment",
     }
 )  # fmt: skip
 DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema"
@@ -65,7 +73,7 @@ def _keyword_reason(key: Any) -> str:
     return "schema_keyword_" + (text if len(text) <= 40 and set(text) <= _KEY_CHARS else "?")
 
 
-def _walk(schema: Any) -> None:
+def _walk(schema: Any) -> int:
     """Visit every subschema reachable through the allowed keywords, by an explicit stack,
     refusing any keyword not allowed and any value of the wrong shape, with the depth and
     node caps applied as it goes. Data values (`enum`, `const`...) are not walked."""
@@ -94,12 +102,36 @@ def _walk(schema: Any) -> None:
                     raise InvalidRequest("schema_shape")
                 stack.extend((sub, depth + 1) for sub in value.values())
             elif key in PLAIN_KEYWORDS:
-                if key == "$ref" and not (isinstance(value, str) and value.startswith("#")):
-                    raise InvalidRequest("schema_ref_not_local")
                 if key == "$schema" and value != DRAFT_2020_12:
                     raise InvalidRequest("schema_draft_not_supported")
             else:
                 raise InvalidRequest(_keyword_reason(key))
+    return nodes
+
+
+@dataclass(frozen=True)
+class CompiledSchema:
+    """A validator and the number of subschemas it was built from."""
+
+    validator: Any
+    nodes: int
+
+    def iter_errors(self, data: Any) -> Any:
+        return self.validator.iter_errors(data)
+
+
+def _count_values(data: Any) -> int:
+    """The number of JSON values in `data`, by an explicit stack."""
+    stack = [data]
+    count = 0
+    while stack:
+        value = stack.pop()
+        count += 1
+        if isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return count
 
 
 def build_validator(schema: dict[str, Any] | None) -> Any:
@@ -109,11 +141,12 @@ def build_validator(schema: dict[str, Any] | None) -> Any:
     if schema is None:
         return None
     try:
-        _walk(schema)
+        nodes = _walk(schema)
         if len(json.dumps(schema, ensure_ascii=False).encode("utf-8")) > MAX_SCHEMA_BYTES:
             raise InvalidRequest("schema_too_large")
         jsonschema.Draft202012Validator.check_schema(schema)
-        return jsonschema.Draft202012Validator(schema, registry=_REGISTRY)
+        validator = jsonschema.Draft202012Validator(schema, registry=_REGISTRY)
+        return CompiledSchema(validator, nodes)
     except InvalidRequest:
         raise
     except Exception:  # SchemaError, RecursionError, MemoryError, odd values
@@ -179,6 +212,8 @@ def check_output(
             return None, ["output is not valid JSON"]
         if not isinstance(data, dict):
             return None, ["output must be a JSON object"]
+        if getattr(validator, "nodes", 1) * _count_values(data) > MAX_VALIDATION_WORK:
+            return None, ["output is too large for the schema"]
         found = sorted(validator.iter_errors(data), key=lambda e: [str(p) for p in e.path])
         if not found:
             return data, []

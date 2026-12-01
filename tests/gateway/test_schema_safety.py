@@ -12,6 +12,7 @@ from tars.gateway.schema_check import (
     MAX_SCHEMA_BYTES,
     MAX_SCHEMA_DEPTH,
     MAX_SCHEMA_NODES,
+    MAX_VALIDATION_WORK,
     build_validator,
     check_output,
 )
@@ -46,17 +47,39 @@ def in_every_position(sub: dict) -> dict[str, dict]:
         "oneOf": {"oneOf": [sub]},
         "prefixItems": {"prefixItems": [sub]},
         "properties": {"properties": {"a": sub}},
-        "$defs": {"$defs": {"a": sub}},
-        "deep": {"properties": {"a": {"items": {"anyOf": [{"$defs": {"b": sub}}]}}}},
+        "deep": {"properties": {"a": {"items": {"anyOf": [{"allOf": [sub]}]}}}},
     }
 
 
+EXPONENTIAL = {
+    "$defs": {
+        f"d{i}": {"allOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+        for i in range(30)
+    },
+    "$ref": "#/$defs/d0",
+}
+
+
 REFUSED = {
-    "http-ref": (with_prop({"$ref": "http://127.0.0.1:9/x.json"}), "schema_ref_not_local"),
-    "https-ref": (with_prop({"$ref": "https://example.invalid/x.json"}), "schema_ref_not_local"),
-    "file-ref": (with_prop({"$ref": "file:///etc/hosts"}), "schema_ref_not_local"),
-    "relative-ref": (with_prop({"$ref": "other.json"}), "schema_ref_not_local"),
-    "non-string-ref": (with_prop({"$ref": 5}), "schema_ref_not_local"),
+    "http-ref": (with_prop({"$ref": "http://127.0.0.1:9/x.json"}), "schema_keyword_$ref"),
+    "https-ref": (with_prop({"$ref": "https://example.invalid/x.json"}), "schema_keyword_$ref"),
+    "file-ref": (with_prop({"$ref": "file:///etc/hosts"}), "schema_keyword_$ref"),
+    "relative-ref": (with_prop({"$ref": "other.json"}), "schema_keyword_$ref"),
+    "non-string-ref": (with_prop({"$ref": 5}), "schema_keyword_$ref"),
+    "local-ref": (
+        {"properties": {"a": {"$ref": "#/properties/b"}, "b": {}}},
+        "schema_keyword_$ref",
+    ),
+    "defs": ({"$defs": {"a": {"type": "string"}}}, "schema_keyword_$defs"),
+    "unique-items": (
+        {"type": "array", "items": {"type": "integer"}, "uniqueItems": True},
+        "schema_keyword_uniqueItems",
+    ),
+    "ref-into-default": (
+        {"default": {"pattern": "(a+)+$"}, "properties": {"a": {"$ref": "#/default"}}},
+        "schema_keyword_$ref",
+    ),
+    "exponential-expansion": (EXPONENTIAL, "schema_keyword_$defs"),
     "dynamic-ref": (with_prop({"$dynamicRef": "http://x/y"}), "schema_keyword_$dynamicRef"),
     "recursive-ref": (with_prop({"$recursiveRef": "http://x/y"}), "schema_keyword_$recursiveRef"),
     "id": ({"$id": "http://example.invalid/s", "type": "object"}, "schema_keyword_$id"),
@@ -141,7 +164,6 @@ def test_a_property_named_like_a_keyword_is_a_name_not_a_keyword(name):
     schema = {"type": "object", "properties": {name: {"type": "string"}}, "required": [name]}
     validator = build_validator(schema)
     assert check_output(validator, json.dumps({name: "x"}), 100)[0] == {name: "x"}
-    assert build_validator({"$defs": {name: {"type": "string"}}}) is not None
 
 
 def test_the_2020_12_schema_uri_is_accepted():
@@ -152,7 +174,9 @@ def test_the_2020_12_schema_uri_is_accepted():
 def test_the_draft_is_always_2020_12():
     import jsonschema
 
-    assert isinstance(build_validator({"type": "object"}), jsonschema.Draft202012Validator)
+    assert isinstance(
+        build_validator({"type": "object"}).validator, jsonschema.Draft202012Validator
+    )
 
 
 @pytest.mark.parametrize("name", ["http-ref", "https-ref", "file-ref", "dynamic-ref"])
@@ -162,30 +186,17 @@ async def test_a_remote_reference_is_never_looked_up(gw, fake, name):
         await gw.call(req(alias="fix-cheap", output_schema=REFUSED[name][0]))
 
 
-async def test_the_validator_itself_can_retrieve_nothing():
-    """Even a reference that got past the up-front check could not fetch anything."""
-    validator = build_validator(with_prop({"$ref": "#/$defs/missing"}))
-    data, errors = check_output(validator, '{"a": 1}', 100)
-    assert data is None and errors == ["the schema could not be applied"]
-    with pytest.raises(Exception, match="http://x/y"):
-        validator._registry.get_or_retrieve("http://x/y")
+def test_the_registry_could_retrieve_nothing_even_if_a_reference_got_through():
+    """Defence in depth: the up-front check refuses references, and the registry would too."""
+    import jsonschema
 
+    from tars.gateway.schema_check import _REGISTRY
 
-async def test_references_inside_the_document_work(gw, fake):
-    schema = {
-        "type": "object",
-        "$defs": {"kind": {"enum": ["bug", "feature"]}},
-        "properties": {"category": {"$ref": "#/$defs/kind"}},
-        "required": ["category"],
-    }
-    fake.script = [result('{"category":"bug"}')]
-    out = await gw.call(req(alias="fix-cheap", output_schema=schema))
-    assert out.output == {"category": "bug"}
-
-
-def test_a_schema_at_the_limits_is_accepted():
-    assert build_validator(nested(MAX_SCHEMA_DEPTH - 1)) is not None
-    assert build_validator({"description": "d" * (MAX_SCHEMA_BYTES - 100)}) is not None
+    validator = jsonschema.Draft202012Validator(
+        {"properties": {"a": {"$ref": "http://127.0.0.1:9/x.json"}}}, registry=_REGISTRY
+    )
+    with pytest.raises(Exception, match="127.0.0.1"):
+        list(validator.iter_errors({"a": 1}))
 
 
 @pytest.mark.parametrize("failure", [RecursionError, MemoryError, ValueError])
@@ -243,3 +254,69 @@ def test_max_tokens_is_between_one_and_the_maximum(bad):
     with pytest.raises(ValidationError):
         req(max_tokens=bad)
     assert req(max_tokens=MAX_TOKENS).max_tokens == MAX_TOKENS
+
+
+HIDDEN = {"pattern": "^(a+)+$", "$ref": "http://127.0.0.1:9/x", "uniqueItems": True}
+
+
+def test_a_forbidden_keyword_hidden_in_data_is_inert():
+    """`default`, `examples`, `enum` and `const` are data: nothing can refer to them, so the
+    validator never reads a keyword out of them."""
+    schema = {
+        "type": "object",
+        "default": HIDDEN,
+        "examples": [HIDDEN],
+        "properties": {"a": {"enum": [HIDDEN, 1]}, "b": {"const": HIDDEN}},
+    }
+    validator = build_validator(schema)
+    started = time.perf_counter()
+    ok = json.dumps({"a": HIDDEN, "b": HIDDEN})
+    assert check_output(validator, ok, 1000)[0] == {"a": HIDDEN, "b": HIDDEN}
+    bad = json.dumps({"a": {**HIDDEN, "pattern": "a" * 40 + "!"}})
+    assert check_output(validator, bad, 1000)[0] is None
+    assert time.perf_counter() - started < 0.5
+
+
+def at_the_node_cap() -> dict:
+    """A schema with as many nodes as allowed, in the shape that costs the most to apply:
+    every element of an array is tried against a long list of failing branches."""
+    branches = [{"const": 10**6 + i} for i in range(MAX_SCHEMA_NODES - 6)]
+    items = {"anyOf": [*branches, {"type": "integer"}]}
+    return {"type": "object", "properties": {"a": {"type": "array", "items": items}}}
+
+
+def test_a_schema_at_the_caps_applies_to_an_output_at_the_work_cap_in_well_under_a_second():
+    validator = build_validator(at_the_node_cap())
+    assert validator.nodes >= MAX_SCHEMA_NODES - 4
+    count = MAX_VALIDATION_WORK // validator.nodes - 3  # as many values as the work cap allows
+    started = time.perf_counter()
+    data, errors = check_output(validator, json.dumps({"a": list(range(count))}), 128_000)
+    elapsed = time.perf_counter() - started
+    assert errors == [] and data == {"a": list(range(count))}
+    assert elapsed < 1.0
+
+
+def test_an_output_beyond_the_work_cap_is_refused_before_validation():
+    validator = build_validator(at_the_node_cap())
+    started = time.perf_counter()
+    data, errors = check_output(validator, json.dumps({"a": list(range(100_000))}), 128_000)
+    assert (data, errors) == (None, ["output is too large for the schema"])
+    assert time.perf_counter() - started < 0.5
+
+
+def test_an_ordinary_schema_and_output_are_far_below_the_work_cap():
+    schema = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "n": {"type": "integer"}},
+                    "required": ["name"],
+                },
+            }
+        },
+    }
+    out = json.dumps({"items": [{"name": f"n{i}", "n": i} for i in range(500)]})
+    assert check_output(build_validator(schema), out, 8000)[0] is not None
