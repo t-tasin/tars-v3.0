@@ -62,7 +62,12 @@ def test_the_committed_policies_load_against_the_real_configuration():
     aliases = load_alias_table(REPO / "config/model_aliases.yaml", ALIAS_ENV)
     policies = load_service_policies(REPO / "config/gateway_services.yaml", budget, aliases)
     assert set(policies) == {"core", "autopilot", "sandbox", "trader", "evals", "experiments"}
-    assert policies["sandbox"].purpose_prefixes == ("sandbox.passthrough",)
+    assert policies["sandbox"].purposes == ("sandbox.passthrough",)
+    sandbox = policies["sandbox"]
+    assert sandbox.permits_purpose("sandbox.passthrough")
+    assert not sandbox.permits_purpose("sandbox.passthroughX")
+    assert not sandbox.permits_purpose("sandbox.passthrough.y")
+    assert not sandbox.permits_purpose("sandbox.")
     assert policies["sandbox"].aliases == {"fix-cheap", "fix-strong"}
     assert policies["core"].aliases == frozenset(aliases.targets)
     assert not any(p.allow_upper_tier for p in policies.values())
@@ -75,7 +80,7 @@ GOOD = """\
 version: "1"
 services:
   core:
-    purpose_prefixes: ["core."]
+    purposes: ["core."]
     aliases: all
     allow_upper_tier: false
     may_register_prompts: true
@@ -97,12 +102,14 @@ def test_the_loader_accepts_a_good_file(tmp_path):
 @pytest.mark.parametrize(
     "edit",
     [
-        lambda t: t.replace("  core:\n", "  core:\n    purpose_prefixes: [\"core.\"]\n", 1),
+        lambda t: t.replace("  core:\n", "  core:\n    purposes: [\"core.\"]\n", 1),
         lambda t: t.replace("true\n", "true\n    surprise: 1\n"),
         lambda t: t.replace('["core."]', "[]"),
         lambda t: t.replace('["core."]', '[""]'),
         lambda t: t.replace('["core."]', '["nonsense."]'),
         lambda t: t.replace('["core."]', '["cor"]'),
+        lambda t: t.replace('["core."]', '["sandbox.passthroughX"]'),
+        lambda t: t.replace('["core."]', '["sandbox.passthr"]'),
         lambda t: t.replace("aliases: all", "aliases: [nope]"),
         lambda t: t.replace("aliases: all", "aliases: []"),
         lambda t: t.replace("aliases: all", "aliases: some"),
@@ -115,7 +122,8 @@ def test_the_loader_accepts_a_good_file(tmp_path):
     ],
     ids=[
         "duplicate-key", "unknown-key", "no-prefixes", "empty-prefix", "no-budget-line",
-        "short-prefix", "unknown-alias", "no-aliases", "bad-alias-word", "non-bool",
+        "short-prefix", "extended-exact-name", "short-exact-name", "unknown-alias",
+        "no-aliases", "bad-alias-word", "non-bool",
         "uppercase-name", "long-name", "underscore-name", "missing-field", "unknown-top",
     ],
 )  # fmt: skip
@@ -360,3 +368,31 @@ async def test_the_first_to_register_a_text_cannot_squat_it_for_another_purpose(
     fake.script = [result("x")]
     await gw.call(req(purpose="core.smoke", system_prompt_hash=mine))
     assert fake.requests[0].system == "Needed elsewhere.\n"
+
+
+SANDBOX = ServicePolicy("sandbox", ("sandbox.passthrough",), frozenset({"fix-cheap"}), False, False)
+
+
+@pytest.mark.parametrize("purpose", ["sandbox.passthroughX", "sandbox.passthrough.y"])
+async def test_a_full_purpose_name_in_a_policy_matches_only_itself(gw, fake, gw_db, purpose):
+    app = create_app(gw, {"sandbox": digest("token-sandbox")}, {"sandbox": SANDBOX})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+    ) as http:
+        r = await http.post(
+            "/v1/calls",
+            json={**BODY, "purpose": purpose},
+            headers={"Authorization": "Bearer token-sandbox"},
+        )
+    assert r.status_code == 403
+    assert fake.requests == [] and await reservations(gw_db) == []
+
+
+def test_one_rule_matches_a_purpose_against_a_key():
+    from tars.ledger.budget import purpose_matches
+
+    assert purpose_matches("core.", "core.smoke") and purpose_matches("core.", "core.")
+    assert purpose_matches("sandbox.passthrough", "sandbox.passthrough")
+    assert not purpose_matches("sandbox.passthrough", "sandbox.passthroughX")
+    assert not purpose_matches("sandbox.passthrough", "sandbox.passthrough.y")
+    assert not purpose_matches("core.", "core")

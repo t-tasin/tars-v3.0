@@ -64,7 +64,7 @@ from tars.gateway.providers.llamacpp import check_local_url
 from tars.gateway.recording import Recorder
 from tars.gateway.schema_check import build_validator, check_output
 from tars.gateway.schemas import EmbedRequest, EmbedResponse, GatewayRequest, GatewayResponse
-from tars.ledger.budget import UnknownPurpose
+from tars.ledger.budget import UnknownPurpose, purpose_matches
 from tars.ledger.recorder import record_call
 from tars.ledger.reservations import Ledger, Reservation
 from tars.tracing.current import current_trace_id, ensure_trace_id
@@ -100,11 +100,6 @@ def prompt_digest(purpose: str, text: str) -> str:
     return hashlib.sha256(
         len(purpose_bytes).to_bytes(8, "big") + purpose_bytes + text_bytes
     ).hexdigest()
-
-
-def _purpose_covers(registered: str, used: str) -> bool:
-    """Whether a prompt registered for `registered` may be used by a call for `used`."""
-    return used == registered or (registered.endswith(".") and used.startswith(registered))
 
 
 class Gateway:
@@ -183,7 +178,7 @@ class Gateway:
                         )
                     )
                 ).one_or_none()
-        if found is None or not _purpose_covers(found[0], purpose):
+        if found is None or not purpose_matches(found[0], purpose):
             raise gerr.PromptNotFound(prompt_hash)
         return found[1]
 

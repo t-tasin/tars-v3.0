@@ -69,10 +69,18 @@ class BudgetConfig:
         """
         if purpose in self.purpose_lines and not purpose.endswith("."):
             return self.purpose_lines[purpose]
-        prefixes = [p for p in self.purpose_lines if p.endswith(".") and purpose.startswith(p)]
+        prefixes = [
+            p for p in self.purpose_lines if p.endswith(".") and purpose_matches(p, purpose)
+        ]
         if not prefixes:
             raise UnknownPurpose(purpose)
         return self.purpose_lines[max(prefixes, key=len)]
+
+
+def purpose_matches(key: str, purpose: str) -> bool:
+    """The one rule for matching a purpose against a key: a key ending in "." is a prefix,
+    any other key is a full purpose name and matches only the identical string."""
+    return purpose.startswith(key) if key.endswith(".") else purpose == key
 
 
 def agent_of(purpose: str) -> str:

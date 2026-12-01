@@ -1,34 +1,38 @@
+# `purposes` lists what a service may charge. One rule, the same as the budget's: an entry
+# ending in "." matches every purpose that starts with it; any other entry is a full purpose
+# name and matches only that exact purpose. Every entry must be matched by a budget key.
+#
 # What each service may ask the gateway to do. Tokens are not kept here: their digests are
 # supplied by configuration when the gateway starts.
 version: "2026-12-01.1"
 services:
   core:
-    purpose_prefixes: ["core."]
+    purposes: ["core."]
     aliases: all
     allow_upper_tier: false
     may_register_prompts: true
   autopilot:
-    purpose_prefixes: ["autopilot."]
+    purposes: ["autopilot."]
     aliases: all
     allow_upper_tier: false
     may_register_prompts: true
   sandbox:
-    purpose_prefixes: ["sandbox.passthrough"]
+    purposes: ["sandbox.passthrough"]
     aliases: [fix-cheap, fix-strong]
     allow_upper_tier: false
     may_register_prompts: false
   trader:
-    purpose_prefixes: ["trader."]
+    purposes: ["trader."]
     aliases: all
     allow_upper_tier: false
     may_register_prompts: true
   evals:
-    purpose_prefixes: ["eval."]
+    purposes: ["eval."]
     aliases: all
     allow_upper_tier: false
     may_register_prompts: false
   experiments:
-    purpose_prefixes: ["experiment."]
+    purposes: ["experiment."]
     aliases: all
     allow_upper_tier: false
     may_register_prompts: false

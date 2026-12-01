@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from tars.core.yamlio import load_yaml_file
 from tars.gateway.config import AliasTable
-from tars.ledger.budget import BudgetConfig
+from tars.ledger.budget import BudgetConfig, purpose_matches
 
 SERVICE_NAME = re.compile(r"^[a-z0-9-]{1,32}$")
 
@@ -31,7 +31,7 @@ class ServicePolicyError(Exception):
 @dataclass(frozen=True)
 class ServicePolicy:
     name: str
-    purpose_prefixes: tuple[str, ...]
+    purposes: tuple[str, ...]
     aliases: frozenset[str]
     allow_upper_tier: bool
     may_register_prompts: bool
@@ -39,11 +39,11 @@ class ServicePolicy:
     def __post_init__(self) -> None:
         if not SERVICE_NAME.fullmatch(self.name):
             raise ServicePolicyError("a service name is lower-case letters, digits and hyphens")
-        if not self.purpose_prefixes or not all(self.purpose_prefixes):
-            raise ServicePolicyError(f"service {self.name!r} needs non-empty purpose prefixes")
+        if not self.purposes or not all(self.purposes):
+            raise ServicePolicyError(f"service {self.name!r} needs non-empty purposes")
 
     def permits_purpose(self, purpose: str) -> bool:
-        return purpose.startswith(self.purpose_prefixes)
+        return any(purpose_matches(key, purpose) for key in self.purposes)
 
 
 class _Strict(BaseModel):
@@ -51,7 +51,7 @@ class _Strict(BaseModel):
 
 
 class _RawService(_Strict):
-    purpose_prefixes: Annotated[list[Annotated[str, Field(min_length=1)]], Field(min_length=1)]
+    purposes: Annotated[list[Annotated[str, Field(min_length=1)]], Field(min_length=1)]
     aliases: Literal["all"] | Annotated[list[str], Field(min_length=1)]
     allow_upper_tier: Annotated[bool, Field(strict=True)]
     may_register_prompts: Annotated[bool, Field(strict=True)]
@@ -65,19 +65,20 @@ class _RawPolicies(_Strict):
 def load_service_policies(
     path: Path, budget: BudgetConfig, aliases: AliasTable
 ) -> dict[str, ServicePolicy]:
-    """The policies in `path`. Every prefix must extend a purpose prefix the budget
-    configuration knows (so every purpose it allows has a budget line) and every alias must
+    """The policies in `path`. Every purpose entry must be matched by a purpose key of the
+    budget configuration (so every purpose it allows has a budget line) and every alias must
     exist; `aliases: all` means every alias configured now."""
     try:
         raw = _RawPolicies.model_validate(load_yaml_file(path))
     except (OSError, yaml.YAMLError, ValueError) as exc:  # includes pydantic's ValidationError
         raise ServicePolicyError(f"invalid service file {path.name}: {exc}") from exc
-    known_purposes = tuple(budget.purpose_lines)
     policies: dict[str, ServicePolicy] = {}
     for name, svc in raw.services.items():
-        for prefix in svc.purpose_prefixes:
-            if not prefix.startswith(known_purposes):
-                raise ServicePolicyError(f"service {name!r}: prefix {prefix!r} has no budget line")
+        for entry in svc.purposes:
+            # every purpose the entry allows must have a budget line: the entry must be
+            # matched by some budget key under the one matching rule
+            if not any(purpose_matches(key, entry) for key in budget.purpose_lines):
+                raise ServicePolicyError(f"service {name!r}: {entry!r} has no budget line")
         if svc.aliases == "all":
             names = frozenset(aliases.targets)
         else:
@@ -87,7 +88,7 @@ def load_service_policies(
             names = frozenset(svc.aliases)
         policies[name] = ServicePolicy(
             name,
-            tuple(svc.purpose_prefixes),
+            tuple(svc.purposes),
             names,
             svc.allow_upper_tier,
             svc.may_register_prompts,
