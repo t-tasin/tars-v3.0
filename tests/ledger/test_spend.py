@@ -1,10 +1,13 @@
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from tars.ledger.spend import CycleSpend, cycle_spend, spend_by_line
 from tests.db.helpers import dt
 from tests.ledger.helpers import (
     FIRST_START,
+    confirm_pending,
     cycle_row,
     insert_reconciliation,
     set_effective_spend,
@@ -135,3 +138,81 @@ async def test_spend_by_line_reports_settled_spend_of_every_line(ledger, db_as):
         "autopilot": D(0),
         "agents": D(0),
     }
+
+
+SECOND_START = dt("2031-04-05T00:00Z")
+
+
+async def test_successor_sees_spend_settled_on_its_own_days_during_an_overrun(
+    ledger, db_clock, migrator, db_as
+):  # COST-10, COST-11
+    from tars.ledger.errors import HardStopReached
+
+    db_clock.set("2031-04-06T12:00Z")  # past the unconfirmed end: still charging the old cycle
+    r = await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("15"))
+    assert r.cycle_start == FIRST_START
+    await ledger.settle(r.id, D("15"))
+    assert (await spend(db_as)).effective_usd == D(15)  # overrun days still count for the old one
+    await confirm_pending(migrator)
+    assert (await spend(db_as, SECOND_START)).effective_usd == D(15)
+    with pytest.raises(HardStopReached) as e:
+        await ledger.reserve(purpose="triage.sort", run_id=None, amount_usd=D("82.01"))
+    assert (e.value.cycle_start, e.value.effective_usd) == (SECOND_START, D(15))
+    await ledger.reserve(purpose="triage.sort", run_id=None, amount_usd=D("0.5"))  # 15.5 <= 97
+
+
+async def test_old_cycle_figure_drops_the_overrun_days_once_the_successor_is_confirmed(
+    ledger, db_clock, migrator, db_as
+):
+    db_clock.set("2031-04-06T12:00Z")
+    r = await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("2"))
+    await ledger.settle(r.id, D("2"))
+    await confirm_pending(migrator)
+    old = await spend(db_as)
+    assert (old.ledger_usd, old.effective_usd) == (D(0), D(0))
+    # the per-cycle and per-line rows stay with the cycle that reserved
+    assert (await cycle_row(migrator, FIRST_START))[4] == D(2)
+
+
+async def test_an_open_reservation_from_the_overrun_is_counted_by_the_successor(
+    ledger, db_clock, migrator, db_as
+):
+    db_clock.set("2031-04-06T12:00Z")
+    r = await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("3"))
+    await confirm_pending(migrator)
+    assert (await spend(db_as, SECOND_START)).open_reserved_usd == D(3)
+    await ledger.settle(r.id, D("2.5"))  # settled on a day of the successor
+    after = await spend(db_as, SECOND_START)
+    assert (after.open_reserved_usd, after.ledger_usd, after.effective_usd) == (
+        D(0),
+        D("2.5"),
+        D("2.5"),
+    )
+
+
+async def test_a_reservation_is_never_counted_twice_across_days(ledger, clock, db_as):
+    clock.set("2031-03-10T23:00Z")
+    r = await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("1"))
+    assert (await spend(db_as)).effective_usd == D(1)  # open
+    clock.set("2031-03-11T01:00Z")
+    await ledger.settle(r.id, D("0.8"))
+    after = await spend(db_as)
+    assert (after.open_reserved_usd, after.ledger_usd, after.effective_usd) == (
+        D(0),
+        D("0.8"),
+        D("0.8"),
+    )
+
+
+async def test_money_reserved_before_the_confirmation_and_settled_after_moves_with_its_day(
+    ledger, db_clock, migrator, db_as
+):
+    db_clock.set("2031-04-04T23:00Z")
+    r = await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("4"))
+    db_clock.set("2031-04-06T01:00Z")
+    await ledger.reserve(purpose="triage.sort", run_id=None, amount_usd=D("0.1"))  # proposes
+    await confirm_pending(migrator)
+    await ledger.settle(r.id, D("4"))  # settled on 04-06: a day of the successor
+    old = await spend(db_as)
+    assert (old.ledger_usd, old.effective_usd) == (D(0), D("0.1"))  # only what it still owns
+    assert (await spend(db_as, SECOND_START)).effective_usd == D("4.1")

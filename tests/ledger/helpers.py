@@ -127,3 +127,16 @@ async def insert_reconciliation(
 
 def utc(iso: str) -> datetime:
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(UTC)
+
+
+async def confirm_pending(db: Database, end_iso: str = "2031-05-05T00:00Z") -> None:
+    """The owner confirms the pending proposal (as the migrator, which may call the function)."""
+    start, *_ = await one(db, "SELECT cycle_start FROM budget_cycles WHERE NOT confirmed")
+    action = uuid4()
+    await execute(
+        db,
+        "INSERT INTO control_actions(id,kind,subject,client,owner_identity,at,outcome)"
+        " VALUES (:a,'confirm_cycle_end','cycle','cli','cli:test',now(),'done')",
+        a=action,
+    )
+    await execute(db, "SELECT tars_confirm_cycle(:s, :e, :a)", s=start, e=dt(end_iso), a=action)
