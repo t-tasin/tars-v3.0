@@ -11,8 +11,16 @@ Where the two are allowed to differ, the generator stays away on purpose, and
   reference divides floats and says 0.3 is not a multiple of 0.1; this evaluator divides exact
   decimals, as the specification asks. Divisors here are integers and halves and quarters,
   which floats hold exactly.
+- `multipleOf` with any non-integer divisor when the quotient is too large for a float to
+  hold its fraction: the reference's float division can round to a whole number, so it says
+  9007199254740991 (2**53 - 1) is a multiple of 1.5; exactly it is not. Even a divisor floats
+  hold exactly (1.5) shows this near 2**53, so instances here stay small.
 - numbers beyond 2**53: the reference compares a float by its binary value, this evaluator by
-  the decimal its text spells (`1e30` equals 10**30 here, not there). Numbers here stay small.
+  the decimal its text spells (`1e30` equals 10**30 here, not there; `2.0**71` is below
+  `maximum: 2361183241434822600000` here). Numbers here stay small.
+
+`test_the_known_differences_are_where_the_reference_uses_binary_floats` pins one example of
+each class, with both verdicts.
 """
 
 import json
@@ -216,13 +224,17 @@ def test_the_generator_reaches_every_evaluated_keyword():
 
 
 @pytest.mark.parametrize(
-    ("schema", "text"),
+    ("schema", "text", "ours"),
     [
-        ({"multipleOf": 0.1}, "0.3"),
-        ({"const": 10**30}, "1e30"),
+        ({"multipleOf": 0.1}, "0.3", True),
+        ({"multipleOf": 1.5}, "9007199254740991", False),
+        ({"multipleOf": 1.5}, "9007199254740992.0", False),
+        ({"const": 10**30}, "1e30", True),
+        ({"maximum": 2361183241434822600000}, "2361183241434822606848.0", True),
     ],
+    ids=["non-binary-divisor", "quotient-near-2**53", "float-near-2**53", "equality", "bound"],
 )
-def test_the_known_differences_are_where_the_reference_uses_binary_floats(schema, text):
+def test_the_known_differences_are_where_the_reference_uses_binary_floats(schema, text, ours):
     value = json.loads(text)
-    assert evaluate(schema, value, budget=10**9).valid
-    assert not jsonschema.Draft202012Validator(schema).is_valid(value)
+    assert evaluate(schema, value, budget=10**9).valid is ours
+    assert jsonschema.Draft202012Validator(schema).is_valid(value) is not ours
