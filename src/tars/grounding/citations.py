@@ -19,6 +19,8 @@ CHECK_OUTPUT_WELL_FORMED = "output_well_formed"
 MAX_EVIDENCE_ID_LENGTH = 128
 MAX_QUOTE_LENGTH = 10_000
 MAX_LISTED = 50
+MAX_CITATIONS = 64
+MIN_QUOTE_LENGTH = 12
 
 _ID_PATTERN = re.compile(r"[A-Za-z0-9_.:\-]+")
 _WS = re.compile(r"\s+")
@@ -60,11 +62,15 @@ def _valid_id(value: object) -> bool:
     )
 
 
-def _quote_found(quote: object, text: str) -> bool:
+def _quote_found(quote: object, normalised_text: str) -> bool:
+    """A verbatim match of at least MIN_QUOTE_LENGTH characters that starts and ends on
+    word boundaries, in text already passed through `normalise_ws`."""
     if not isinstance(quote, str) or len(quote) > MAX_QUOTE_LENGTH:
         return False
     needle = normalise_ws(quote)
-    return needle != "" and needle in normalise_ws(text)
+    if len(needle) < MIN_QUOTE_LENGTH:
+        return False
+    return re.search(r"(?<!\w)" + re.escape(needle) + r"(?!\w)", normalised_text) is not None
 
 
 def _unique(items: list[str]) -> list[str]:
@@ -75,6 +81,21 @@ def check_citations(
     citations: Sequence[Citation], evidence: Mapping[str, EvidenceItem]
 ) -> CheckResult:
     """Fail on no citations, a malformed or unknown id, or a quote absent from its item."""
+    if len(citations) > MAX_CITATIONS:
+        return CheckResult(
+            CHECK_CITATION_VALIDITY,
+            False,
+            {
+                "citation_count": len(citations),
+                "too_many_citations": len(citations),
+                "malformed_ids": 0,
+                "unknown_ids": [],
+                "unknown_total": 0,
+                "misquotes": [],
+                "misquotes_total": 0,
+            },
+        )
+    normalised: dict[str, str] = {}
     malformed = 0
     unknown: list[str] = []
     misquotes: list[str] = []
@@ -88,7 +109,11 @@ def check_citations(
             unknown.append(cited)
             continue
         quote = getattr(citation, "quote", None)
-        if quote is not None and not _quote_found(quote, item.text):
+        if quote is None:
+            continue
+        if cited not in normalised:
+            normalised[cited] = normalise_ws(item.text)
+        if not _quote_found(quote, normalised[cited]):
             misquotes.append(cited)
     unknown = _unique(unknown)
     misquotes = _unique(misquotes)
