@@ -48,24 +48,29 @@ class CycleSpend:
 
 # One statement, so every figure comes from one snapshot of the database. A reservation is
 # in exactly one state, so it is either counted as open or as settled, never both.
+# Filters on `settled_at` and `created_at` are ranges on the columns themselves (cycle
+# boundaries are midnight UTC timestamps), so the settlement index applies; the UTC day is
+# computed only to group the rows that remain.
 _SPEND_SQL = text(
     """
 WITH c AS (
-    SELECT (cycle_start AT TIME ZONE 'UTC')::date AS first_day,
-           (SELECT (min(n.cycle_start) AT TIME ZONE 'UTC')::date FROM budget_cycles n
-             WHERE n.confirmed AND n.cycle_start > b.cycle_start) AS end_day
+    SELECT b.cycle_start AS first_ts,
+           coalesce((SELECT min(n.cycle_start) FROM budget_cycles n
+                      WHERE n.confirmed AND n.cycle_start > b.cycle_start),
+                    'infinity'::timestamptz) AS end_ts
       FROM budget_cycles b WHERE b.cycle_start = :start
 ), l AS (
     SELECT (r.settled_at AT TIME ZONE 'UTC')::date AS day, sum(r.settled_usd) AS usd
-      FROM budget_reservations r, c
+      FROM budget_reservations r
      WHERE r.state = 'settled'
-       AND (r.settled_at AT TIME ZONE 'UTC')::date >= c.first_day
-       AND (c.end_day IS NULL OR (r.settled_at AT TIME ZONE 'UTC')::date < c.end_day)
+       AND r.settled_at >= (SELECT first_ts FROM c) AND r.settled_at < (SELECT end_ts FROM c)
      GROUP BY 1
 ), p AS (
     SELECT u.day, sum(u.provider_usd) AS usd
-      FROM usage_reconciliations u, c
-     WHERE u.day >= c.first_day AND (c.end_day IS NULL OR u.day < c.end_day)
+      FROM usage_reconciliations u
+     WHERE u.day >= (SELECT (first_ts AT TIME ZONE 'UTC')::date FROM c)
+       AND u.day < (SELECT CASE WHEN end_ts = 'infinity' THEN 'infinity'::date
+                                ELSE (end_ts AT TIME ZONE 'UTC')::date END FROM c)
      GROUP BY u.day
 ), d AS (
     SELECT coalesce(l.usd, 0) AS l_usd, coalesce(p.usd, 0) AS p_usd
@@ -75,10 +80,8 @@ SELECT coalesce(sum(l_usd), 0), coalesce(sum(p_usd), 0), coalesce(sum(greatest(l
        (SELECT coalesce(sum(r.reserved_usd), 0) FROM budget_reservations r, c
          WHERE r.state IN ('open', 'orphaned')
            AND (r.cycle_start = :start
-                OR (c.end_day IS NULL AND r.cycle_start < :start)
-                OR ((r.created_at AT TIME ZONE 'UTC')::date >= c.first_day
-                    AND (c.end_day IS NULL
-                         OR (r.created_at AT TIME ZONE 'UTC')::date < c.end_day))))
+                OR (c.end_ts = 'infinity' AND r.cycle_start < :start)
+                OR (r.created_at >= c.first_ts AND r.created_at < c.end_ts)))
   FROM d
 """
 )
