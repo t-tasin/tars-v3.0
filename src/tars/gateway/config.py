@@ -18,6 +18,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
+import yaml
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
 from tars.core.yamlio import load_yaml_file, to_money
@@ -312,8 +313,35 @@ _FORBIDDEN_PARAMS = ("tools", "mcp_servers")
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+# Aliases that may forward a caller's own model name to the provider (passthrough).
+_PASSTHROUGH_ALIASES = frozenset({"fix-cheap", "fix-strong"})
+
+
+def _freeze(value: Any) -> Any:
+    """A read-only deep copy: mappings become read-only views, lists become tuples."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, list | tuple):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
+def _contains_env_reference(value: Any) -> bool:
+    if isinstance(value, str):
+        return "${" in value
+    if isinstance(value, Mapping):
+        return any(
+            _contains_env_reference(k) or _contains_env_reference(v) for k, v in value.items()
+        )
+    if isinstance(value, list | tuple):
+        return any(_contains_env_reference(v) for v in value)
+    return False
+
+
 @dataclass(frozen=True)
 class AliasTarget:
+    """One alias. `paid` is derived from the provider: only `anthropic` costs money."""
+
     alias: str
     provider: Literal["anthropic", "llamacpp", "fake"]
     model: str
@@ -321,13 +349,19 @@ class AliasTarget:
     enabled: bool
     paid: bool
     passthrough_allowed: bool
-    params: dict[str, Any]
+    params: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "params", _freeze(self.params))
 
 
 @dataclass(frozen=True)
 class AliasTable:
     version: str
-    targets: dict[str, AliasTarget]
+    targets: Mapping[str, AliasTarget]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "targets", MappingProxyType(dict(self.targets)))
 
     def resolve(self, alias: str) -> AliasTarget:
         try:
@@ -341,7 +375,7 @@ class _RawAlias(_Strict):
     model: str
     base_url: str | None = None
     enabled: bool = True
-    paid: bool = False
+    paid: bool | None = None
     passthrough_allowed: bool = False
     params: dict[str, Any] = Field(default_factory=dict)
 
@@ -364,6 +398,25 @@ def _substitute(value: str | None, env: Mapping[str, str]) -> str | None:
     return _ENV_REF.sub(repl, value)
 
 
+def _check_alias(name: str, a: _RawAlias) -> bool:
+    """Validate one alias against the rules for its provider; returns whether it is paid."""
+    if any(key in a.params for key in _FORBIDDEN_PARAMS):
+        raise ServerToolNotAllowed(f"alias {name!r} asks for a server tool")
+    paid = a.provider == "anthropic"
+    if a.paid is not None and a.paid != paid:
+        raise AliasConfigError(f"alias {name!r}: paid must be {paid} for provider {a.provider}")
+    if a.provider != "llamacpp":
+        if a.provider == "anthropic" and "base_url" in a.model_fields_set:
+            raise AliasConfigError(f"alias {name!r}: an anthropic alias may not set base_url")
+        if _contains_env_reference(a.model_dump()):
+            raise AliasConfigError(
+                f"alias {name!r}: ${{...}} references are allowed only on local aliases"
+            )
+    if a.passthrough_allowed and not (paid and name in _PASSTHROUGH_ALIASES):
+        raise AliasConfigError(f"alias {name!r}: passthrough is not allowed on this alias")
+    return paid
+
+
 def load_alias_table(path: Path, env: Mapping[str, str] | None = None) -> AliasTable:
     """Load aliases, filling `${NAME}` references from env (default: the process environment).
 
@@ -372,17 +425,16 @@ def load_alias_table(path: Path, env: Mapping[str, str] | None = None) -> AliasT
     env = os.environ if env is None else env
     try:
         raw = _RawAliases.model_validate(load_yaml_file(path))
-    except (ValidationError, ValueError) as exc:
-        raise AliasConfigError(f"invalid alias file: {exc}") from None
+    except (OSError, yaml.YAMLError, ValueError) as exc:  # includes pydantic's ValidationError
+        raise AliasConfigError(f"invalid alias file {path.name}: {exc}") from exc
     targets: dict[str, AliasTarget] = {}
     for name, a in raw.aliases.items():
-        if any(key in a.params for key in _FORBIDDEN_PARAMS):
-            raise ServerToolNotAllowed(f"alias {name!r} asks for a server tool")
+        paid = _check_alias(name, a)
         model, base_url = a.model, a.base_url
         if a.enabled:
             model = _substitute(model, env) or model
             base_url = _substitute(base_url, env)
         targets[name] = AliasTarget(
-            name, a.provider, model, base_url, a.enabled, a.paid, a.passthrough_allowed, a.params
+            name, a.provider, model, base_url, a.enabled, paid, a.passthrough_allowed, a.params
         )
     return AliasTable(raw.version, targets)
