@@ -24,8 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Coroutine, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from typing import Any
@@ -34,13 +33,10 @@ from uuid import UUID
 from opentelemetry.trace import Tracer
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
-from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeout
 
 from tars.core.bus import EventBus
 from tars.core.db import Database
 from tars.core.errors import describe_error
-from tars.core.events import Event
 from tars.core.logging import get_logger
 from tars.core.models import PromptVersionRow
 from tars.core.yamlio import EXACT_CONTEXT
@@ -48,46 +44,34 @@ from tars.gateway import errors as gerr
 from tars.gateway.config import (
     AliasTable,
     AliasTarget,
-    InvalidUsage,
     PriceTable,
-    PriceTableError,
-    Tier,
     Usage,
     round_up_micro,
 )
 from tars.gateway.config import AliasUnknown as ConfigAliasUnknown
+from tars.gateway.context import CallContext, Tasks
+from tars.gateway.ledger_access import LedgerAccess, ledger_errors
 from tars.gateway.policy import SERVICE_NAME
+from tars.gateway.pricing import BadResult, CostFailed, Pricer
 from tars.gateway.providers.base import (
     Provider,
     ProviderRequest,
     ProviderResult,
     allowed_params,
-    input_byte_bound,
     provider_key,
 )
 from tars.gateway.providers.llamacpp import check_local_url
+from tars.gateway.recording import Recorder
 from tars.gateway.schema_check import build_validator, check_output
 from tars.gateway.schemas import EmbedRequest, EmbedResponse, GatewayRequest, GatewayResponse
 from tars.ledger.budget import UnknownPurpose
-from tars.ledger.errors import (
-    BudgetExhausted,
-    CycleChanged,
-    HardStopReached,
-    InvalidAmount,
-    LedgerError,
-    NoCurrentCycle,
-    RunIdRequired,
-)
-from tars.ledger.recorder import LlmCallRecord, record_call
+from tars.ledger.recorder import record_call
 from tars.ledger.reservations import Ledger, Reservation
 from tars.tracing.current import current_trace_id, ensure_trace_id
 from tars.tracing.genai import set_cost, set_usage, start_model_span
 
 log = get_logger(__name__)
 
-_RETRYABLE_SQLSTATES = frozenset({"40P01", "40001"})  # deadlock, serialization failure
-_SETTLE_ATTEMPTS = 3
-_RECORD_ATTEMPTS = 2
 _REFUSALS = (
     gerr.GatewayError,
     gerr.BudgetExhausted,
@@ -95,33 +79,6 @@ _REFUSALS = (
     gerr.NoCurrentCycle,
     gerr.RunIdRequired,
 )
-_MAX_SCHEMA_ERRORS = 10
-_SAFE_KEY = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
-
-
-class _BadResult(Exception):
-    """The provider replied, but with something the gateway will not trust."""
-
-
-class _CostFailed(Exception):
-    """The exact cost could not be computed from the reported usage."""
-
-
-@dataclass(frozen=True)
-class _Ctx:
-    """What one call or embedding is about, fixed for all of its attempts."""
-
-    target: AliasTarget
-    provider: Provider
-    line: str
-    trace_id: str
-    purpose: str
-    run_id: UUID | None
-    alias: str
-    prompt_hash: str | None = None
-    escalated_from: UUID | None = None
-    allow_upper_tier: bool = False
-    service: str | None = None
 
 
 @dataclass(frozen=True)
@@ -150,43 +107,6 @@ def _purpose_covers(registered: str, used: str) -> bool:
     return used == registered or (registered.endswith(".") and used.startswith(registered))
 
 
-def _sqlstate(exc: DBAPIError) -> str | None:
-    orig = exc.orig
-    for candidate in (orig, getattr(orig, "__cause__", None)):
-        code = getattr(candidate, "sqlstate", None)
-        if isinstance(code, str):
-            return code
-    return None
-
-
-@contextmanager
-def _ledger_errors() -> Iterator[None]:
-    """Turn what the ledger and the database raise into typed gateway errors. The ledger's
-    budget refusals are typed already and pass through."""
-    try:
-        yield
-    except (BudgetExhausted, HardStopReached, NoCurrentCycle, RunIdRequired):
-        raise
-    except CycleChanged:
-        raise gerr.LedgerBusy from None
-    except InvalidAmount:
-        raise gerr.InvalidRequest("invalid_amount") from None
-    except LedgerError:
-        raise gerr.GatewayInternalError from None
-    except gerr.GatewayError:
-        raise
-    except DBAPIError as exc:
-        if _sqlstate(exc) in _RETRYABLE_SQLSTATES:
-            raise gerr.LedgerBusy from None
-        raise gerr.LedgerUnavailable from None
-    except (SQLAlchemyTimeout, TimeoutError):  # no connection from the pool in time
-        raise gerr.LedgerBusy from None
-    except (SQLAlchemyError, OSError):
-        raise gerr.LedgerUnavailable from None
-    except Exception:  # whatever else the ledger raised: never raw
-        raise gerr.GatewayInternalError from None
-
-
 class Gateway:
     def __init__(
         self,
@@ -200,13 +120,15 @@ class Gateway:
     ) -> None:
         self._aliases = aliases
         self._prices = prices
-        self._ledger = ledger
+        self._budget = ledger.budget
+        self._tasks = Tasks()
+        self._pricer = Pricer(prices)
+        self._ledger = LedgerAccess(ledger, self._tasks)
         self._db = db
-        self._bus = bus
+        self._recorder = Recorder(prices, bus, lambda row: record_call(db, row))
         self._providers = dict(providers)
         self._tracer = tracer
         self._params: dict[str, dict[str, Any]] = {}
-        self._background: set[asyncio.Task[Any]] = set()
         for name, target in aliases.targets.items():
             # every alias is checked, enabled or not, so a bad one fails at construction
             self._params[name] = allowed_params(target)
@@ -220,8 +142,7 @@ class Gateway:
     async def aclose(self) -> None:
         """Wait for reservations still being made and for releases scheduled after a
         cancellation, so none is left half done at shutdown."""
-        while self._background:
-            await asyncio.gather(*list(self._background), return_exceptions=True)
+        await self._tasks.wait()
 
     # ------------------------------------------------------------------ prompts
 
@@ -236,7 +157,7 @@ class Gateway:
             raise gerr.InvalidRequest("prompt_not_utf8") from None
         if "\x00" in text:
             raise gerr.InvalidRequest("prompt_has_nul")
-        with _ledger_errors():
+        with ledger_errors():
             async with self._db.session() as session:
                 await session.execute(
                     insert(PromptVersionRow)
@@ -253,7 +174,7 @@ class Gateway:
         reported exactly as one that does not exist, after the same single lookup."""
         if prompt_hash is None:
             return None
-        with _ledger_errors():
+        with ledger_errors():
             async with self._db.session() as session:
                 found = (
                     await session.execute(
@@ -275,7 +196,7 @@ class Gateway:
 
     def _line_for(self, purpose: str) -> str:
         try:
-            return self._ledger.budget.line_for_purpose(purpose)
+            return self._budget.line_for_purpose(purpose)
         except UnknownPurpose:
             raise gerr.PurposeUnknown(purpose) from None
 
@@ -326,7 +247,7 @@ class Gateway:
             system = await self._load_prompt(req.system_prompt_hash, req.purpose)
             if target.paid and not self._prices.is_complete(target.model):
                 raise gerr.PriceTableIncomplete(target.model)
-            ctx = _Ctx(
+            ctx = CallContext(
                 target,
                 self._providers[provider_key(target)],
                 line,
@@ -395,7 +316,7 @@ class Gateway:
 
     async def _attempt(
         self,
-        c: _Ctx,
+        c: CallContext,
         preq: ProviderRequest,
         ceiling: Decimal,
         validator: Any,
@@ -405,10 +326,10 @@ class Gateway:
         target = c.target
         reservation: Reservation | None = None
         if target.paid:
-            worst = await self._worst_case(c, preq)
+            worst = await self._pricer.worst_case(c, preq)
             if worst > ceiling:
                 raise gerr.CostCeilingExceeded(worst, ceiling)
-            reservation = await self._reserve(c, worst)
+            reservation = await self._ledger.reserve(c, worst)
         # From here on a paid call has a reservation, and only the code below may end it.
         if (reservation is not None) != target.paid:  # a paid call is never made unreserved
             raise gerr.GatewayInternalError
@@ -423,8 +344,8 @@ class Gateway:
                 run_id=c.run_id,
             ) as span:
                 result = await c.provider.complete(preq)
-                usage = self._trusted_usage(result)
-                usd, tier = self._cost(c, usage)
+                usage = self._pricer.trusted_usage(result)
+                usd, tier = self._pricer.cost(c, usage)
                 set_usage(
                     span,
                     input_tokens=usage.input_tokens,
@@ -444,14 +365,14 @@ class Gateway:
         # The provider answered and its usage is trusted: from here the call is always
         # recorded and its reservation always settled, even if this caller is cancelled, so
         # the rest runs as its own task that the caller's cancellation cannot interrupt.
-        done = self._spawn(
+        done = self._tasks.spawn(
             self._finish(c, preq, validator, last, result, usage, usd, tier, reservation)
         )
         return await asyncio.shield(done)
 
     async def _finish(
         self,
-        c: _Ctx,
+        c: CallContext,
         preq: ProviderRequest,
         validator: Any,
         last: bool,
@@ -474,143 +395,23 @@ class Gateway:
         except Exception as exc:  # never raw: recorded by type, surfaced as the typed error
             log.error("gateway.output_check_failed", error=describe_error(exc))
             status, failure = "validation_error", gerr.GatewayInternalError()
-        call_id, recorded = await self._record(
+        call_id, recorded = await self._recorder.record(
             c, status, result=result, usage=usage, usd=usd, tier=tier, reservation=reservation
         )
         if reservation is not None:
-            await self._settle(reservation, usd)
+            await self._ledger.settle(reservation, usd)
         if recorded is not None:
-            await self._announce(c, call_id, status, usage, usd, tier, reservation)
+            await self._recorder.announce(c, call_id, status, usage, usd, tier, reservation)
         if failure is not None:
             raise failure
         if recorded is None:
             raise gerr.GatewayInternalError  # the paid call is settled, but its row is lost
         return _Attempt(call_id, result, usage, usd, output, errors)
 
-    # ------------------------------------------------------------------ pricing
-
-    async def _worst_case(self, c: _Ctx, preq: ProviderRequest) -> Decimal:
-        """The most this request can cost, at the size tier it can be billed at."""
-        model = c.target.model
-        threshold = self._prices.models[model].tier_threshold_tokens
-        bound = input_byte_bound(preq)
-        tier: Tier = "base"
-        counted: int | None = None
-        # A token is at least one byte: a request within `threshold` bytes is within it in
-        # tokens. Only a larger one needs the provider's own count to decide.
-        if threshold is not None and bound > threshold:
-            try:
-                counted = await c.provider.count_tokens(preq)
-                if isinstance(counted, bool) or not isinstance(counted, int) or counted < 0:
-                    raise _BadResult
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                raise gerr.TokenCountFailed(
-                    model,
-                    describe_error(exc),
-                    retryable=isinstance(exc, gerr.GatewayError) and exc.retryable,
-                ) from None
-            if counted > threshold:
-                if not c.allow_upper_tier:
-                    raise gerr.UpperTierNotAllowed(model, counted, threshold)
-                tier, counted = "upper", None  # priced on the byte bound, which is never lower
-        rate = "max_input_side" if preq.cache_policy == "stable_prefix" else "input"
-        try:
-            return self._prices.worst_case(
-                model,
-                bound,
-                preq.max_tokens,
-                batch=False,
-                input_rate=rate,
-                tier=tier,
-                counted_prompt_tokens=counted,
-            )
-        except PriceTableError:
-            raise gerr.GatewayInternalError from None
-
-    def _trusted_usage(self, result: ProviderResult) -> Usage:
-        """The reported usage, rebuilt through `Usage` so that anything but exact, non-negative
-        integers is refused."""
-        try:
-            u = result.usage
-            return Usage(
-                input_tokens=u.input_tokens,
-                output_tokens=u.output_tokens,
-                cache_write_5m_tokens=u.cache_write_5m_tokens,
-                cache_write_1h_tokens=u.cache_write_1h_tokens,
-                cache_read_tokens=u.cache_read_tokens,
-            )
-        except (InvalidUsage, AttributeError, TypeError):
-            raise _BadResult from None
-
-    def _cost(self, c: _Ctx, usage: Usage) -> tuple[Decimal, str]:
-        if not c.target.paid:
-            return Decimal(0), "base"
-        try:
-            return self._prices.cost(c.target.model, usage, batch=False)
-        except (PriceTableError, ArithmeticError):
-            raise _CostFailed from None
-
-    # ------------------------------------------------------------------ the ledger
-
-    async def _reserve(self, c: _Ctx, worst: Decimal) -> Reservation:
-        """Reserve; if the caller is cancelled meanwhile, the reservation that may still
-        commit is released as soon as it exists, because nobody would hold its id."""
-
-        async def go() -> Reservation:
-            with _ledger_errors():
-                return await self._ledger.reserve(
-                    purpose=c.purpose, run_id=c.run_id, amount_usd=worst
-                )
-
-        task = self._spawn(go())
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            task.add_done_callback(self._release_late)
-            raise
-
-    def _release_late(self, task: asyncio.Task[Reservation]) -> None:
-        if task.cancelled() or task.exception() is not None:
-            return
-        self._spawn(self._release(task.result()))
-
-    def _spawn[T](self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
-        """Run `coro` as a task the gateway keeps track of, so `aclose` waits for it."""
-        task = asyncio.get_running_loop().create_task(coro)
-        self._background.add(task)
-        task.add_done_callback(self._background.discard)
-        return task
-
-    async def _release(self, reservation: Reservation) -> None:
-        try:
-            await self._ledger.release(reservation.id)
-        except Exception as exc:  # it then stays open and the orphan sweep finds it
-            log.error(
-                "gateway.release_failed", reservation=str(reservation.id), error=describe_error(exc)
-            )
-
-    async def _settle(self, reservation: Reservation, usd: Decimal) -> None:
-        """Settle at the exact cost. The money is spent, so a failure here never fails the
-        call: the reservation stays open (still counted at its larger amount) and is logged."""
-        for attempt in range(_SETTLE_ATTEMPTS):
-            try:
-                await asyncio.shield(self._ledger.settle(reservation.id, usd))
-                return
-            except DBAPIError as exc:
-                if _sqlstate(exc) in _RETRYABLE_SQLSTATES and attempt + 1 < _SETTLE_ATTEMPTS:
-                    continue
-                error = describe_error(exc)
-            except Exception as exc:
-                error = describe_error(exc)
-            log.error("gateway.settle_failed", reservation=str(reservation.id), error=error)
-            return
-
-    # ------------------------------------------------------------------ records and events
+    # ------------------------------------------------------------------ failures
 
     async def _failed(
-        self, c: _Ctx, exc: Exception, reservation: Reservation | None
+        self, c: CallContext, exc: Exception, reservation: Reservation | None
     ) -> gerr.GatewayError:
         """Decide what a failed provider call leaves behind; returns the error to raise."""
         error: gerr.GatewayError
@@ -619,113 +420,23 @@ class Gateway:
         if isinstance(exc, gerr.ProviderError):
             error = exc
             released = exc.not_billed
-        elif isinstance(exc, _CostFailed):
+        elif isinstance(exc, CostFailed):
             error, status = gerr.GatewayInternalError(), "cost_error"
-        elif isinstance(exc, _BadResult):
+        elif isinstance(exc, BadResult):
             error, status = gerr.ProviderError(retryable=False), "usage_invalid"
         else:
             error = gerr.ProviderError(retryable=False)
         if reservation is not None:
             if released:
-                await asyncio.shield(self._spawn(self._release(reservation)))
+                await self._ledger.release_shielded(reservation)
             else:
                 # billing unknown: the money stays reserved and counted until it is settled
                 status = status if status != "provider_error" else "provider_uncertain"
                 log.warning("gateway.reservation_left_open", reservation=str(reservation.id))
-        call_id, recorded = await self._record(c, status, reservation=reservation)
+        call_id, recorded = await self._recorder.record(c, status, reservation=reservation)
         if recorded is not None:
-            await self._announce(c, call_id, status, None, Decimal(0), "base", reservation)
+            await self._recorder.announce(c, call_id, status, None, Decimal(0), "base", reservation)
         return error
-
-    async def _record(
-        self,
-        c: _Ctx,
-        status: str,
-        *,
-        result: ProviderResult | None = None,
-        usage: Usage | None = None,
-        usd: Decimal = Decimal(0),
-        tier: str = "base",
-        reservation: Reservation | None = None,
-    ) -> tuple[UUID, LlmCallRecord | None]:
-        """Insert the call's row. Never raises: a lost row is logged and returned as None."""
-        row = LlmCallRecord(
-            purpose=c.purpose,
-            provider=c.target.provider,
-            model=c.target.model,
-            usd=usd,
-            price_version=self._prices.version if c.target.paid else None,
-            trace_id=c.trace_id,
-            status=status,
-            run_id=c.run_id,
-            alias=c.alias,
-            tokens_in=usage.input_tokens if usage else 0,
-            tokens_out=usage.output_tokens if usage else 0,
-            cache_write=usage.cache_write_5m_tokens if usage else 0,
-            cache_write_1h=usage.cache_write_1h_tokens if usage else 0,
-            cache_read=usage.cache_read_tokens if usage else 0,
-            batch=False,
-            price_tier=tier,
-            latency_ms=result.latency_ms if result else None,
-            ttft_ms=result.ttft_ms if result else None,
-            tokens_per_second=result.tokens_per_second if result else None,
-            prompt_hash=c.prompt_hash,
-            reservation_id=reservation.id if reservation else None,
-            escalated_from=str(c.escalated_from) if c.escalated_from else None,
-            budget_line=c.line,
-            service=c.service,
-        )
-        for attempt in range(_RECORD_ATTEMPTS):
-            try:
-                return await record_call(self._db, row), row
-            except Exception as exc:
-                log.error(
-                    "gateway.call_not_recorded",
-                    status=status,
-                    attempt=attempt + 1,
-                    error=describe_error(exc),
-                )
-        return UUID(int=0), None
-
-    async def _announce(
-        self,
-        c: _Ctx,
-        call_id: UUID,
-        status: str,
-        usage: Usage | None,
-        usd: Decimal,
-        tier: str,
-        reservation: Reservation | None,
-    ) -> None:
-        """Publish `llm.call_recorded`: identifiers, counts, amounts and names only. A failure
-        to publish never changes the outcome of a call that is already recorded."""
-        payload = {
-            "call_id": str(call_id),
-            "purpose": c.purpose,
-            "alias": c.alias,
-            "provider": c.target.provider,
-            "model": c.target.model,
-            "status": status,
-            "tokens_in": usage.input_tokens if usage else 0,
-            "tokens_out": usage.output_tokens if usage else 0,
-            "usd": str(round_up_micro(usd)),
-            "price_tier": tier,
-            "service": c.service,
-        }
-        if reservation is not None:
-            payload["reservation_id"] = str(reservation.id)
-        try:
-            await self._bus.publish(
-                Event(
-                    type="llm.call_recorded",
-                    source="gateway",
-                    run_id=c.run_id,
-                    payload=payload,
-                    trace_id=c.trace_id,
-                )
-            )
-        except Exception as exc:
-            log.warning("gateway.event_not_published", error=describe_error(exc))
 
     # ------------------------------------------------------------------ embeddings
 
@@ -741,7 +452,7 @@ class Gateway:
             if target.paid:
                 raise gerr.InvalidRequest("paid_embeddings_not_supported")
             provider = self._providers[provider_key(target)]
-            ctx = _Ctx(
+            ctx = CallContext(
                 target,
                 provider,
                 line,
@@ -765,21 +476,23 @@ class Gateway:
                         input_tokens=usage.input_tokens, output_tokens=usage.output_tokens
                     )
                     if len(vectors) != len(req.texts):
-                        raise _BadResult
+                        raise BadResult
                     set_usage(span, input_tokens=usage.input_tokens, output_tokens=0)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 error = exc if isinstance(exc, gerr.ProviderError) else gerr.ProviderError(False)
-                call_id, recorded = await self._record(ctx, "provider_error")
+                call_id, recorded = await self._recorder.record(ctx, "provider_error")
                 if recorded is not None:
-                    await self._announce(
+                    await self._recorder.announce(
                         ctx, call_id, "provider_error", None, Decimal(0), "base", None
                     )
                 raise error from None
             fake_result = ProviderResult("", usage, latency_ms, None, None, target.model)
-            call_id, recorded = await self._record(ctx, "ok", result=fake_result, usage=usage)
+            call_id, recorded = await self._recorder.record(
+                ctx, "ok", result=fake_result, usage=usage
+            )
             if recorded is None:
                 raise gerr.GatewayInternalError
-            await self._announce(ctx, call_id, "ok", usage, Decimal(0), "base", None)
+            await self._recorder.announce(ctx, call_id, "ok", usage, Decimal(0), "base", None)
             return EmbedResponse(call_id=call_id, vectors=vectors)
