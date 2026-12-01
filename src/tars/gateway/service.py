@@ -227,6 +227,18 @@ class Gateway:
     # ------------------------------------------------------------------ call
 
     async def call(self, req: GatewayRequest, *, service: str | None = None) -> GatewayResponse:
+        """Make one model call (see the module docstring for the sequence).
+
+        `service` names the caller and is recorded on the call's row and event. The HTTP layer
+        sets it from the authenticated service; an in-process caller is trusted and its value
+        is recorded as given (it must still be a valid service name).
+
+        A failed schema check gets exactly one retry, reserved and settled like the first
+        call. If the retry is refused before it is made (cost ceiling, size tier, token
+        count, budget, ledger), the caller gets `SchemaValidationFailed` with the refusal as
+        its cause. If the retry call itself fails, that failure (`ProviderError` or an
+        internal error) is raised as itself: it says what actually went wrong.
+        """
         with (
             ensure_trace_id(),
             self._tracer.start_as_current_span("gateway call") as span,
@@ -459,6 +471,8 @@ class Gateway:
     # ------------------------------------------------------------------ embeddings
 
     async def embed(self, req: EmbedRequest, *, service: str | None = None) -> EmbedResponse:
+        """Embed texts with a local alias. `service` is trusted and recorded as given, as in
+        `call`."""
         with (
             ensure_trace_id(),
             self._tracer.start_as_current_span("gateway embed") as span,
