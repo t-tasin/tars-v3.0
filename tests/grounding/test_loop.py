@@ -8,7 +8,7 @@ from sqlalchemy import select
 from tars.core.bus import EventBus
 from tars.core.db import Database
 from tars.core.models import EventRow, GroundingCheckRow
-from tars.grounding.citations import Citation, EvidenceItem, MalformedOutputError
+from tars.grounding.citations import MAX_CITATIONS, Citation, EvidenceItem, MalformedOutputError
 from tars.grounding.loop import GroundedOutcome, grounded_call
 from tars.grounding.recorder import CheckResult, GroundingRecorder
 
@@ -298,3 +298,22 @@ async def test_feedback_says_how_many_ids_were_cut(recorder: GroundingRecorder):
     await run(recorder, [many, GOOD], calls)
     assert calls[1] is not None and "10 more" in calls[1]
     assert "u55" not in calls[1]
+
+
+async def test_non_bool_abstention_signal_is_malformed(db: Database, recorder: GroundingRecorder):
+    out = await run(recorder, [ABSTAIN, GOOD], [], abstained_of=lambda o: "false")  # type: ignore[arg-type,return-value]
+    assert out.checks[0].check_type == "output_well_formed" and not out.checks[0].passed
+    assert out.status == "fallback" and len(out.checks) == 2
+    assert all(c.check_type != "abstention" for c in out.checks)
+
+
+async def test_non_bool_abstention_twice_falls_back(recorder: GroundingRecorder):
+    out = await run(recorder, [ABSTAIN, ABSTAIN], [], abstained_of=lambda o: 1)  # type: ignore[arg-type,return-value]
+    assert out.status == "fallback"
+
+
+async def test_too_many_citations_feedback_states_the_limit(recorder: GroundingRecorder):
+    many = Out("o", [Citation("e1")] * (MAX_CITATIONS + 1))
+    calls: list[str | None] = []
+    await run(recorder, [many, GOOD], calls)
+    assert calls[1] is not None and str(MAX_CITATIONS) in calls[1]

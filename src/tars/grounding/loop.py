@@ -10,6 +10,7 @@ from uuid import UUID
 from tars.core.errors import describe_error
 from tars.grounding.citations import (
     CHECK_OUTPUT_WELL_FORMED,
+    MAX_CITATIONS,
     CheckResult,
     Citation,
     EvidenceItem,
@@ -25,6 +26,10 @@ ABSTAINED_AND_CITED = "abstained_and_cited"
 
 @dataclass(frozen=True)
 class GroundedOutcome[T]:
+    """Result of `grounded_call`. An `insufficient_evidence` outcome carries the model's own
+    unverified output: it is a statement that the evidence does not suffice, not an answer,
+    and must not be used or shown as one."""
+
     value: T | None
     status: Literal["accepted", "recovered", "fallback", "insufficient_evidence"]
     checks: list[CheckResult]
@@ -47,7 +52,7 @@ def _feedback(result: CheckResult, abstention_offered: bool) -> str:
         return "Your previous answer could not be parsed. Reply in the required format."
     lines = ["Your previous answer cited evidence incorrectly."]
     if detail.get("too_many_citations"):
-        lines.append("It cited too many items; cite fewer.")
+        lines.append(f"It cited too many items; cite at most {MAX_CITATIONS}.")
     if detail.get("reason") == "no_citations":
         lines.append("It cited no evidence; cite the evidence ids that support each claim.")
     lines += _id_lines("Unknown evidence id", detail, "unknown_ids", "unknown_total")
@@ -77,7 +82,9 @@ async def grounded_call[T](
     `abstained_of`) is a recorded failed check. Any other exception propagates: it is never
     read as a pass. When `abstained_of` is given, an abstaining output that cites nothing is
     a passed `abstention` check and the outcome is `insufficient_evidence`; one that also
-    cites is a failed `output_well_formed` check.
+    cites is a failed `output_well_formed` check. `abstained_of` must return a real `bool`;
+    any other value is malformed output. The value of an `insufficient_evidence` outcome is
+    the model's unverified output and must not be treated as an answer.
     """
     checks: list[CheckResult] = []
     feedback: str | None = None
@@ -89,7 +96,12 @@ async def grounded_call[T](
             value = await attempt(feedback)
             ref = output_ref_of(value)
             citations = citations_of(value)
-            abstained = abstained_of is not None and abstained_of(value)
+            abstained = False
+            if abstained_of is not None:
+                signal = abstained_of(value)
+                if not isinstance(signal, bool):
+                    raise MalformedOutputError("abstention signal is not a bool")
+                abstained = signal
             if not abstained:
                 result = check_citations(citations, evidence)
             elif len(citations) > 0:

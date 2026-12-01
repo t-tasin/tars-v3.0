@@ -17,7 +17,10 @@ CHECK_CITATION_VALIDITY = "citation_validity"
 CHECK_OUTPUT_WELL_FORMED = "output_well_formed"
 
 MAX_EVIDENCE_ID_LENGTH = 128
-MAX_QUOTE_LENGTH = 10_000
+MAX_QUOTE_LENGTH = 300  # after normalise_ws
+MAX_RAW_QUOTE_LENGTH = 2_000  # before normalising, so normalising costs a fixed amount
+MAX_OCCURRENCES_EXAMINED = 2_000  # per citation
+MAX_TOTAL_OCCURRENCES = 20_000  # across one check_citations call
 MAX_LISTED = 50
 MAX_CITATIONS = 64
 MIN_QUOTE_LENGTH = 12
@@ -62,15 +65,44 @@ def _valid_id(value: object) -> bool:
     )
 
 
-def _quote_found(quote: object, normalised_text: str) -> bool:
-    """A verbatim match of at least MIN_QUOTE_LENGTH characters that starts and ends on
-    word boundaries, in text already passed through `normalise_ws`."""
-    if not isinstance(quote, str) or len(quote) > MAX_QUOTE_LENGTH:
-        return False
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+class _Budget:
+    """Occurrences still allowed across one call (the unit of work: one comparison of the
+    quote against the evidence). Evidence size is not model-chosen; the quote is bounded."""
+
+    def __init__(self, total: int) -> None:
+        self.left = total
+
+
+def _quote_found(quote: object, normalised_text: str, budget: _Budget) -> tuple[bool, bool]:
+    """(found, capped). Found: a verbatim occurrence of at least MIN_QUOTE_LENGTH and at most
+    MAX_QUOTE_LENGTH characters, starting and ending on word boundaries, in text already
+    passed through `normalise_ws`. Capped: gave up (counts as not found) because too many
+    occurrences were examined, for this citation or for the whole call."""
+    if not isinstance(quote, str) or len(quote) > MAX_RAW_QUOTE_LENGTH:
+        return False, False
     needle = normalise_ws(quote)
-    if len(needle) < MIN_QUOTE_LENGTH:
-        return False
-    return re.search(r"(?<!\w)" + re.escape(needle) + r"(?!\w)", normalised_text) is not None
+    if not MIN_QUOTE_LENGTH <= len(needle) <= MAX_QUOTE_LENGTH:
+        return False, False
+    examined = 0
+    pos = 0
+    while True:
+        start = normalised_text.find(needle, pos)
+        if start == -1:
+            return False, False
+        if examined >= MAX_OCCURRENCES_EXAMINED or budget.left <= 0:
+            return False, True
+        examined += 1
+        budget.left -= 1
+        end = start + len(needle)
+        before_ok = start == 0 or not _is_word_char(normalised_text[start - 1])
+        after_ok = end == len(normalised_text) or not _is_word_char(normalised_text[end])
+        if before_ok and after_ok:
+            return True, False
+        pos = start + 1
 
 
 def _unique(items: list[str]) -> list[str]:
@@ -93,9 +125,12 @@ def check_citations(
                 "unknown_total": 0,
                 "misquotes": [],
                 "misquotes_total": 0,
+                "occurrences_capped": 0,
             },
         )
     normalised: dict[str, str] = {}
+    budget = _Budget(MAX_TOTAL_OCCURRENCES)
+    capped = 0
     malformed = 0
     unknown: list[str] = []
     misquotes: list[str] = []
@@ -113,8 +148,10 @@ def check_citations(
             continue
         if cited not in normalised:
             normalised[cited] = normalise_ws(item.text)
-        if not _quote_found(quote, normalised[cited]):
+        found, was_capped = _quote_found(quote, normalised[cited], budget)
+        if not found:
             misquotes.append(cited)
+            capped += was_capped
     unknown = _unique(unknown)
     misquotes = _unique(misquotes)
     detail: dict[str, Any] = {
@@ -124,6 +161,7 @@ def check_citations(
         "unknown_total": len(unknown),
         "misquotes": misquotes[:MAX_LISTED],
         "misquotes_total": len(misquotes),
+        "occurrences_capped": capped,
     }
     if not citations:
         detail["reason"] = "no_citations"

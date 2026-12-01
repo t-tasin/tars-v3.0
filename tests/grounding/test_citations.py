@@ -3,6 +3,8 @@ import time
 from tars.grounding.citations import (
     MAX_CITATIONS,
     MAX_EVIDENCE_ID_LENGTH,
+    MAX_OCCURRENCES_EXAMINED,
+    MAX_QUOTE_LENGTH,
     MIN_QUOTE_LENGTH,
     Citation,
     EvidenceItem,
@@ -130,3 +132,40 @@ def test_many_citations_against_huge_evidence_are_fast():
     assert r.passed
     r = check_citations(cites + [Citation("big", "never present anywhere")], {"big": big})
     assert time.perf_counter() - start < 2.0
+
+
+def test_adversarial_repeating_evidence_is_bounded():  # GROUND-01
+    ev = {"e1": EvidenceItem("e1", "word " * 800_000)}
+    quote = ("word " * 100)[: MAX_QUOTE_LENGTH - 2]  # ends mid-word
+    assert MIN_QUOTE_LENGTH < len(quote) <= MAX_QUOTE_LENGTH and not quote.endswith("word")
+    start = time.perf_counter()
+    r = check_citations([Citation("e1", quote)] * MAX_CITATIONS, ev)
+    elapsed = time.perf_counter() - start
+    print(f"adversarial case took {elapsed:.3f}s")
+    assert elapsed < 2.0
+    assert not r.passed and r.detail["misquotes"] == ["e1"] and r.detail["occurrences_capped"] > 0
+
+
+def test_overlong_quote_is_a_misquote():  # GROUND-01
+    ev = {"e1": EvidenceItem("e1", "word " * 1000)}
+    ok = Citation("e1", ("word " * 100)[:MAX_QUOTE_LENGTH].strip())
+    assert check_citations([ok], ev).passed
+    long_quote = ("word " * 100)[: MAX_QUOTE_LENGTH + 1].strip() + " word"
+    assert len(normalise_ws(long_quote)) > MAX_QUOTE_LENGTH
+    r = check_citations([Citation("e1", long_quote)], ev)
+    assert not r.passed and r.detail["misquotes"] == ["e1"]
+
+
+def _mid_word_then_real(count: int) -> dict[str, EvidenceItem]:
+    return {"e1": EvidenceItem("e1", "xabcdefghijklm " * count + "abcdefghijklm end")}
+
+
+def test_boundary_occurrence_found_within_the_cap():  # GROUND-01
+    assert check_citations([Citation("e1", "abcdefghijklm")], _mid_word_then_real(1500)).passed
+
+
+def test_boundary_occurrence_beyond_the_cap_fails_closed():  # GROUND-01
+    count = MAX_OCCURRENCES_EXAMINED + 500
+    r = check_citations([Citation("e1", "abcdefghijklm")], _mid_word_then_real(count))
+    assert not r.passed and r.detail["misquotes"] == ["e1"]
+    assert r.detail["occurrences_capped"] == 1
