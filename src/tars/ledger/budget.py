@@ -62,11 +62,17 @@ class BudgetConfig:
             return self.credit_usd - self.hard_stop_margin_usd
 
     def line_for_purpose(self, purpose: str) -> str:
-        """The line of the longest matching prefix in `purpose_lines`."""
-        matches = [p for p in self.purpose_lines if purpose.startswith(p)]
-        if not matches:
+        """The line for a purpose.
+
+        A key ending in "." is a prefix; any other key is a full purpose name and matches only
+        itself. An exact key wins, then the longest matching prefix.
+        """
+        if purpose in self.purpose_lines and not purpose.endswith("."):
+            return self.purpose_lines[purpose]
+        prefixes = [p for p in self.purpose_lines if p.endswith(".") and purpose.startswith(p)]
+        if not prefixes:
             raise UnknownPurpose(purpose)
-        return self.purpose_lines[max(matches, key=len)]
+        return self.purpose_lines[max(prefixes, key=len)]
 
 
 def agent_of(purpose: str) -> str:

@@ -43,10 +43,12 @@ class CycleBounds:
     confirmed: bool
 
     def __post_init__(self) -> None:
-        _aware(self.start, "cycle start")
-        _aware(self.end, "cycle end")
-        if self.end <= self.start:
+        start = _midnight_utc(self.start, "cycle start")
+        end = _midnight_utc(self.end, "cycle end")
+        if end <= start:
             raise CycleConfigError("cycle end must be after its start")
+        object.__setattr__(self, "start", start)
+        object.__setattr__(self, "end", end)
 
     def contains(self, t: datetime) -> bool:
         """Start inclusive, end exclusive."""

@@ -128,6 +128,26 @@ def test_bounds_must_end_after_they_start():
         CycleBounds(dt("2031-04-05T00:00Z"), dt("2031-04-05T00:00Z"), confirmed=False)
 
 
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2031-03-02T01:00Z", "2031-04-05T00:00Z"),
+        ("2031-03-02T00:00Z", "2031-04-05T01:00Z"),
+        ("2031-03-02T00:00:30Z", "2031-04-05T00:00Z"),
+    ],
+)
+def test_bounds_must_sit_on_midnight_utc(start, end):
+    with pytest.raises(CycleConfigError):
+        CycleBounds(dt(start), dt(end), confirmed=True)
+
+
+def test_bounds_given_with_an_offset_are_stored_as_utc():
+    b = CycleBounds(dt("2031-03-02T02:00+02:00"), dt("2031-04-04T20:00-04:00"), confirmed=True)
+    assert b.start == dt("2031-03-02T00:00Z") and b.start.utcoffset() == timedelta(0)
+    assert b.end == dt("2031-04-05T00:00Z") and b.end.utcoffset() == timedelta(0)
+    assert b.start.tzinfo is UTC and b.end.tzinfo is UTC
+
+
 def test_changing_start_day_moves_only_the_proposal():  # COST-17
     c = load_cycle_config({**FIRST, "TARS_CYCLE_START_DAY": "20"})
     assert c.current_bounds() == load_cycle_config(FIRST).current_bounds()

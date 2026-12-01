@@ -83,6 +83,23 @@ def test_unmapped_purpose_raises(purpose):
         load_budget_config(BUDGET).line_for_purpose(purpose)
 
 
+@pytest.mark.parametrize(
+    "purpose",
+    ["sandbox.passthrough.debug", "sandbox.passthroughX", "sandbox.pass", "sandbox.passthrough."],
+)
+def test_full_purpose_key_matches_only_itself(purpose):
+    with pytest.raises(UnknownPurpose):
+        load_budget_config(BUDGET).line_for_purpose(purpose)
+
+
+def test_exact_key_beats_a_prefix(tmp_path):
+    path = write_budget(tmp_path, purpose_lines={"x.": "a", "x.y": "b"})
+    c = load_budget_config(path)
+    assert c.line_for_purpose("x.y") == "b"
+    assert c.line_for_purpose("x.yz") == "a"
+    assert c.line_for_purpose("x.y.z") == "a"
+
+
 def test_longest_prefix_wins(tmp_path):
     c = load_budget_config(write_budget(tmp_path))
     assert c.line_for_purpose("x.z") == "a"
