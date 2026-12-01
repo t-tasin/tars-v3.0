@@ -24,10 +24,6 @@ from tars.sandbox.settings import SandboxSettings
 
 REPO = Path(__file__).resolve().parents[2]
 IMAGE_DIR = REPO / "deploy" / "images" / "sandbox"
-COMPOSE_FILES = [
-    REPO / "deploy" / "compose.sandbox.yml",
-    Path(__file__).parent / "compose.escape.yml",
-]
 FAKE_GATEWAY_DIR = Path(__file__).parent / "fake_gateway"
 LABEL = "tars.test=escape"
 RUN_TOKEN = "tars_rt_" + "0" * 24
@@ -100,43 +96,35 @@ def fake_gateway_image(escape_id: str) -> Iterator[str]:
 
 @dataclass(frozen=True)
 class Stack:
-    network: str
-    egress_host: str = "egress"
+    """The bridge a forwarder uses to reach the stand-in gateway, and the gateway's name on it."""
+
+    upstream_network: str
+    gateway_host: str
 
 
 @pytest.fixture(scope="session")
 def stack(escape_id: str, fake_gateway_image: str) -> Iterator[Stack]:
-    """deploy/compose.sandbox.yml with the stand-in gateway as the forwarder's destination."""
-    project = f"tars-escape-{escape_id}"
-    network = f"tars_escape_internal_{escape_id}"
-    env = {
-        **os.environ,
-        "TARS_SANDBOX_PROJECT": project,
-        "TARS_SANDBOX_NETWORK": network,
-        "TARS_SANDBOX_UPSTREAM": f"tars_escape_upstream_{escape_id}",
-        "TARS_GATEWAY_TAILNET_IP": "fake-gateway",
-        "FAKE_GATEWAY_IMAGE": fake_gateway_image,
-    }
-    base = ["docker", "compose", "-p", project]
-    for f in COMPOSE_FILES:
-        base += ["-f", str(f)]
+    """A stand-in for the model gateway on its own bridge, as the runner expects to find it."""
+    network = f"tars_escape_upstream_{escape_id}"
+    gateway = f"tars-esc-gateway-{escape_id}"
+    created: list[tuple[str, str]] = []
     try:
-        up = subprocess.run(
-            [*base, "up", "-d", "--wait", "--wait-timeout", "90"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        assert up.returncode == 0, up.stderr
-        yield Stack(network=network)
+        docker("network", "create", "--label", LABEL, network)
+        created.append(("network", network))
+        docker(
+            "run", "-d", "--name", gateway, "--label", LABEL, "--network", network,
+            "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            fake_gateway_image,
+        )  # fmt: skip
+        created.append(("container", gateway))
+        yield Stack(upstream_network=network, gateway_host=gateway)
     finally:
-        subprocess.run(
-            [*base, "down", "--volumes", "--remove-orphans", "--timeout", "2"],
-            env=env,
-            capture_output=True,
-            timeout=120,
-        )
+        for kind, name in reversed(created):
+            if kind == "container":
+                docker("rm", "-f", name, check=False)
+        for kind, name in reversed(created):
+            if kind == "network":
+                docker("network", "rm", name, check=False)
 
 
 @dataclass(frozen=True)
@@ -224,7 +212,13 @@ def workspace() -> Iterator[Path]:
 
 @pytest.fixture(scope="session")
 def attempt_settings(sandbox_image: str, stack: Stack) -> SandboxSettings:
-    return SandboxSettings(image=sandbox_image, network=stack.network, labels=(LABEL,))
+    return SandboxSettings(
+        image=sandbox_image,
+        upstream_network=stack.upstream_network,
+        gateway_address=stack.gateway_host,
+        labels=(LABEL,),
+        allow_unpinned_image=True,
+    )
 
 
 RunAttempt = Callable[..., SandboxResult]
@@ -268,7 +262,13 @@ def probe_results(attempt_settings: SandboxSettings, targets: Targets) -> dict[s
 
 
 def unprotected(
-    image: str, escape_id: str, command: list[str], *, network: str = "bridge", workdir: Path
+    image: str,
+    escape_id: str,
+    command: list[str],
+    *,
+    network: str = "bridge",
+    workdir: Path,
+    env: dict[str, str] | None = None,
 ) -> str:
     """Run `command` in a container with none of the sandbox controls (default network,
     writable root, default capabilities, no limits), to see what the probes do without them.
@@ -278,6 +278,7 @@ def unprotected(
         out = docker(
             "run", "--name", name, "--label", LABEL, "--network", network, "--user", "10001:10001",
             "-v", f"{workdir}:/work:rw", "--workdir", "/work", "-e", "HOME=/tmp",
+            *[x for k, v in (env or {}).items() for x in ("-e", f"{k}={v}")],
             image, *command, timeout=180, check=False,
         )  # fmt: skip
         return out.stdout + out.stderr

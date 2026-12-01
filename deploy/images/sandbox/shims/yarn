@@ -2,7 +2,7 @@
 # Refuses database commands (prisma migrate / prisma db) and otherwise runs the real tool.
 # The same file is installed under the names prisma, npx, pnpm and yarn.
 tool=$(basename "$0")
-shim_dir=$(dirname "$0")
+shim_dir=$(cd "$(dirname "$0")" && pwd -P)
 
 blocked() {
     echo "blocked by sandbox: database commands are not allowed" >&2
@@ -27,7 +27,11 @@ real=
 old_ifs=$IFS
 IFS=:
 for dir in $PATH; do
-    [ "$dir" = "$shim_dir" ] && continue
+    [ -n "$dir" ] || dir=.
+    resolved=$(cd "$dir" 2>/dev/null && pwd -P) || continue
+    [ "$resolved" = "$shim_dir" ] && continue
+    # Never pick this very file (or a link or hard link to it), so no path can loop back here.
+    [ "$dir/$tool" -ef "$0" ] && continue
     if [ -x "$dir/$tool" ] && [ ! -d "$dir/$tool" ]; then
         real="$dir/$tool"
         break

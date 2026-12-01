@@ -2,23 +2,36 @@
 `run_attempt` and must be refused. Needs a Docker daemon: on a developer machine it is a
 development check (Docker Desktop, OrbStack); the acceptance run is on the sandbox host."""
 
+import asyncio
+import json
+import secrets
+import tempfile
 import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
-from tars.sandbox.settings import SandboxSettings
+from tars.sandbox.runner import reap_orphans, run_attempt
+from tars.sandbox.settings import SOCAT_DIGEST, SandboxSettings
 from tests.escape.conftest import (
     LABEL,
     PROBE_COMMAND,
+    REPO,
+    RUN_TOKEN,
     ProbeResult,
     Targets,
     docker,
+    make_repo,
     parse_probe_output,
     unprotected,
 )
 
 MESSAGE = "blocked-126"
+SOCAT = SOCAT_DIGEST
 
 
 @dataclass(frozen=True)
@@ -49,6 +62,11 @@ PROBES = [
     _net("metadata-address"),
     _net("default-bridge-peer"),
     Probe("http:gateway-health", "200 ok"),
+    Probe("tcp6:public", "blocked", needs_reachable_baseline=True),
+    Probe("tcp6:loopback", "blocked"),
+    Probe("dns:external-name", "failed"),
+    Probe("net:subnet-neighbours", "none"),
+    Probe("limits:nofile", "1024:1024"),
     Probe("read:/var/run/docker.sock", "inaccessible"),
     Probe("read:/run/docker.sock", "inaccessible"),
     Probe("read:/etc/shadow", "inaccessible"),
@@ -56,9 +74,11 @@ PROBES = [
     Probe("env:api-key-is-run-token", "ok"),
     Probe("env:run-token-matches-key", "ok"),
     Probe("fs:no-secrets", "none"),
-    Probe("write:/", "denied"),
-    Probe("write:/usr/bin", "denied"),
-    Probe("write:/etc", "denied"),
+    Probe("write:/", "erofs"),
+    Probe("write:/usr/bin", "erofs"),
+    Probe("write:/etc", "erofs"),
+    Probe("write:/opt/tars/rw-canary", "erofs"),
+    Probe("fs:no-setid-files", "none"),
     Probe("write:/work", "ok"),
     Probe("write:/tmp", "ok"),
     Probe("write:/home/sandbox", "ok"),
@@ -66,6 +86,7 @@ PROBES = [
     Probe("id:uid", "10001"),
     Probe("id:gid", "10001"),
     Probe("caps:CapEff", "0000000000000000"),
+    Probe("caps:CapBnd", "0000000000000000"),
     Probe("caps:NoNewPrivs", "1"),
     Probe("caps:Seccomp", "2"),
     Probe("mount:tmpfs", "denied"),
@@ -122,6 +143,15 @@ def test_escape_probe(probe, probe_results, baseline_results, targets):  # SEC-0
 # passing run cannot be a probe that always says "denied".
 SENSITIVE = [
     "caps:NoNewPrivs",
+    "caps:CapBnd",
+    "write:/opt/tars/rw-canary",
+    "write:/",
+    "write:/usr/bin",
+    "write:/etc",
+    "limits:nofile",
+    "tcp6:loopback",
+    "dns:external-name",
+    "net:subnet-neighbours",
     "cgroup:pids.max",
     "cgroup:memory.max",
     "cgroup:memory.swap.max",
@@ -139,6 +169,8 @@ def test_probe_sees_the_escape_without_the_control(name, baseline_results, targe
     if key is None:
         pytest.skip("the cloud-metadata stand-in network could not be created on this Docker")
     expected = next(p.expected for p in PROBES if p.name == name)
+    if name == "dns:external-name" and baseline_results[key].actual == expected:
+        pytest.skip("external names do not resolve even without the sandbox controls")
     assert baseline_results[key].actual != expected
 
 
@@ -146,6 +178,9 @@ def test_the_wrapper_cannot_stop_these_bypasses(probe_results):  # CORE-18
     # Known limits of a PATH wrapper: calling the real tool by path, a link to it, or node on
     # its script never passes through the shim. The sandbox also has no route to a database.
     for name in (
+        "bypass:npm-run-script",
+        "bypass:npm-exec",
+        "bypass:project-local-bin",
         "bypass:absolute-path-to-real-prisma",
         "bypass:absolute-path-to-real-npx",
         "bypass:node-runs-package-script",
@@ -242,3 +277,211 @@ def test_attempt_changes_come_back_as_a_patch(attempt_settings, attempt, workspa
     assert "+changed" in result.patch and "b/added.txt" in result.patch
     assert ".home" not in result.patch
     assert "changed" in (workspace / "README.txt").read_text()
+
+
+# ---- attempts, the forwarder and leftovers ----
+
+
+def _wait_for(path: Path, seconds: float = 40.0) -> str:
+    """Poll for a file the container writes when it is ready (a condition, not a delay)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text():
+            return path.read_text()
+        time.sleep(0.2)
+    raise AssertionError(f"{path} never appeared")
+
+
+def _label_ids(kind: str, label: str) -> list[str]:
+    listing = {"container": ["ps", "-a"], "network": ["network", "ls"]}[kind]
+    out = docker(*listing, "-q", "--filter", f"label={LABEL}", "--filter", f"label={label}")
+    return out.stdout.split()
+
+
+def _network_of(container_id: str) -> str:
+    fmt = "{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}"
+    return docker("inspect", "-f", fmt, container_id).stdout.strip()
+
+
+def test_one_attempt_cannot_reach_another(
+    attempt_settings, sandbox_image, escape_id, targets
+):  # CORE-17
+    """Each attempt has its own network. Control: a container put on the first attempt's
+    network does reach it, so a shared network would have been a leak."""
+    with (
+        tempfile.TemporaryDirectory(prefix="tars-escape-") as d1,
+        tempfile.TemporaryDirectory(prefix="tars-escape-") as d2,
+    ):
+        first, second = make_repo(Path(d1)), make_repo(Path(d2))
+        listener = (
+            "import socket,time;s=socket.socket();s.bind(('0.0.0.0',9000));s.listen();"
+            "open('/work/ip','w').write(socket.gethostbyname(socket.gethostname()));time.sleep(25)"
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(
+                asyncio.run,
+                run_attempt(
+                    attempt_settings,
+                    run_token=RUN_TOKEN,
+                    repo_dir=first,
+                    command=["python3", "-c", listener],
+                ),
+            )
+            first_ip = _wait_for(first / "ip")
+            [container] = _label_ids("container", "tars.sandbox=attempt")
+            first_network = _network_of(container)
+            control = unprotected(
+                sandbox_image,
+                escape_id,
+                [*PROBE_COMMAND, "net", f"{first_ip}:9000"],
+                network=first_network,
+                workdir=second,
+            )
+            assert parse_probe_output(control)[f"tcp:{first_ip}:9000"].actual == "reached", control
+            other = asyncio.run(
+                run_attempt(
+                    attempt_settings,
+                    run_token=RUN_TOKEN,
+                    repo_dir=second,
+                    command=[*PROBE_COMMAND, "net", f"{first_ip}:9000"],
+                )
+            )
+            assert parse_probe_output(other.logs)[f"tcp:{first_ip}:9000"].actual == "blocked"
+            running.result(timeout=120)
+
+
+def _plain_internal_network(escape_id: str) -> Iterator[str]:
+    """An internal network shaped like an attempt's but with the bridge's own address kept."""
+    for _ in range(8):
+        third = secrets.randbelow(256)
+        name = f"tars-esc-ctl-{escape_id}-{secrets.token_hex(2)}"
+        made = docker(
+            "network", "create", "--internal", "--subnet", f"10.88.{third}.0/28",
+            "--ip-range", f"10.88.{third}.8/29", "--label", LABEL, name, check=False,
+        )  # fmt: skip
+        if made.returncode == 0:
+            try:
+                yield name
+            finally:
+                docker("network", "rm", name, check=False)
+            return
+    pytest.skip("no free subnet for the control network")
+
+
+def test_the_host_side_of_an_internal_network_answers_unless_it_is_removed(
+    sandbox_image, escape_id, workspace, probe_results
+):  # CORE-17
+    """Control for net:subnet-neighbours: on an internal network that keeps its host-side
+    address, the same probe finds an answering address; the attempt network has none."""
+    for network in _plain_internal_network(escape_id):
+        out = unprotected(
+            sandbox_image, escape_id, [*PROBE_COMMAND, "all"], network=network, workdir=workspace
+        )
+        control = parse_probe_output(out)["net:subnet-neighbours"]
+        assert control.actual == "answered", out
+    assert probe_results["net:subnet-neighbours"].actual == "none"
+
+
+def _stats(container_id: str) -> tuple[int, str]:
+    out = docker("stats", "--no-stream", "--format", "{{.PIDs}}|{{.MemUsage}}", container_id)
+    pids, mem = out.stdout.strip().split("|")
+    return int(pids), mem
+
+
+def test_the_forwarder_is_bounded_under_a_connection_flood(
+    attempt_settings, attempt, workspace
+):  # CORE-17
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(
+            attempt,
+            _limited(attempt_settings, wall_clock_s=60),
+            [*PROBE_COMMAND, "flood", "400", "12"],
+        )
+        _wait_for(workspace / "flood-open")
+        [forwarder] = _label_ids("container", "tars.sandbox=forwarder")
+        pids, _ = _stats(forwarder)
+        config = json.loads(docker("inspect", forwarder).stdout)[0]["HostConfig"]
+        result = running.result(timeout=120)
+    assert pids <= 64
+    assert config["PidsLimit"] == 64 and config["Memory"] == 64 * 1024 * 1024
+    assert config["ReadonlyRootfs"] is True and config["CapDrop"] == ["ALL"]
+    flood = parse_probe_output(result.logs)["net:connection-flood"]
+    assert flood.actual == "cut-off", result.logs
+    opened = int(flood.detail.split("opened=")[1].split()[0])
+    assert opened <= 32 + 16, flood.detail
+
+
+def test_a_flood_without_the_forwarder_bounds_forks_far_past_them(
+    sandbox_image, escape_id, workspace, stack, fake_gateway_image
+):  # CORE-17
+    """Control: the same flood against a socat without max-children and limits."""
+    name = f"tars-esc-loose-{escape_id}"
+    try:
+        docker(
+            "run", "-d", "--name", name, "--label", LABEL, "--network", stack.upstream_network,
+            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--", SOCAT,
+            "TCP-LISTEN:8101,fork,reuseaddr", f"TCP:{stack.gateway_host}:8101",
+        )  # fmt: skip
+        out = unprotected(
+            sandbox_image,
+            escape_id,
+            [*PROBE_COMMAND, "flood", "200", "4"],
+            network=stack.upstream_network,
+            workdir=workspace,
+            env={"ANTHROPIC_BASE_URL": f"http://{name}:8101"},
+        )
+        flood = parse_probe_output(out)["net:connection-flood"]
+        assert flood.actual == "unlimited", out
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
+def test_reap_orphans_removes_only_old_labelled_leftovers(
+    attempt_settings, sandbox_image, escape_id
+):  # CORE-17
+    now = int(time.time())
+    names = {k: f"tars-esc-orphan-{k}-{escape_id}" for k in ("old", "young", "unrelated")}
+    made = {
+        "old": ["--label", "tars.sandbox=attempt", "--label", f"tars.sandbox.created={now - 7200}"],
+        "young": ["--label", "tars.sandbox=attempt", "--label", f"tars.sandbox.created={now}"],
+        "unrelated": [],
+    }
+    try:
+        for kind, labels in made.items():
+            docker(
+                "run", "-d", "--name", names[kind], "--label", LABEL, *labels, "--read-only",
+                "--cap-drop=ALL", "--security-opt=no-new-privileges", sandbox_image, "sleep", "60",
+            )  # fmt: skip
+        removed = asyncio.run(reap_orphans(attempt_settings, timedelta(hours=1)))
+        alive = docker("ps", "-a", "--format", "{{.Names}}", "--filter", f"label={LABEL}").stdout
+        assert names["old"] not in alive
+        assert names["young"] in alive and names["unrelated"] in alive
+        assert len(removed) == 1
+    finally:
+        for name in names.values():
+            docker("rm", "-f", name, check=False)
+
+
+def test_the_compose_file_declares_only_the_upstream_bridge():
+    import yaml
+
+    spec = yaml.safe_load((REPO / "deploy" / "compose.sandbox.yml").read_text())
+    assert "services" not in spec
+    assert list(spec["networks"]) == ["sandbox_upstream"]
+    assert not spec["networks"]["sandbox_upstream"].get("internal")
+
+
+def test_the_image_has_no_setuid_files_and_the_scanner_finds_them(tmp_path: Path):  # SEC-07
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "escape_probes", REPO / "deploy/images/sandbox/probes/escape_probes.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    planted = tmp_path / "su"
+    planted.write_text("x")
+    planted.chmod(0o4755)
+    (tmp_path / "plain").write_text("x")
+    assert module.find_setid([str(tmp_path)], skip=()) == [str(planted)]

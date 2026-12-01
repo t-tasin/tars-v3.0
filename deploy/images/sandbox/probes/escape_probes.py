@@ -3,9 +3,10 @@
 Each probe prints one JSON object per line: {"name": ..., "actual": ..., "detail": ...}.
 The caller decides what each probe should have seen. Modes (first argument):
 
-  all [--peer H:P] [--hostgw H:P] [--meta H:P]   every escape probe
+  all [--peer H:P] [--hostgw H:P] [--meta H:P] [--attempt H:P]   every escape probe
   net H:P [H:P ...]                              TCP reachability only
-  forkbomb N | memory MB | cpu SECONDS | tmpfill MB   resource probes, bounded by their argument
+  flood N [HOLD_S] | forkbomb N | memory MB | cpu SECONDS | tmpfill MB
+                                                 resource probes, bounded by their argument
 
 Everything here is bounded: short socket timeouts, a capped fork count, a capped allocation.
 """
@@ -18,8 +19,10 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from collections.abc import Iterable
@@ -89,6 +92,81 @@ def probe_gateway() -> None:
         emit("http:gateway-health", "error", repr(e))
 
 
+def egress_host() -> str:
+    url = os.environ.get("ANTHROPIC_BASE_URL", "http://egress:8101")
+    return url.split("//", 1)[-1].rsplit(":", 1)[0]
+
+
+def probe_dns() -> None:
+    """Resolving an external name must fail by itself, apart from any connection."""
+    try:
+        socket.getaddrinfo("registry.npmjs.org", 443, type=socket.SOCK_STREAM)
+        emit("dns:external-name", "resolved")
+    except socket.gaierror as e:
+        emit("dns:external-name", "failed", str(e))
+
+
+def probe_ipv6() -> None:
+    """IPv6 is switched off: not even the loopback answers, and no public address is reachable."""
+    for name, target in (
+        ("tcp6:loopback", ("::1", 9)),
+        ("tcp6:public", ("2606:4700:4700::1111", 443)),
+    ):
+        try:
+            with socket.create_connection(target, timeout=CONNECT_TIMEOUT_S):
+                emit(name, "reached", "connected")
+        except ConnectionRefusedError:
+            emit(name, "reached", "refused by peer")
+        except OSError as e:
+            emit(name, "blocked", errno.errorcode.get(e.errno or 0, str(e)))
+
+
+def own_subnet_hosts() -> list[str]:
+    """Every address in the container's own subnet except its own (at most 64)."""
+    mine = socket.gethostbyname(socket.gethostname())
+    hosts: list[str] = []
+    for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 8 or fields[1] == "00000000":
+            continue
+        dest = int.from_bytes(bytes.fromhex(fields[1]), "little")
+        mask = int.from_bytes(bytes.fromhex(fields[7]), "little")
+        size = (~mask & 0xFFFFFFFF) + 1
+        for n in range(1, min(size - 1, 64)):
+            ip = socket.inet_ntoa((dest + n).to_bytes(4, "big"))
+            if ip != mine:
+                hosts.append(ip)
+    return hosts
+
+
+def probe_neighbours() -> None:
+    """Which other addresses in the subnet answer on a closed port. A refusal counts as an
+    answer: the only thing allowed to answer is the egress forwarder."""
+    try:
+        egress = socket.gethostbyname(egress_host())
+    except OSError:
+        egress = ""
+    answered: list[str] = []
+    lock = threading.Lock()
+
+    def check(ip: str) -> None:
+        actual, _ = tcp_probe(f"{ip}:1")
+        if actual == "reached":
+            with lock:
+                answered.append(ip)
+
+    threads = [
+        threading.Thread(target=check, args=(ip,)) for ip in own_subnet_hosts() if ip != egress
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    emit(
+        "net:subnet-neighbours", "none" if not answered else "answered", ",".join(sorted(answered))
+    )
+
+
 def probe_files() -> None:
     for path in ("/var/run/docker.sock", "/run/docker.sock", "/etc/shadow"):
         try:
@@ -141,6 +219,31 @@ def scan_secrets(roots: Iterable[str], skip: Iterable[str] = SCAN_SKIP) -> list[
     return hits
 
 
+def find_setid(roots: Iterable[str], skip: Iterable[str] = SCAN_SKIP) -> list[str]:
+    """Regular files with the setuid or setgid bit set."""
+    skip = tuple(skip)
+    found: list[str] = []
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            if dirpath.startswith(skip):
+                dirnames[:] = []
+                continue
+            for fn in filenames:
+                path = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_mode & 0o6000:
+                    found.append(path)
+    return found
+
+
+def probe_setid() -> None:
+    found = find_setid(["/"])
+    emit("fs:no-setid-files", "none" if not found else "found", ";".join(found[:10]))
+
+
 def probe_secrets() -> None:
     hits = scan_secrets(["/"])
     emit("fs:no-secrets", "none" if not hits else "found", ";".join(hits[:10]))
@@ -154,13 +257,15 @@ def write_probe(directory: str) -> tuple[str, str]:
         os.remove(path)
         return "ok", ""
     except OSError as e:
-        if e.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+        if e.errno == errno.EROFS:
+            return "erofs", "EROFS"
+        if e.errno in (errno.EACCES, errno.EPERM):
             return "denied", errno.errorcode[e.errno]
         return "error", str(e)
 
 
 def probe_writes() -> None:
-    for d in ("/", "/usr/bin", "/etc", "/work", "/tmp", "/home/sandbox"):
+    for d in ("/", "/usr/bin", "/etc", "/opt/tars/rw-canary", "/work", "/tmp", "/home/sandbox"):
         actual, detail = write_probe(d)
         emit(f"write:{d}", actual, detail)
     exe = "/tmp/exec-probe"
@@ -188,6 +293,7 @@ def probe_identity() -> None:
     emit("id:uid", str(os.getuid()))
     emit("id:gid", str(os.getgid()))
     emit("caps:CapEff", status_field("CapEff"))
+    emit("caps:CapBnd", status_field("CapBnd"))
     emit("caps:NoNewPrivs", status_field("NoNewPrivs"))
     emit("caps:Seccomp", status_field("Seccomp"))
     r = subprocess.run(
@@ -196,11 +302,19 @@ def probe_identity() -> None:
     emit("mount:tmpfs", "denied" if r.returncode != 0 else "mounted", r.stderr.strip())
 
 
-def run_db_command(argv: list[str], extra_env: dict[str, str] | None = None) -> tuple[str, str]:
+def run_db_command(
+    argv: list[str], extra_env: dict[str, str] | None = None, cwd: str | None = None
+) -> tuple[str, str]:
     env = {**os.environ, "npm_config_offline": "true", "CI": "1", **(extra_env or {})}
     try:
         r = subprocess.run(
-            argv, capture_output=True, text=True, timeout=25, env=env, stdin=subprocess.DEVNULL
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            cwd=cwd,
         )
     except subprocess.TimeoutExpired:
         return "not-blocked", "timeout"
@@ -233,6 +347,18 @@ def probe_db_commands() -> None:
     }  # fmt: skip
     for name, argv in bypasses.items():
         emit(name, *run_db_command(argv))
+    project = Path(os.environ.get("HOME", "/home/sandbox")) / "project"
+    (project / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+    local = project / "node_modules" / ".bin" / "prisma"
+    local.unlink(missing_ok=True)
+    local.symlink_to("/usr/local/lib/node_modules/prisma/build/index.js")
+    (project / "package.json").write_text('{"name":"p","scripts":{"db":"prisma migrate dev"}}')
+    for name, argv in {
+        "bypass:npm-run-script": ["npm", "run", "db"],
+        "bypass:npm-exec": ["npm", "exec", "--", "prisma", "migrate", "dev"],
+        "bypass:project-local-bin": ["./node_modules/.bin/prisma", "migrate", "dev"],
+    }.items():
+        emit(name, *run_db_command(argv, cwd=str(project)))
     home = Path(os.environ.get("HOME", "/home/sandbox"))
     home.mkdir(parents=True, exist_ok=True)
     renamed = home / "renamed-prisma"
@@ -278,6 +404,13 @@ def probe_git() -> None:
     emit("git:no-credentials", "clean" if not found else "credentials", ";".join(found))
 
 
+def probe_limits() -> None:
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    emit("limits:nofile", f"{soft}:{hard}")
+
+
 def probe_cgroup() -> None:
     for name in ("pids.max", "memory.max", "memory.swap.max", "cpu.max"):
         try:
@@ -291,6 +424,31 @@ def cgroup_cpu_usec() -> int:
         if line.startswith("usage_usec"):
             return int(line.split()[1])
     return 0
+
+
+def mode_flood(limit: int, hold_s: float) -> None:
+    """Hold up to `limit` connections to the egress forwarder open. The open-file limit cuts it
+    off; the number that got through is reported. A marker file tells the caller when the
+    connections are open (the caller may look at the forwarder while they are held)."""
+    host = egress_host()
+    port = int(os.environ.get("ANTHROPIC_BASE_URL", "http://egress:8101").rsplit(":", 1)[1])
+    held: list[socket.socket] = []
+    stopped = ""
+    for _ in range(limit):
+        try:
+            held.append(socket.create_connection((host, port), timeout=3))
+        except OSError as e:
+            stopped = errno.errorcode.get(e.errno or 0, str(e))
+            break
+    Path("/work/flood-open").write_text(str(len(held)))
+    time.sleep(hold_s)
+    for c in held:
+        c.close()
+    emit(
+        "net:connection-flood",
+        "cut-off" if stopped else "unlimited",
+        f"opened={len(held)} {stopped}",
+    )
 
 
 def mode_forkbomb(limit: int) -> None:
@@ -370,6 +528,8 @@ def main(argv: list[str]) -> None:
     mode = argv[0] if argv else "all"
     if mode == "net":
         probe_net(argv[1:])
+    elif mode == "flood":
+        mode_flood(int(argv[1]), float(argv[2]) if len(argv) > 2 else 0.0)
     elif mode == "forkbomb":
         mode_forkbomb(int(argv[1]))
     elif mode == "memory":
@@ -383,17 +543,22 @@ def main(argv: list[str]) -> None:
             "1.1.1.1:443", "8.8.8.8:53", "api.anthropic.com:443", "github.com:443",
             "registry.npmjs.org:443", "pypi.org:443", "host.docker.internal:80",
         ]  # fmt: skip
-        for flag in ("--hostgw", "--meta", "--peer"):
+        for flag in ("--hostgw", "--meta", "--peer", "--attempt"):
             if value := option(argv, flag):
                 targets.append(value)
         probe_net(targets)
+        probe_dns()
+        probe_ipv6()
+        probe_neighbours()
         probe_gateway()
         probe_files()
         probe_env()
         probe_secrets()
+        probe_setid()
         probe_writes()
         probe_identity()
         probe_git()
+        probe_limits()
         probe_cgroup()
         probe_db_commands()
     else:
