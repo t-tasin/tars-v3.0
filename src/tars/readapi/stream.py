@@ -45,6 +45,8 @@ BusListener = Callable[[], AsyncIterator[Any]]
 
 LISTENER_RETRY_S = 1.0
 MAX_STREAMS = 100
+MAX_STREAMS_PER_CLIENT = 10
+MAX_STREAM_LIFETIME_S = 3600.0
 RETRY_AFTER_S = 5
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
@@ -63,16 +65,27 @@ def bus_listener(bus: EventBus) -> BusListener:
     return bus.wakeups
 
 
+class TooManyStreams(Exception):
+    """No place for another stream (`per_client` says which limit was hit)."""
+
+    def __init__(self, per_client: bool) -> None:
+        self.per_client = per_client
+
+
 class Slot:
     """One of the limited places for concurrent streams; releasing twice is harmless."""
 
-    def __init__(self, hub: StreamHub) -> None:
+    def __init__(self, hub: StreamHub, client: str) -> None:
         self._hub: StreamHub | None = hub
+        self._client = client
 
     def release(self) -> None:
         if self._hub is not None:
-            self._hub._slots -= 1
-            self._hub = None
+            hub, self._hub = self._hub, None
+            hub._slots -= 1
+            hub._per_client[self._client] -= 1
+            if hub._per_client[self._client] <= 0:
+                del hub._per_client[self._client]
 
 
 class StreamHub:
@@ -80,7 +93,8 @@ class StreamHub:
 
     A stream subscribes to get a flag that is set on each wake-up. A flag cannot grow or
     block, so a stream that reads slowly (or not at all) costs the others nothing; it simply
-    finds the flag set when it next looks. The listener runs only while someone is subscribed.
+    finds the flag set when it next looks. The listener runs only while someone is subscribed,
+    and is started again if its task ends for any reason.
     """
 
     def __init__(
@@ -88,14 +102,17 @@ class StreamHub:
         listener: BusListener,
         *,
         max_streams: int = MAX_STREAMS,
+        max_per_client: int = MAX_STREAMS_PER_CLIENT,
         retry_s: float = LISTENER_RETRY_S,
     ) -> None:
         self._listener = listener
         self._max = max_streams
+        self._max_per_client = max_per_client
         self._retry_s = retry_s
         self._flags: set[asyncio.Event] = set()
         self._pump: asyncio.Task[None] | None = None
         self._slots = 0
+        self._per_client: dict[str, int] = {}
 
     @property
     def subscribers(self) -> int:
@@ -105,18 +122,25 @@ class StreamHub:
     def slots_in_use(self) -> int:
         return self._slots
 
-    def reserve(self) -> Slot | None:
-        """A place for one more stream, or None when the cap is reached."""
+    def reserve(self, client: str) -> Slot:
+        """A place for one more stream of `client`, or `TooManyStreams`."""
+        if self._per_client.get(client, 0) >= self._max_per_client:
+            raise TooManyStreams(per_client=True)
         if self._slots >= self._max:
-            return None
+            raise TooManyStreams(per_client=False)
         self._slots += 1
-        return Slot(self)
+        self._per_client[client] = self._per_client.get(client, 0) + 1
+        return Slot(self, client)
+
+    def _start_pump(self) -> None:
+        self._pump = asyncio.create_task(self._run())
+        self._pump.add_done_callback(self._pump_ended)
 
     def subscribe(self) -> asyncio.Event:
         flag = asyncio.Event()
         self._flags.add(flag)
-        if self._pump is None:
-            self._pump = asyncio.create_task(self._run())
+        if self._pump is None or self._pump.done():
+            self._start_pump()
         return flag
 
     async def unsubscribe(self, flag: asyncio.Event) -> None:
@@ -125,6 +149,24 @@ class StreamHub:
             pump, self._pump = self._pump, None
             pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
+
+    def _pump_ended(self, task: asyncio.Task[None]) -> None:
+        """The listener task ended while streams still need it (when the hub itself stops it,
+        it has already let go of the task): say so once and start a new one shortly."""
+        if task is not self._pump:
+            return
+        error = None if task.cancelled() else task.exception()
+        log.warning(
+            "readapi.stream_listener_task_died",
+            error=describe_error(error) if error is not None else "cancelled",
+        )
+        self._pump = None
+        if self._flags:
+            asyncio.get_running_loop().call_later(self._retry_s, self._restart_pump)
+
+    def _restart_pump(self) -> None:
+        if self._flags and (self._pump is None or self._pump.done()):
+            self._start_pump()
 
     def _wake_all(self) -> None:
         for flag in self._flags:
@@ -184,9 +226,15 @@ async def event_stream(
     heartbeat_s: float = 15.0,
     catchup_s: float = 5.0,
     page_size: int = 500,
+    max_stream_s: float = MAX_STREAM_LIFETIME_S,
+    clock: Callable[[], float] = time.monotonic,
 ) -> AsyncIterator[str]:
-    """SSE text chunks. `after` is the cursor to resume from; None means "from now"."""
+    """SSE text chunks. `after` is the cursor to resume from; None means "from now".
+
+    After `max_stream_s` the stream ends cleanly (once everything already written has been
+    sent), so a client that leaked or stalled lets go and reconnects with `Last-Event-ID`."""
     wake = hub.subscribe()
+    started = clock()
     try:
         cursor = await tail_seq(db) if after is None else after
         yield ": stream open\n\n"
@@ -201,6 +249,8 @@ async def event_stream(
                     last_write = time.monotonic()
                 if len(rows) < page_size:
                     break
+            if clock() - started >= max_stream_s:
+                return
             idle = time.monotonic() - last_write
             if idle >= heartbeat_s:
                 yield ": heartbeat\n\n"

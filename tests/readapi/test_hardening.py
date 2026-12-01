@@ -319,3 +319,240 @@ async def test_wakeups_are_coalesced_not_queued(readapi_db):
     await hub.unsubscribe(idle)
     await hub.unsubscribe(other)
     assert hub.subscribers == 0
+
+
+# ---- no redirects
+
+
+async def test_trailing_slash_is_a_plain_404_and_never_a_redirect(app, auth):
+    transport = httpx.ASGITransport(app=app)
+    path = f"/v1/runs/{SECRET}/"
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as anon:
+        with_token = await anon.get(path, headers=auth)
+        assert with_token.status_code == 404
+        assert with_token.json() == {"error": "not_found"}
+        without = await anon.get(path)
+        assert without.status_code == 401
+        for response in (with_token, without):
+            assert "location" not in response.headers
+            assert SECRET not in response.text and SECRET not in str(response.headers)
+        assert (await anon.get("/v1/runs/", headers=auth)).status_code == 404
+
+
+# ---- the shared listener restarts when its task dies
+
+
+class Died(BaseException):
+    """Not an Exception: the kind of failure `except Exception` does not see."""
+
+
+async def test_hub_restarts_a_listener_task_that_died(
+    readapi_db, client_tokens, auth, bus, redis, log_entries
+):
+    app = create_app(
+        readapi_db,
+        bus_listener(EventBus(redis, readapi_db)),
+        client_tokens,
+        catchup_s=1000,
+        heartbeat_s=1000,
+        listener_retry_s=0.05,
+    )
+    async with open_stream(app, auth) as s:
+        await s.wait_comment("stream open")
+        await wait_for_subscriber(redis)
+        hub = app.state.hub
+        dead = hub._pump
+        dead.cancel()  # killed from outside, not by the hub leaving
+        await asyncio.gather(dead, return_exceptions=True)
+        await wait_until(lambda: hub._pump is not None and hub._pump is not dead)
+        await wait_for_subscriber(redis)
+        (seq,) = await publish_n(bus, 1)
+        assert [e.seq for e in await s.take(1, within=3)] == [seq]  # not the 1000 s timer
+    assert [e["event"] for e in log_entries].count("readapi.stream_listener_task_died") == 1
+
+
+async def test_hub_restarts_after_a_base_exception_in_the_listener(
+    readapi_db, client_tokens, auth, bus, redis, log_entries
+):
+    real = bus_listener(EventBus(redis, readapi_db))
+    state = {"first": True}
+
+    def listener():
+        async def gen():
+            if state["first"]:
+                state["first"] = False
+                raise Died
+            async for item in real():
+                yield item
+
+        return gen()
+
+    app = create_app(
+        readapi_db, listener, client_tokens, catchup_s=1000, heartbeat_s=1000, listener_retry_s=0.05
+    )
+    async with open_stream(app, auth) as s:
+        await s.wait_comment("stream open")
+        await wait_for_subscriber(redis)
+        (seq,) = await publish_n(bus, 1)
+        assert [e.seq for e in await s.take(1, within=3)] == [seq]
+    assert [e["event"] for e in log_entries].count("readapi.stream_listener_task_died") == 1
+
+
+# ---- slot lifetime
+
+
+async def _scope(auth, path="/v1/stream"):
+    return {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+        "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+        "headers": [(b"authorization", auth["Authorization"].encode())],
+        "server": ("t", 80), "client": ("127.0.0.1", 1),
+    }  # fmt: skip
+
+
+async def test_slot_is_freed_when_cancelled_before_the_body_starts(app, auth, monkeypatch):
+    from starlette.responses import StreamingResponse
+
+    gate = asyncio.Event()
+    real_call = StreamingResponse.__call__
+
+    async def held(self, scope, receive, send):
+        gate.set()
+        await asyncio.Event().wait()  # never gets to start the body
+        await real_call(self, scope, receive, send)
+
+    monkeypatch.setattr(StreamingResponse, "__call__", held)
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    async def send(message):
+        pass
+
+    task = asyncio.create_task(app(await _scope(auth), receive, send))
+    await asyncio.wait_for(gate.wait(), 10)
+    assert app.state.hub.slots_in_use == 1
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert app.state.hub.slots_in_use == 0 and app.state.hub.subscribers == 0
+
+
+async def test_slot_and_subscription_are_freed_when_cancelled_while_sending(app, auth):
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def receive():
+        await never.wait()
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            started.set()
+            await never.wait()
+
+    tasks = [asyncio.create_task(app(await _scope(auth), receive, send)) for _ in range(3)]
+    await wait_until(lambda: app.state.hub.slots_in_use == 3)
+    await asyncio.wait_for(started.wait(), 10)
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    # no garbage collection is run here: the release must not depend on it
+    assert app.state.hub.slots_in_use == 0 and app.state.hub.subscribers == 0
+
+
+# ---- lifetime and per-client cap
+
+
+class Ticker:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def test_stream_ends_cleanly_after_its_lifetime_and_resumes_without_a_gap(
+    readapi_db, client_tokens, auth, bus, listener
+):
+    ticker = Ticker()
+    app = create_app(
+        readapi_db,
+        listener,
+        client_tokens,
+        catchup_s=0.05,
+        max_stream_s=3600,
+        stream_clock=ticker,
+    )
+    async with open_stream(app, auth) as first:
+        await first.wait_comment("stream open")
+        sent = await publish_n(bus, 3)
+        got = [e.seq for e in await first.take(3)]
+        assert got == sent
+        assert not first._task.done()
+        ticker.now += 3601
+        await asyncio.wait_for(first._task, 5)  # the server ended it
+    missed = await publish_n(bus, 2)
+    async with open_stream(app, auth, last_event_id=got[-1]) as second:
+        assert [e.seq for e in await second.take(2)] == missed
+        assert second.nothing_pending()
+
+
+def test_default_stream_lifetime_is_one_hour_and_client_cap_ten():
+    from tars.readapi.stream import MAX_STREAM_LIFETIME_S, MAX_STREAMS_PER_CLIENT
+
+    assert MAX_STREAM_LIFETIME_S == 3600 and MAX_STREAMS_PER_CLIENT == 10
+
+
+async def test_one_client_cannot_use_every_stream(readapi_db, listener, auth):
+    from tars.readapi.stream import MAX_STREAMS_PER_CLIENT
+    from tests.readapi.conftest import OTHER_TOKEN, token_hash
+
+    tokens = {"cli": __import__("hashlib").sha256(auth["Authorization"][7:].encode()).hexdigest()}
+    tokens["other"] = token_hash(OTHER_TOKEN)
+    app = create_app(readapi_db, listener, tokens, catchup_s=0.1)
+    clients = [open_stream(app, auth) for _ in range(MAX_STREAMS_PER_CLIENT)]
+    for c in clients:
+        await c.__aenter__()
+    try:
+        async with open_stream(app, auth) as eleventh:
+            assert eleventh.status == 429
+            assert json.loads(eleventh.body) == {"error": "too_many_streams_for_client"}
+        other = {"Authorization": f"Bearer {OTHER_TOKEN}"}
+        async with open_stream(app, other) as ok:
+            assert ok.status == 200
+        # one of the first ten leaves: its client may open one again
+        await clients.pop().__aexit__(None, None, None)
+        await wait_until(lambda: app.state.hub.slots_in_use == MAX_STREAMS_PER_CLIENT - 1)
+        async with open_stream(app, auth) as again:
+            assert again.status == 200
+    finally:
+        for c in clients:
+            await c.__aexit__(None, None, None)
+
+
+# ---- the budget endpoint reads one snapshot
+
+
+async def test_budgets_current_does_not_see_commits_made_between_its_reads(
+    client, migrator, seeded_cycle, monkeypatch
+):
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from tars.readapi import app as app_module
+    from tests.ledger.helpers import set_effective_spend
+
+    real = app_module.cycle_spend_in
+
+    async def commit_then_read(session, start):
+        # a second connection commits settled spend after the endpoint's first reads
+        await set_effective_spend(migrator, Decimal("50"), datetime(2031, 3, 10, 12, tzinfo=UTC))
+        return await real(session, start)
+
+    monkeypatch.setattr(app_module, "cycle_spend_in", commit_then_read)
+    charging = (await client.get("/v1/budgets/current")).json()["charging"]
+    assert Decimal(charging["effective_spend_usd"]) == 0
+    assert Decimal(charging["spent_usd"]) == 0
+    # a fresh request sees it
+    monkeypatch.setattr(app_module, "cycle_spend_in", real)
+    fresh = (await client.get("/v1/budgets/current")).json()["charging"]
+    assert Decimal(fresh["effective_spend_usd"]) == 50

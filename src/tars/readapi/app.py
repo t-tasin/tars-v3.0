@@ -7,9 +7,11 @@ client token.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import re
+import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
@@ -21,8 +23,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Receive, Scope, Send
 
 from tars.core.db import Database
 from tars.core.logging import get_logger
@@ -33,10 +35,14 @@ from tars.readapi.encode import json_response
 from tars.readapi.metrics import NoDayColumn, UnknownMetric, read_metric
 from tars.readapi.stream import (
     LISTENER_RETRY_S,
+    MAX_STREAM_LIFETIME_S,
     MAX_STREAMS,
+    MAX_STREAMS_PER_CLIENT,
     RETRY_AFTER_S,
     BusListener,
+    Slot,
     StreamHub,
+    TooManyStreams,
     event_stream,
     tail_seq,
 )
@@ -77,6 +83,26 @@ async def read_snapshot(db: Database) -> AsyncIterator[AsyncSession]:
         yield session
 
 
+class GuardedStream(StreamingResponse):
+    """A streaming response that gives its stream slot back however it ends: finished,
+    cancelled before the body started, or cancelled while sending. It also closes the body
+    iterator, so the stream's own cleanup does not wait for garbage collection."""
+
+    def __init__(self, content: AsyncIterator[str], slot: Slot, **kwargs: object) -> None:
+        super().__init__(content, **kwargs)  # type: ignore[arg-type]
+        self._slot = slot
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._slot.release()
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                with contextlib.suppress(Exception):
+                    await close()
+
+
 _STATUS_CODES = {401: "unauthorized", 404: "not_found", 405: "method_not_allowed"}
 _GENERIC = {"Not Found", "Method Not Allowed", "Unauthorized"}
 
@@ -107,16 +133,30 @@ def create_app(
     catchup_s: float = 5.0,
     page_size: int = 500,
     max_streams: int = MAX_STREAMS,
+    max_streams_per_client: int = MAX_STREAMS_PER_CLIENT,
+    max_stream_s: float = MAX_STREAM_LIFETIME_S,
+    stream_clock: Callable[[], float] = time.monotonic,
     listener_retry_s: float = LISTENER_RETRY_S,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> FastAPI:
     """`client_tokens` maps a client name to the SHA-256 (hex) of its bearer token, never the
     token itself. `bus_listener` yields one item per live wake-up (the items are ignored)."""
-    app = FastAPI(title="TARS read API", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(
+        title="TARS read API",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
+    )
     app.state.db = db
     app.state.client_tokens = dict(client_tokens)
     app.state.heartbeat_s = heartbeat_s
-    hub = StreamHub(bus_listener, max_streams=max_streams, retry_s=listener_retry_s)
+    hub = StreamHub(
+        bus_listener,
+        max_streams=max_streams,
+        max_per_client=max_streams_per_client,
+        retry_s=listener_retry_s,
+    )
     app.state.hub = hub
 
     # Error bodies are fixed codes and parameter names. They never repeat what the client sent.
@@ -332,23 +372,32 @@ def create_app(
         return json_response({"name": name, "items": rows})
 
     @router.get("/stream")
-    async def stream(request: Request, run_id: UUID | None = None) -> StreamingResponse:
+    async def stream(
+        request: Request,
+        client: str = Depends(authenticate),  # noqa: B008
+        run_id: UUID | None = None,
+    ) -> StreamingResponse:
         raw = request.headers.get("last-event-id")
         after: int | None = None
         if raw is not None:
             if not _LAST_EVENT_ID.fullmatch(raw.strip()):
                 raise HTTPException(400, "invalid_last_event_id")
             after = int(raw)
-        slot = hub.reserve()
-        if slot is None:
-            raise HTTPException(503, "too_many_streams", {"Retry-After": str(RETRY_AFTER_S)})
+        try:
+            slot = hub.reserve(client)
+        except TooManyStreams as full:
+            if full.per_client:
+                raise HTTPException(429, "too_many_streams_for_client") from None
+            raise HTTPException(
+                503, "too_many_streams", {"Retry-After": str(RETRY_AFTER_S)}
+            ) from None
         try:
             if after is not None and after > await tail_seq(db):
                 raise HTTPException(409, "last_event_id_ahead_of_log")
         except BaseException:
             slot.release()
             raise
-        return StreamingResponse(
+        return GuardedStream(
             event_stream(
                 db,
                 hub,
@@ -358,11 +407,18 @@ def create_app(
                 heartbeat_s=heartbeat_s,
                 catchup_s=catchup_s,
                 page_size=page_size,
+                max_stream_s=max_stream_s,
+                clock=stream_clock,
             ),
+            slot,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            background=BackgroundTask(slot.release),
         )
+
+    @router.get("/{rest:path}", include_in_schema=False)
+    async def not_found(rest: str) -> Response:
+        # Behind the token check: 401 without a token, a fixed 404 with one.
+        raise HTTPException(404, "Not Found")
 
     app.include_router(router)
     return app
