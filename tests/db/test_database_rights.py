@@ -22,6 +22,17 @@ async def test_service_roles_connect_but_cannot_create_temp_tables(role, db_as):
         await execute(db_as(role), "CREATE TEMP TABLE budget_config (credit_usd numeric)")
 
 
+@pytest.mark.parametrize("role", [*SERVICE_ROLES, "tars_phoenix"])
+async def test_no_service_role_can_create_tables_in_public(role, migrated_db):  # SEC-04
+    conn = await asyncpg.connect(migrated_db.admin_dsn)
+    try:
+        await conn.execute(f"SET ROLE {role}")
+        with pytest.raises(InsufficientPrivilege):
+            await conn.execute("CREATE TABLE public.x (id int)")
+    finally:
+        await conn.close()
+
+
 async def test_phoenix_cannot_connect_to_the_core_database(migrated_db):  # SEC-04
     with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):
         await asyncpg.connect(migrated_db.role_dsn("tars_phoenix"))

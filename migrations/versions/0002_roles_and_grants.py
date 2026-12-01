@@ -148,15 +148,22 @@ DECLARE
 BEGIN
     IF p_action IS NULL
        OR NOT EXISTS (SELECT 1 FROM public.control_actions WHERE id = p_action) THEN
-        RAISE EXCEPTION 'cycle_confirm_refused' USING ERRCODE = 'P0001';
+        RAISE EXCEPTION 'cycle_confirm_refused: unknown control action' USING ERRCODE = 'P0001';
     END IF;
     PERFORM 1 FROM public.budget_cycles WHERE cycle_start = p_start AND NOT confirmed FOR UPDATE;
-    IF NOT FOUND OR p_end <= p_start OR (p_end AT TIME ZONE 'UTC')::time <> TIME '00:00' THEN
-        RAISE EXCEPTION 'cycle_confirm_refused' USING ERRCODE = 'P0001';
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'cycle_confirm_refused: no unconfirmed cycle at that start'
+            USING ERRCODE = 'P0001';
+    END IF;
+    IF p_end <= p_start THEN
+        RAISE EXCEPTION 'cycle_confirm_refused: end not after start' USING ERRCODE = 'P0001';
+    END IF;
+    IF (p_end AT TIME ZONE 'UTC')::time <> TIME '00:00' THEN
+        RAISE EXCEPTION 'cycle_confirm_refused: end not at midnight UTC' USING ERRCODE = 'P0001';
     END IF;
     SELECT * INTO cfg FROM public.budget_config ORDER BY applied_at DESC, version DESC LIMIT 1;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'cycle_confirm_refused' USING ERRCODE = 'P0001';
+        RAISE EXCEPTION 'cycle_confirm_refused: no budget config' USING ERRCODE = 'P0001';
     END IF;
 
     UPDATE public.budget_cycles
@@ -192,6 +199,8 @@ def upgrade() -> None:
             f"THEN CREATE ROLE {role} NOLOGIN; END IF; END $$"
         )
 
+    # PostgreSQL 15+ already withholds CREATE on public from PUBLIC; say so explicitly.
+    op.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
     op.execute(_on_current_database("REVOKE ALL ON DATABASE %I FROM PUBLIC"))
     op.execute(_on_current_database(f"GRANT CONNECT ON DATABASE %I TO {', '.join(CONNECT_ROLES)}"))
 
@@ -221,6 +230,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # CREATE on schema public stays revoked from PUBLIC: that is the PostgreSQL 17 default
+    # state before this migration, so there is nothing to restore.
     for signature in FUNCTIONS:
         op.execute(f"DROP FUNCTION IF EXISTS {signature}")
     for policy in ("pending_only", "readers_select", "control_all"):

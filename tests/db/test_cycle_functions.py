@@ -1,3 +1,4 @@
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -41,7 +42,7 @@ async def test_ensure_cycle_proposes_one_unconfirmed_cycle_after_the_end(db_as):
     rows = await _cycles(migrator)
     assert len(rows) == 2
     assert rows[1][:3] == (T1, dt("2031-05-05T00:00Z"), False)
-    assert (rows[1][3], rows[1][4]) == (100, 95)
+    assert (rows[1][3], rows[1][4]) == (Decimal(100), Decimal(95))
     assert await execute(migrator, "SELECT count(*) FROM budget_lines") == [(0,)]
 
 
@@ -82,21 +83,28 @@ async def test_confirm_cycle_sets_end_and_creates_lines(db_as):
 
 
 @pytest.mark.parametrize(
-    ("start", "end"),
+    ("start", "end", "reason"),
     [
-        (T1, dt("2031-05-09T12:00Z")),  # not midnight
-        (T1, dt("2031-04-04T00:00Z")),  # before the start
-        (dt("2031-09-09T00:00Z"), dt("2031-10-09T00:00Z")),  # no such proposal
-        (T0, dt("2031-05-09T00:00Z")),  # already confirmed
+        (T1, dt("2031-05-09T12:00Z"), "end not at midnight UTC"),
+        (T1, dt("2031-04-04T00:00Z"), "end not after start"),
+        (dt("2031-09-09T00:00Z"), dt("2031-10-09T00:00Z"), "no unconfirmed cycle"),  # no proposal
+        (T0, dt("2031-05-09T00:00Z"), "no unconfirmed cycle"),  # already confirmed
     ],
 )
-async def test_confirm_cycle_refuses_bad_requests(start, end, db_as):
-    migrator = db_as("tars_migrator")
+async def test_confirm_cycle_refuses_bad_requests(start, end, reason, db_as):
+    migrator, control = db_as("tars_migrator"), db_as("tars_control")
     await seed_budget_config(migrator)
     await seed_cycle(migrator, T0, T1)
     await call_fn(migrator, "tars_ensure_cycle_at", dt("2031-04-06T00:00Z"))
-    with pytest.raises(RaiseException, match="cycle_confirm_refused"):
-        await call_fn(db_as("tars_control"), "tars_confirm_cycle", start, end, uuid4())
+    action = uuid4()
+    await execute(
+        control,
+        "INSERT INTO control_actions(id,kind,subject,client,owner_identity,at,outcome)"
+        " VALUES (:a,'confirm_cycle_end','cycle','cli','cli:test',now(),'done')",
+        a=action,
+    )
+    with pytest.raises(RaiseException, match=f"cycle_confirm_refused: {reason}"):
+        await call_fn(control, "tars_confirm_cycle", start, end, action)
 
 
 async def test_confirm_cycle_requires_an_existing_control_action(db_as):
@@ -105,8 +113,7 @@ async def test_confirm_cycle_requires_an_existing_control_action(db_as):
     await seed_cycle(migrator, T0, T1)
     await call_fn(migrator, "tars_ensure_cycle_at", dt("2031-04-06T00:00Z"))
     new_end = dt("2031-05-09T00:00Z")
-    with pytest.raises(RaiseException, match="cycle_confirm_refused"):
-        await call_fn(control, "tars_confirm_cycle", T1, new_end, None)
-    with pytest.raises(RaiseException, match="cycle_confirm_refused"):
-        await call_fn(control, "tars_confirm_cycle", T1, new_end, uuid4())
+    for action in (None, uuid4()):
+        with pytest.raises(RaiseException, match="cycle_confirm_refused: unknown control action"):
+            await call_fn(control, "tars_confirm_cycle", T1, new_end, action)
     assert (await _cycles(migrator))[1][2] is False
