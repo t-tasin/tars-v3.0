@@ -128,6 +128,59 @@ async def test_a_failure_of_the_finishing_task_after_its_caller_left_is_retrieve
     gc.collect()
     await asyncio.sleep(0)
     assert unretrieved == []
-    entries = [e for e in log_entries if e.get("event") == "gateway.finish_failed"]
-    assert entries and entries[0]["error"] == "GatewayInternalError"
+    # logged once, where it happened and by its own type; not again when the task ends
+    errors = [e for e in log_entries if e.get("log_level") == "error"]
+    assert [(e["event"], e["error"]) for e in errors] == [
+        ("gateway.output_check_failed", "RuntimeError")
+    ]
+    assert "SECRET" not in repr(log_entries)
+
+
+async def test_a_cancellation_during_the_unbilled_release_does_not_skip_the_failure_row(
+    build_gateway, fake, gw_db, monkeypatch
+):
+    from tars.ledger.reservations import Ledger
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    real_release = Ledger.release
+
+    async def held(self, reservation_id):
+        entered.set()
+        await release.wait()
+        return await real_release(self, reservation_id)
+
+    monkeypatch.setattr(Ledger, "release", held)
+    gw = build_gateway()
+    fake.script = [ProviderError(retryable=True, not_billed=True)]
+    task = asyncio.create_task(gw.call(req(alias="fix-cheap")))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    await gw.aclose()
+    (row,) = await all_calls(gw_db)
+    assert row.status == "provider_error"
+    assert [r[1] for r in await reservations(gw_db)] == ["released"]
+
+
+async def test_a_failure_of_the_failure_record_task_is_retrieved_and_the_caller_keeps_its_error(
+    build_gateway, fake, gw_db, monkeypatch, log_entries
+):
+    async def broken(self, *args, **kwargs):
+        raise RuntimeError("SECRET-record")
+
+    monkeypatch.setattr("tars.gateway.recording.Recorder.record", broken)
+    unretrieved = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: unretrieved.append(ctx))
+    gw = build_gateway()
+    fake.script = [ProviderError(retryable=True, not_billed=True)]
+    with pytest.raises(ProviderError):  # the typed error, not the recording failure
+        await gw.call(req(alias="fix-cheap"))
+    await gw.aclose()
+    gc.collect()
+    await asyncio.sleep(0)
+    assert unretrieved == []
+    entries = [e for e in log_entries if e.get("event") == "gateway.task_failed"]
+    assert [e["error"] for e in entries] == ["RuntimeError"]
     assert "SECRET" not in repr(log_entries)

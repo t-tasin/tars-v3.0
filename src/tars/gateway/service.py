@@ -23,6 +23,7 @@ and settled like any other paid call.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -382,10 +383,14 @@ class Gateway:
 
     @staticmethod
     def _log_failure(task: asyncio.Task[Any]) -> None:
-        """Retrieve the outcome of a task whose caller may have gone, and log a failure by
-        type: nothing is left unretrieved."""
-        if not task.cancelled() and (exc := task.exception()) is not None:
-            log.error("gateway.finish_failed", error=describe_error(exc))
+        """Retrieve the outcome of a task whose caller may have gone, so nothing is left
+        unretrieved. A typed gateway error was logged where it arose; anything else is
+        unexpected and is logged here, by type."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None and not isinstance(exc, gerr.GatewayError):
+            log.error("gateway.task_failed", error=describe_error(exc))
 
     async def _finish(
         self,
@@ -449,16 +454,18 @@ class Gateway:
             error, status = gerr.ProviderError(retryable=False), "usage_invalid"
         else:
             error = gerr.ProviderError(retryable=False)
-        if reservation is not None:
-            if released:
-                await self._ledger.release_shielded(reservation)
-            else:
-                # billing unknown: the money stays reserved and counted until it is settled
-                status = status if status != "provider_error" else "provider_uncertain"
-                log.warning("gateway.reservation_left_open", reservation=str(reservation.id))
-        # recording the failure is tracked and shielded like the rest: a cancellation does not
-        # lose the row
-        await asyncio.shield(self._tasks.spawn(self._record_failure(c, status, reservation)))
+        if reservation is not None and not released:
+            # billing unknown: the money stays reserved and counted until it is settled
+            status = status if status != "provider_error" else "provider_uncertain"
+            log.warning("gateway.reservation_left_open", reservation=str(reservation.id))
+        # The failure row is written by a tracked task started before anything else is
+        # awaited, so a cancellation (during the release or after) cannot lose it.
+        record = self._tasks.spawn(self._record_failure(c, status, reservation))
+        record.add_done_callback(self._log_failure)
+        if reservation is not None and released:
+            await self._ledger.release_shielded(reservation)
+        with contextlib.suppress(Exception):  # retrieved and logged by `_log_failure`
+            await asyncio.shield(record)
         return error
 
     async def _record_failure(
