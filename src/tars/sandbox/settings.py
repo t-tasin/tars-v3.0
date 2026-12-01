@@ -3,8 +3,13 @@
 Every value ends up on a `docker run` command line, so each is checked when the object is
 built: a value that could weaken the container (a host network, a zero limit that means
 "unlimited", an extra mount option, an image name that parses as a flag) is refused there.
+
+Building is not enough, because `model_copy(update=...)` and `model_construct` skip the checks.
+Code that turns settings into an argument list therefore calls `checked()` first, which
+validates the values again and returns a fresh, validated object.
 """
 
+import ipaddress
 import re
 from typing import Self
 
@@ -22,6 +27,13 @@ SIZE_RE = re.compile(r"^([1-9][0-9]{0,9})([bkmg])$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 LABEL_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,62}=[A-Za-z0-9_.-]{0,63}$")
+# Labels the runner puts on what it creates; the caller may not set these keys.
+RESERVED_LABEL_KEY = "tars.sandbox"
+# A pool must sit inside one of these (RFC 1918), which leaves out unspecified, loopback,
+# link-local, multicast, the tailnet range 100.64.0.0/10 and every public range.
+POOL_BLOCKS = tuple(
+    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 SUBNET_POOL_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.0\.0/16$")
 # name[:tag] or name@sha256:<digest>, with an optional registry (host[:port]) and path.
 IMAGE_RE = re.compile(
@@ -69,6 +81,11 @@ class SandboxSettings(BaseModel):
     labels: tuple[str, ...] = ()
     # Only tests set this: an image without a digest can change under the same name.
     allow_unpinned_image: bool = False
+
+    def checked(self) -> Self:
+        """A validated copy built from this object's values; raises `ValidationError` (a
+        `ValueError`) if any value, however it got there, would not pass construction."""
+        return type(self).model_validate(self.model_dump())
 
     @field_validator("cpus")
     @classmethod
@@ -139,6 +156,11 @@ class SandboxSettings(BaseModel):
         m = SUBNET_POOL_RE.match(v)
         if not m or int(m.group(1)) > 255 or int(m.group(2)) > 255:
             raise ValueError("the subnet pool is a /16 such as 10.89.0.0/16")
+        net = ipaddress.ip_network(v)
+        if not any(net.subnet_of(block) for block in POOL_BLOCKS):  # type: ignore[arg-type]
+            raise ValueError(
+                "the subnet pool must be a private range (10/8, 172.16/12, 192.168/16)"
+            )
         return v
 
     @field_validator("docker_bin")
@@ -154,6 +176,9 @@ class SandboxSettings(BaseModel):
         for label in v:
             if not LABEL_RE.match(label):
                 raise ValueError("a label is key=value with plain characters")
+            key = label.split("=", 1)[0]
+            if key == RESERVED_LABEL_KEY or key.startswith(RESERVED_LABEL_KEY + "."):
+                raise ValueError(f"label keys under {RESERVED_LABEL_KEY} are reserved")
         return v
 
     @model_validator(mode="after")

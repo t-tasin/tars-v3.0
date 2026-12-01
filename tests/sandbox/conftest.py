@@ -35,7 +35,18 @@ case "$sub" in
     exit "$(cat "$state/fake_exit" 2>/dev/null || echo 0)"
     ;;
   kill)
+    if [ -f "$state/fake_ignore_kill" ]; then exit 0; fi
     if [ -f "$state/hanging" ]; then kill "$(cat "$state/hanging")"; fi
+    exit 0
+    ;;
+  rm)
+    if [ -f "$state/fake_rm_fail" ]; then echo "Error: cannot remove"; exit 1; fi
+    if [ -f "$state/fake_rm_missing" ]; then echo "Error: No such container: x"; exit 1; fi
+    exit 0
+    ;;
+  ps) cat "$state/list_ps" 2>/dev/null; exit 0 ;;
+  network|volume)
+    if [ "$2" = ls ]; then cat "$state/list_$sub" 2>/dev/null; fi
     exit 0
     ;;
   *) exit 0 ;;
@@ -67,6 +78,21 @@ class FakeDocker:
     def sandbox_runs(self, script: str) -> None:
         """Shell run inside the work directory while the 'container' is running."""
         (self.dir / "fake_sh").write_text(script)
+
+    def listing(self, kind: str, text: str) -> None:
+        """What `docker ps -a` (kind "ps"), `network ls` ("network") or `volume ls` ("volume")
+        prints."""
+        (self.dir / f"list_{kind}").write_text(text)
+
+    def removals_fail(self) -> None:
+        (self.dir / "fake_rm_fail").write_text("")
+
+    def removals_find_nothing(self) -> None:
+        (self.dir / "fake_rm_missing").write_text("")
+
+    def ignore_kill(self) -> None:
+        """`docker kill` succeeds but the container client keeps running."""
+        (self.dir / "fake_ignore_kill").write_text("")
 
     def hang(self) -> None:
         (self.dir / "fake_hang").write_text("")

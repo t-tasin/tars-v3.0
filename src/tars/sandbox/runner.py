@@ -57,12 +57,18 @@ FORWARDER_CPUS = "0.5"
 FORWARDER_USER = "65534:65534"
 SUBNET_ATTEMPTS = 8
 READY_POLLS = 40
+# How long to wait for the container client to exit after the container was killed.
+KILL_WAIT_S = 30
+# The most output read from a `docker ... ls`; a listing that is longer is not acted on.
+MAX_LISTING_BYTES = 4 * 1024 * 1024
 
 LABEL_KIND = "tars.sandbox"
 LABEL_CREATED = "tars.sandbox.created"
 ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 TOKEN_RE = re.compile(r"^tars_rt_[A-Za-z0-9_-]{1,128}$")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
+ID_RE = re.compile(r"[0-9a-f]{6,64}")
+VOLUME_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")
 GIT_CONFIG_FLAGS = [
     "-c", "core.hooksPath=/dev/null",
     "-c", "core.fsmonitor=false",
@@ -117,6 +123,7 @@ def docker_run_args(s: SandboxSettings, *, name: str, work_dir: Path, run_token:
     The container has no capabilities, no privilege escalation, a read-only root, one writable
     work directory, bounded CPU, memory, processes and open files, no IPv6, and a route only to
     the internal network that holds this attempt's egress forwarder."""
+    s = s.checked()
     if not NAME_RE.match(name):
         raise ValueError("the container name is not a plain name")
     if not TOKEN_RE.match(run_token):
@@ -181,6 +188,7 @@ def docker_forwarder_args(s: SandboxSettings, *, name: str) -> list[str]:
     TCP port to the gateway and nothing else, with bounded connections, processes, memory and
     files, a read-only root, no capabilities and a non-root user. It starts on the upstream
     network; the runner then connects it to the attempt's internal network as `egress`."""
+    s = s.checked()
     if not NAME_RE.match(name):
         raise ValueError("the container name is not a plain name")
     created = int(time.time())
@@ -211,6 +219,7 @@ def docker_network_args(s: SandboxSettings, *, name: str, subnet: str, ip_range:
     """An internal bridge network with no route out, no IPv6, and no address on the host side:
     the subnet's first address (the bridge's usual gateway) is left unassigned, so nothing on
     the host answers inside it."""
+    s = s.checked()
     return [
         "network", "create",
         "--driver", "bridge",
@@ -239,7 +248,11 @@ async def _drain(stream: asyncio.StreamReader, sink: bytearray) -> None:
             sink += chunk[:room]
 
 
-async def _docker(s: SandboxSettings, *args: str, limit_s: float = 60) -> tuple[int, str]:
+async def _docker_raw(
+    s: SandboxSettings, *args: str, limit_s: float = 60, cap: int = 4096
+) -> tuple[int, bytes, bool]:
+    """Run the docker client; returns its exit code, at most `cap` bytes of output, and whether
+    there was more output than that (the rest is read and dropped). 124 means it timed out."""
     proc = await asyncio.create_subprocess_exec(
         s.docker_bin,
         *args,
@@ -247,14 +260,43 @@ async def _docker(s: SandboxSettings, *args: str, limit_s: float = 60) -> tuple[
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
     )
+    assert proc.stdout is not None
+    out = bytearray()
+    truncated = False
+
+    async def read() -> None:
+        nonlocal truncated
+        while chunk := await proc.stdout.read(65536):  # type: ignore[union-attr]
+            room = cap - len(out)
+            if len(chunk) > room:
+                truncated = True
+            if room > 0:
+                out.extend(chunk[:room])
+        await proc.wait()
+
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), limit_s)
+        await asyncio.wait_for(read(), limit_s)
     except TimeoutError:
         with suppress(ProcessLookupError):
             proc.kill()
         await proc.wait()
-        return 124, "docker call timed out"
-    return int(proc.returncode or 0), out[:4096].decode(errors="replace")
+        return 124, b"docker call timed out", False
+    return int(proc.returncode or 0), bytes(out), truncated
+
+
+async def _docker(s: SandboxSettings, *args: str, limit_s: float = 60) -> tuple[int, str]:
+    code, out, _ = await _docker_raw(s, *args, limit_s=limit_s)
+    return code, out.decode(errors="replace")
+
+
+async def _remove(s: SandboxSettings, what: str, *args: str) -> str | None:
+    """Remove one thing with the docker client. None when it is gone afterwards (removed, or
+    it never existed); otherwise a description of the failure."""
+    code, out = await _docker(s, *args)
+    gone = ("no such", "not found")
+    if code == 0 or any(g in out.lower() for g in gone):
+        return None
+    return f"{what} (exit {code})"
 
 
 @functools.lru_cache(maxsize=1)
@@ -402,6 +444,7 @@ async def run_attempt(
     are not consulted. The hash is the SHA-256 of the patch bytes (utf-8 with surrogate escapes,
     so bytes that are not valid text survive the round trip).
     """
+    s = s.checked()
     check_git_version()
     repo_dir = _checked_work_dir(repo_dir)
     state = Path(tempfile.mkdtemp(prefix="tars-sandbox-"))
@@ -409,7 +452,9 @@ async def run_attempt(
         git = _HostGit(state)
         await git.prepare()
         ignore = IgnoreRules()
-        before, _ = await asyncio.to_thread(snapshot, repo_dir, git.objects, ignore, learn=True)
+        before, before_skipped = await asyncio.to_thread(
+            snapshot, repo_dir, git.objects, ignore, learn=True
+        )
         timed_out, exit_code, logs = await _run_container(s, repo_dir, run_token, command)
         after, skipped = await asyncio.to_thread(
             snapshot, repo_dir, git.objects, ignore, learn=False
@@ -425,8 +470,20 @@ async def run_attempt(
         logs=logs,
         exit_code=exit_code,
         timed_out=timed_out,
-        skipped=tuple(skipped),
+        skipped=tuple(_merge_skips(before_skipped, skipped)),
     )
+
+
+def _merge_skips(before: list[SkippedPath], after: list[SkippedPath]) -> list[SkippedPath]:
+    """Everything left out, from both snapshots: what the attempt left behind, then what was
+    already unreadable or special before it started and is not reported again afterwards."""
+    seen = {(p.path, p.reason) for p in after}
+    earlier = [
+        SkippedPath(p.path, f"{p.reason} (before the attempt)")
+        for p in before
+        if (p.path, p.reason) not in seen
+    ]
+    return [*after, *earlier]
 
 
 async def _run_container(
@@ -467,7 +524,12 @@ async def _run_container(
             except TimeoutError:
                 timed_out = True
                 await _docker(s, "kill", name)
-                await asyncio.wait_for(proc.wait(), timeout=30)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=KILL_WAIT_S)
+                except TimeoutError as e:
+                    raise SandboxEnvironmentError(
+                        "the container client did not exit after the container was killed"
+                    ) from e
             await reader
         finally:
             reader.cancel()
@@ -478,9 +540,19 @@ async def _run_container(
             with suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
-        await _docker(s, "rm", "-f", name)
-        await _docker(s, "rm", "-f", forwarder)
-        await _docker(s, "network", "rm", network)
+        # All three removals are tried. A container that may still be running must not have
+        # its work directory read as a finished result, so a failure is an error.
+        failed = [
+            f
+            for f in (
+                await _remove(s, f"container {name}", "rm", "-f", name),
+                await _remove(s, f"forwarder {forwarder}", "rm", "-f", forwarder),
+                await _remove(s, f"network {network}", "network", "rm", network),
+            )
+            if f
+        ]
+        if failed:
+            raise SandboxEnvironmentError("could not be removed: " + "; ".join(failed))
 
 
 async def reap_orphans(
@@ -489,30 +561,37 @@ async def reap_orphans(
     """Remove containers, networks and volumes the runner labelled and abandoned.
 
     Only things that carry the runner's creation label AND every label in `s.labels` are
-    considered, so nothing else is touched. Returns the ids removed."""
+    considered, so nothing else is touched. Returns the ids (volumes: names) removed.
+
+    A listing is read in full or not at all: if the output is longer than MAX_LISTING_BYTES the
+    last line may be cut inside its timestamp, so nothing is removed for that kind and
+    `SandboxEnvironmentError` says so (what earlier kinds already removed is in the message)."""
+    s = s.checked()
     cutoff = (time.time() if now is None else now) - older_than.total_seconds()
     removed: list[str] = []
-    label_filters = [f"label={LABEL_CREATED}", *(f"label={label}" for label in s.labels)]
-    fmt = '{{.ID}}\t{{.Label "' + LABEL_CREATED + '"}}'
+    filters: list[str] = []
+    for f in (f"label={LABEL_CREATED}", *(f"label={label}" for label in s.labels)):
+        filters += ["--filter", f]
+    label = f'{{{{.Label "{LABEL_CREATED}"}}}}'
     kinds = (
-        (["ps", "-a"], ["rm", "-f"]),
-        (["network", "ls"], ["network", "rm"]),
-        (["volume", "ls"], ["volume", "rm"]),
+        (["ps", "-a"], ["rm", "-f"], "{{.ID}}", ID_RE),
+        (["network", "ls"], ["network", "rm"], "{{.ID}}", ID_RE),
+        (["volume", "ls"], ["volume", "rm"], "{{.Name}}", VOLUME_NAME_RE),
     )
-    for listing, removal in kinds:
-        filters: list[str] = []
-        for f in label_filters:
-            filters += ["--filter", f]
-        code, out = await _docker(s, *listing, *filters, "--format", fmt)
+    for listing, removal, field, ident_re in kinds:
+        code, raw, truncated = await _docker_raw(
+            s, *listing, *filters, "--format", f"{field}\t{label}", cap=MAX_LISTING_BYTES
+        )
         if code != 0:
             continue
-        for line in out.splitlines():
+        if truncated:
+            raise SandboxEnvironmentError(
+                f"the {listing[0]} listing is too long to read in full; nothing was removed "
+                f"from it (already removed: {', '.join(removed) or 'none'})"
+            )
+        for line in raw.decode(errors="replace").splitlines():
             ident, _, created = line.partition("\t")
-            if (
-                created.isdigit()
-                and int(created) < cutoff
-                and re.fullmatch(r"[0-9a-f]{6,64}", ident)
-            ):
+            if created.isdigit() and int(created) < cutoff and ident_re.fullmatch(ident):
                 code, _ = await _docker(s, *removal, ident)
                 if code == 0:
                     removed.append(ident)
