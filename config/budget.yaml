@@ -17,4 +17,5 @@ purpose_lines:
   "sandbox.passthrough": autopilot_live
 agent_caps:
   autopilot: {per_run_usd: 2, per_day_usd: null}
+  sandbox: {per_run_usd: 2, per_day_usd: null}
 orphan_ttl_minutes: 15

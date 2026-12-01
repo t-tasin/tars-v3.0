@@ -20,6 +20,14 @@ class InvalidAmount(LedgerError, ValueError):
     reserved), or does not fit the database's NUMERIC(14,6) column."""
 
 
+class RunIdRequired(LedgerError):
+    """The purpose's agent has a per-run cap, so every reservation must name its run."""
+
+    def __init__(self, purpose: str) -> None:
+        super().__init__(f"purpose {purpose} is run-capped and needs a run id")
+        self.purpose = purpose
+
+
 class BudgetExhausted(LedgerError):
     """A line, run or day limit would be exceeded by the reservation."""
 

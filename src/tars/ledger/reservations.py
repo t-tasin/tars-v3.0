@@ -48,6 +48,7 @@ from tars.ledger.errors import (
     LedgerError,
     NoCurrentCycle,
     ReservationNotOpen,
+    RunIdRequired,
 )
 from tars.ledger.spend import cycle_spend_in
 
@@ -196,6 +197,10 @@ class Ledger:
         line = self._budget.line_for_purpose(purpose)
         agent = agent_of(purpose)
         caps = self._budget.agent_caps.get(agent)
+        if run_cap_usd is not None:
+            _money(run_cap_usd, what="run cap", allow_zero=False)
+        if run_id is None and caps is not None and caps.per_run_usd is not None:
+            raise RunIdRequired(purpose)
         now = self._clock().astimezone(UTC)
 
         separate_cycle_call = self._cycle_sql == "test_clock"
@@ -296,16 +301,30 @@ class Ledger:
             "coalesce(sum(CASE state WHEN 'settled' THEN settled_usd WHEN 'released' THEN 0"
             " ELSE reserved_usd END), 0)"
         )
-        run_caps = [c for c in (run_cap_usd, caps.per_run_usd if caps else None) if c is not None]
-        if run_id is not None and run_caps:
-            cap = min(run_caps)
-            row = await s.execute(
-                text(f"SELECT {used} FROM budget_reservations WHERE run_id = :r"), {"r": run_id}
-            )
-            with localcontext(EXACT_CONTEXT):
-                available = cap - Decimal(row.scalar_one())
-                if amount > available:
-                    return BudgetExhausted("run", str(run_id), amount, max(available, Decimal(0)))
+        if run_id is not None:
+            row = (
+                await s.execute(
+                    text(
+                        f"SELECT {used}, coalesce(array_agg(DISTINCT agent), '{{}}')"
+                        " FROM budget_reservations WHERE run_id = :r"
+                    ),
+                    {"r": run_id},
+                )
+            ).one()
+            # the tightest per-run cap among this purpose's agent, every agent already
+            # working under this run, and the caller's own cap (which can only lower it)
+            run_caps = [run_cap_usd] if run_cap_usd is not None else []
+            for name in {agent, *(a for a in row[1] if a is not None)}:
+                agent_caps = self._budget.agent_caps.get(name)
+                if agent_caps is not None and agent_caps.per_run_usd is not None:
+                    run_caps.append(agent_caps.per_run_usd)
+            if run_caps:
+                with localcontext(EXACT_CONTEXT):
+                    available = min(run_caps) - Decimal(row[0])
+                    if amount > available:
+                        return BudgetExhausted(
+                            "run", str(run_id), amount, max(available, Decimal(0))
+                        )
         if caps is not None and caps.per_day_usd is not None:
             day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
             row = await s.execute(

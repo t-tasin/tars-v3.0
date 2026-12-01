@@ -32,8 +32,10 @@ purpose_lines:
   "core.": experiments
   "autopilot.": autopilot
   "triage.": agents
+  "sandbox.passthrough": autopilot
 agent_caps:
   autopilot: {per_run_usd: 2.00, per_day_usd: 5.00}
+  sandbox: {per_run_usd: 2.00}
   triage: {per_day_usd: 1.00}
 orphan_ttl_minutes: 15
 """

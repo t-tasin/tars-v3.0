@@ -166,7 +166,7 @@ async def test_mixed_operations_do_not_deadlock_and_the_books_balance(
     rng = random.Random(7)
     purposes = [SMOKE, "autopilot.fix", "triage.sort"]
     open_ones = [
-        await ledger.reserve(purpose=rng.choice(purposes), run_id=None, amount_usd=D("0.05"))
+        await ledger.reserve(purpose=rng.choice(purposes), run_id=uuid4(), amount_usd=D("0.05"))
         for _ in range(30)
     ]
     ops = []
@@ -178,11 +178,46 @@ async def test_mixed_operations_do_not_deadlock_and_the_books_balance(
             ops.append(ledgers[i % 10].release(r.id))
         ops.append(
             ledgers[(i + 3) % 10].reserve(
-                purpose=rng.choice(purposes), run_id=None, amount_usd=D("0.05")
+                purpose=rng.choice(purposes), run_id=uuid4(), amount_usd=D("0.05")
             )
         )
     ops += [ledgers[i].sweep_orphans() for i in range(3)]
     rng.shuffle(ops)
     results = await run_all(ops)
     assert unexpected(results, (BudgetExhausted, HardStopReached, ReservationNotOpen)) == []
+    await assert_books_balance(migrator)
+
+
+async def test_mixed_purposes_of_one_run_never_exceed_the_run_cap(ledgers, migrator):  # COST-06
+    run = uuid4()
+    purposes = ["autopilot.fix", "sandbox.passthrough", SMOKE]
+    results = await run_all(
+        ledgers[i % 10].reserve(purpose=purposes[i % 3], run_id=run, amount_usd=D("0.30"))
+        for i in range(30)
+    )
+    assert len(winners(results)) == 6  # the run's cap is 2.00
+    assert unexpected(results, BudgetExhausted) == []
+    total = await execute(
+        migrator, "SELECT sum(reserved_usd) FROM budget_reservations WHERE run_id = :r", r=run
+    )
+    assert total == [(D("1.80"),)]
+    await assert_books_balance(migrator)
+
+
+async def test_cross_line_reservations_never_cross_the_hard_stop(
+    ledgers, migrator, clock
+):  # COST-10
+    # three purposes on three different lines: only the cycle row serialises them
+    await set_effective_spend(migrator, D("96"), clock())
+    purposes = [SMOKE, "autopilot.fix", "triage.sort"]
+    results = await run_all(
+        ledgers[i % 10].reserve(
+            purpose=purposes[i % 3], run_id=uuid4() if i % 3 == 1 else None, amount_usd=D("0.30")
+        )
+        for i in range(30)
+    )
+    assert len(winners(results)) == 3
+    assert unexpected(results, (HardStopReached, BudgetExhausted)) == []
+    cycle = await cycle_row(migrator, FIRST_START)
+    assert D("96") + cycle[3] <= D("97")
     await assert_books_balance(migrator)

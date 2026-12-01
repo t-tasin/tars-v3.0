@@ -11,6 +11,7 @@ from tars.ledger.errors import (
     InvalidAmount,
     NoCurrentCycle,
     ReservationNotOpen,
+    RunIdRequired,
 )
 from tars.ledger.reservations import Ledger, Reservation
 from tars.ledger.spend import cycle_spend
@@ -367,7 +368,9 @@ async def test_gateway_role_cannot_change_caps(db_as, ledger):
 async def test_server_clock_mode_runs_entirely_as_the_gateway_role(
     db_as, migrator, redis, budget, tmp_path
 ):
-    """No injected cycle clock: the gateway role itself calls tars_ensure_cycle()."""
+    """No injected cycle clock: the gateway role itself calls tars_ensure_cycle().
+
+    Real dates here on purpose: the database's own clock cannot be set by a test."""
     from datetime import UTC, datetime
 
     from tars.core.bus import EventBus
@@ -388,3 +391,68 @@ async def test_server_clock_mode_runs_entirely_as_the_gateway_role(
     await live.settle(r.id, D("1"))
     assert r.cycle_start == today - timedelta(days=3)
     assert (await cycle_row(migrator, r.cycle_start))[4] == D(1)
+
+
+async def test_run_capped_agent_must_name_its_run(ledger, migrator):  # COST-06
+    for purpose in ("autopilot.fix", "sandbox.passthrough"):
+        with pytest.raises(RunIdRequired) as e:
+            await ledger.reserve(purpose=purpose, run_id=None, amount_usd=D("0.01"))
+        assert e.value.purpose == purpose
+    assert await count(migrator, "budget_reservations") == 0
+    assert (await cycle_row(migrator, FIRST_START))[3] == D(0)
+
+
+async def test_run_cap_counts_every_purpose_of_the_run(ledger):  # COST-06
+    run = uuid4()
+    await ledger.reserve(purpose="autopilot.fix", run_id=run, amount_usd=D("1.5"))
+    with pytest.raises(BudgetExhausted) as e:
+        await ledger.reserve(purpose="sandbox.passthrough", run_id=run, amount_usd=D("0.6"))
+    assert (e.value.scope, e.value.available_usd) == ("run", D("0.5"))
+    await ledger.reserve(purpose="sandbox.passthrough", run_id=run, amount_usd=D("0.5"))
+    with pytest.raises(BudgetExhausted):
+        await ledger.reserve(purpose="autopilot.fix", run_id=run, amount_usd=D("0.01"))
+
+
+async def test_an_uncapped_purpose_inherits_the_cap_of_the_run(ledger):  # COST-06
+    run = uuid4()
+    await ledger.reserve(purpose="autopilot.fix", run_id=run, amount_usd=D("1.5"))
+    with pytest.raises(BudgetExhausted) as e:
+        await ledger.reserve(purpose=SMOKE, run_id=run, amount_usd=D("0.6"))  # core has no cap
+    assert e.value.scope == "run"
+    await ledger.reserve(purpose=SMOKE, run_id=run, amount_usd=D("0.5"))
+
+
+async def test_an_explicit_run_cap_lowers_but_never_raises_the_cap(ledger):  # COST-06
+    run = uuid4()
+    await ledger.reserve(purpose="sandbox.passthrough", run_id=run, amount_usd=D("1.99"))
+    with pytest.raises(BudgetExhausted):
+        await ledger.reserve(
+            purpose="sandbox.passthrough", run_id=run, amount_usd=D("0.02"), run_cap_usd=D("5")
+        )
+    lowered = uuid4()
+    await ledger.reserve(purpose=SMOKE, run_id=lowered, amount_usd=D("0.5"), run_cap_usd=D("0.6"))
+    with pytest.raises(BudgetExhausted):
+        await ledger.reserve(
+            purpose=SMOKE, run_id=lowered, amount_usd=D("0.2"), run_cap_usd=D("0.6")
+        )
+
+
+@pytest.mark.parametrize("cap", [D(0), D("-1"), D("NaN"), D("Infinity"), 2, "2", 2.0, True])
+async def test_invalid_run_caps_are_refused(ledger, migrator, cap):
+    with pytest.raises(InvalidAmount):
+        await ledger.reserve(purpose=SMOKE, run_id=uuid4(), amount_usd=D("1"), run_cap_usd=cap)
+    assert await count(migrator, "budget_reservations") == 0
+
+
+async def test_amounts_just_over_the_column_maximum_raise_the_typed_error(ledger, migrator):
+    for amount in (D("99999999.9999991"), D("100000000")):
+        with pytest.raises(InvalidAmount):
+            await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=amount)
+    r = await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("1"))
+    for actual in (D("99999999.9999991"), D("100000000")):
+        with pytest.raises(InvalidAmount):
+            await ledger.settle(r.id, actual)
+    assert (await reservation_row(migrator, r.id))[0] == "open"
+    # the largest representable amount is refused by the budget, not by the database
+    with pytest.raises(HardStopReached):
+        await ledger.reserve(purpose=SMOKE, run_id=None, amount_usd=D("99999999.999999"))

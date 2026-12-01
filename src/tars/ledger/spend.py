@@ -74,7 +74,8 @@ SELECT coalesce(sum(l_usd), 0), coalesce(sum(p_usd), 0), coalesce(sum(greatest(l
          WHERE r.state IN ('open', 'orphaned')
            AND (r.cycle_start = :start
                 OR ((r.created_at AT TIME ZONE 'UTC')::date >= c.first_day
-                    AND (c.end_day IS NULL OR (r.created_at AT TIME ZONE 'UTC')::date < c.end_day))))
+                    AND (c.end_day IS NULL
+                         OR (r.created_at AT TIME ZONE 'UTC')::date < c.end_day))))
   FROM d
 """
 )
