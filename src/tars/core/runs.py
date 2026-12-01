@@ -11,6 +11,7 @@ from sqlalchemy import func, select, update
 
 from tars.core.bus import EventBus
 from tars.core.db import Database
+from tars.core.errors import describe_error
 from tars.core.events import Event
 from tars.core.models import LlmCallRow, RunRow, RunStageRow
 
@@ -75,7 +76,7 @@ class RunRecorder:
         try:
             yield
         except BaseException as exc:
-            status, stop_reason = "failed", type(exc).__name__
+            status, stop_reason = "failed", describe_error(exc)
             raise
         finally:
             async with self._db.session() as session:

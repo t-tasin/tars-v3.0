@@ -54,12 +54,30 @@ class EventBus:
         return seq
 
     async def listen(self) -> AsyncIterator[tuple[int, Event]]:
-        """Yield `(seq, event)` for every event published while listening."""
+        """Yield `(seq, event)` for every message seen on the channel while listening.
+
+        What this yields is UNAUTHENTICATED: anyone with Redis access can publish to the
+        channel, so the content is only a hint and must never be acted on. Use it as a
+        wake-up signal and read the event from PostgreSQL (`events_after`). A malformed
+        message raises, ending the iteration.
+        """
+        async for message in self._messages():
+            envelope = json.loads(message)
+            yield envelope["seq"], Event.model_validate(envelope["event"])
+
+    async def wakeups(self) -> AsyncIterator[None]:
+        """Yield once per message on the channel, without reading the message.
+
+        This is the safe way to consume the channel: the content is ignored entirely, so a
+        malformed or forged message can do no more than cause an extra database read.
+        """
+        async for _ in self._messages():
+            yield None
+
+    async def _messages(self) -> AsyncIterator[bytes | str]:
         pubsub = self._redis.pubsub()
         async with pubsub:
             await pubsub.subscribe(CHANNEL)
             async for message in pubsub.listen():
-                if message["type"] != "message":
-                    continue
-                envelope = json.loads(message["data"])
-                yield envelope["seq"], Event.model_validate(envelope["event"])
+                if message["type"] == "message":
+                    yield message["data"]

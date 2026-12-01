@@ -3,9 +3,12 @@ import secrets
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from typing import Any
 
 import asyncpg
 import pytest
+import structlog
+import structlog.testing
 from alembic import command
 from alembic.config import Config
 from redis.asyncio import Redis
@@ -14,6 +17,7 @@ from testcontainers.community.redis import RedisContainer
 
 from tars.core.bus import EventBus
 from tars.core.db import Database, alembic_config_path
+from tars.core.logging import configure_logging
 from tests.db.helpers import ALL_ROLES, EXPECTED_TABLES
 
 DB_NAME = "tars"
@@ -202,3 +206,13 @@ def bus(redis: Redis, db: Database) -> EventBus:
 @pytest.fixture
 def bus_with_dead_redis(dead_redis: Redis, db: Database) -> EventBus:
     return EventBus(dead_redis, db)
+
+
+@pytest.fixture
+def log_entries() -> Iterator[list[dict[str, Any]]]:
+    """Every structured log event emitted during the test, as dictionaries."""
+    configure_logging()
+    capture = structlog.testing.LogCapture()
+    structlog.configure(processors=[capture])
+    yield capture.entries
+    configure_logging()

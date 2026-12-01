@@ -74,6 +74,8 @@ class JobRow(Base):
     host: Mapped[str | None] = mapped_column(Text)
     run_id: Mapped[UUID | None]
     budget_line: Mapped[str | None] = mapped_column(Text)
+    claimed_at: Mapped[datetime | None] = mapped_column(Ts)
+    attempts: Mapped[int] = mapped_column(Integer, server_default=ZERO)
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _created()
 

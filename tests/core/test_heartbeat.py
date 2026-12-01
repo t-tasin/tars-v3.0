@@ -21,7 +21,7 @@ async def test_run_heartbeat_publishes_ok_on_success(db, bus):
 
 
 async def test_run_heartbeat_publishes_failed_on_bad_status(db, bus):
-    executor = FakeExecutor(lambda job: _result(job, status="failed", output="", error="boom"))
+    executor = FakeExecutor(lambda job: _result(job, status="failed", output="", error_type="Boom"))
 
     await run_heartbeat(executor, bus)
 
@@ -49,4 +49,25 @@ async def test_run_heartbeat_publishes_failed_when_executor_cannot_run(db, bus):
 
     [(_, event)] = await events_after(db, after_seq=None)
     assert event.type == "system.heartbeat_failed"
-    assert event.payload["error"] == "FileNotFoundError"
+    assert event.payload["error_type"] == "FileNotFoundError"
+
+
+async def test_heartbeat_failure_leaks_neither_error_text_nor_output(db, bus, log_entries):
+    marker = "sk-test-MARKER"
+
+    def cannot_run(job: JobSpec) -> JobResult:
+        raise RuntimeError(marker)
+
+    await run_heartbeat(FakeExecutor(cannot_run), bus)
+    bad = FakeExecutor(lambda job: _result(job, status="failed", output=marker, error_type="Boom"))
+    await run_heartbeat(bad, bus)
+
+    payloads = [e.payload for _, e in await events_after(db, after_seq=None)]
+    assert len(payloads) == 2
+    assert marker not in str(payloads)
+    assert marker not in str(log_entries)
+    assert payloads[1] == {
+        "job_id": payloads[1]["job_id"],
+        "status": "failed",
+        "error_type": "Boom",
+    }

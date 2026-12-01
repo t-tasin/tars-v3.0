@@ -34,7 +34,8 @@ class JobResult(BaseModel):
     output: str
     tokens_used: int | None = None
     actual_usd: Decimal | None = None
-    error: str | None = None
+    # Class name of the failure (or a fixed word such as "abandoned"), never message text.
+    error_type: str | None = None
     artifacts_path: str | None = None
 
 

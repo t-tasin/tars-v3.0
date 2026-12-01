@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 from tars.core.bus import CHANNEL, EventBus
 from tars.core.events import Event
 from tars.core.events_query import events_after
+from tests.waiting import stop, wait_for_subscriber
 
 RUN = UUID(int=42)
 
@@ -65,10 +66,11 @@ async def test_listen_receives_published_event_with_its_sequence(redis, db):
             break
 
     task = asyncio.create_task(consume())
-    await asyncio.sleep(0.2)
+    try:
+        await wait_for_subscriber(redis)
+        event = Event(type="system.demo", source="tester", payload={"n": 2}, run_id=uuid4())
+        seq = await publisher.publish(event)
 
-    event = Event(type="system.demo", source="tester", payload={"n": 2}, run_id=uuid4())
-    seq = await publisher.publish(event)
-
-    assert await asyncio.wait_for(received, timeout=5.0) == (seq, event)
-    await task
+        assert await asyncio.wait_for(received, timeout=5.0) == (seq, event)
+    finally:
+        await stop(task)

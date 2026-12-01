@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -12,6 +13,8 @@ from tars.core.jobspec import JobResult, JobSpec
 from tars.core.models import JobRow
 from tars.core.queue import QUEUE_KEY, Worker, enqueue
 from tests.core.fakes import FakeExecutor
+from tests.db.helpers import execute
+from tests.waiting import stop, wait_until
 
 
 @pytest.fixture
@@ -36,7 +39,7 @@ async def _row(gateway, job_id: UUID) -> JobRow:
     return row
 
 
-async def test_enqueue_writes_the_job_row_then_pushes_the_spec(redis, gateway):
+async def test_enqueue_writes_the_job_row_then_pushes_only_its_id(redis, gateway):
     job = JobSpec(purpose="test.unit", prompt="hi", reserved_usd=Decimal("0.123456"))
 
     await enqueue(redis, gateway, job)
@@ -45,9 +48,7 @@ async def test_enqueue_writes_the_job_row_then_pushes_the_spec(redis, gateway):
     assert row.status == "queued"
     assert row.purpose == "test.unit"
     assert row.reserved_usd == Decimal("0.123456")
-    raw = await redis.lpop(QUEUE_KEY)
-    assert raw is not None
-    assert JobSpec.model_validate_json(raw) == job
+    assert await redis.lrange(QUEUE_KEY, 0, -1) == [str(job.id).encode()]
 
 
 async def test_enqueue_stores_run_id_and_budget_line(redis, gateway):
@@ -104,7 +105,7 @@ async def test_run_once_processes_one_job_succeeded(redis, worker_bus, gateway):
 async def test_run_once_processes_one_job_failed(redis, worker_bus, gateway):
     job = JobSpec(purpose="test.unit", prompt="hi")
     await enqueue(redis, gateway, job)
-    canned = JobResult(job_id=job.id, status="failed", output="", error="boom")
+    canned = JobResult(job_id=job.id, status="failed", output="", error_type="Boom")
     worker = make_worker(redis, worker_bus, gateway, FakeExecutor(canned))
 
     result = await worker.run_once(timeout=1.0)
@@ -127,7 +128,7 @@ async def test_run_once_marks_job_failed_when_executor_raises(redis, worker_bus,
     result = await worker.run_once(timeout=1.0)
 
     assert result.status == "failed"
-    assert "executor exploded" in result.error
+    assert result.error_type == "RuntimeError"
     assert (await _row(gateway, job.id)).status == "failed"
 
 
@@ -152,7 +153,7 @@ async def test_run_once_only_consumes_one_job(redis, worker_bus, gateway):
 async def test_a_job_entry_pushed_twice_is_processed_once(redis, worker_bus, gateway):
     job = JobSpec(purpose="test.unit", prompt="hi")
     await enqueue(redis, gateway, job)
-    await redis.rpush(QUEUE_KEY, job.model_dump_json())
+    await redis.rpush(QUEUE_KEY, str(job.id))
     executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
     worker = make_worker(redis, worker_bus, gateway, executor)
 
@@ -164,7 +165,7 @@ async def test_a_job_entry_pushed_twice_is_processed_once(redis, worker_bus, gat
 
 async def test_a_popped_entry_with_no_job_row_is_not_executed(redis, worker_bus, gateway):
     job = JobSpec(purpose="test.unit", prompt="hi")
-    await redis.rpush(QUEUE_KEY, job.model_dump_json())
+    await redis.rpush(QUEUE_KEY, str(job.id))
     executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
     worker = make_worker(redis, worker_bus, gateway, executor)
 
@@ -192,7 +193,7 @@ async def test_requeue_from_db_pushes_every_queued_row_and_only_those(redis, wor
 
     assert await worker.requeue_from_db(gateway) == 2
 
-    pushed = {JobSpec.model_validate_json(raw).id for raw in await redis.lrange(QUEUE_KEY, 0, -1)}
+    pushed = {UUID(raw.decode()) for raw in await redis.lrange(QUEUE_KEY, 0, -1)}
     assert pushed == {j.id for j in queued}
 
 
@@ -255,3 +256,290 @@ async def test_run_forever_survives_transient_redis_timeouts(
 
     assert calls >= 2
     assert (await _row(gateway, job.id)).status == "succeeded"
+
+
+# -- Redis is a wake-up signal: the persisted row is the only authority ----------------------
+
+
+async def test_a_forged_entry_with_a_queued_id_runs_the_persisted_content(
+    redis, worker_bus, gateway
+):
+    job = JobSpec(
+        purpose="real.purpose", prompt="real prompt", run_id=uuid4(), budget_line="agents"
+    )
+    await enqueue(redis, gateway, job)
+    forged = job.model_copy(update={"prompt": "forged", "purpose": "forged", "run_id": uuid4()})
+    await redis.lpush(QUEUE_KEY, forged.model_dump_json())
+    executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
+    seen: list[JobSpec] = []
+
+    async def finisher(spec: JobSpec, result: JobResult) -> None:
+        seen.append(spec)
+
+    worker = make_worker(redis, worker_bus, gateway, executor, on_result=finisher)
+
+    assert await worker.run_once(timeout=1.0) is None  # the forged entry is discarded
+    assert await worker.run_once(timeout=1.0) is not None
+
+    assert executor.calls == [job] == seen
+
+
+async def test_an_entry_that_is_not_a_uuid_is_discarded_and_the_next_job_runs(
+    redis, worker_bus, gateway, log_entries
+):
+    await redis.rpush(QUEUE_KEY, "not-a-uuid\xff")
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    worker = make_worker(
+        redis,
+        worker_bus,
+        gateway,
+        FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok")),
+    )
+
+    assert await worker.run_once(timeout=1.0) is None
+    result = await worker.run_once(timeout=1.0)
+
+    assert result is not None and result.job_id == job.id
+    assert any(e["event"] == "job.entry_discarded" for e in log_entries)
+
+
+async def test_an_unknown_id_is_discarded_and_the_next_job_runs(redis, worker_bus, gateway):
+    await redis.rpush(QUEUE_KEY, str(uuid4()))
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
+    worker = make_worker(redis, worker_bus, gateway, executor)
+
+    assert await worker.run_once(timeout=1.0) is None
+    assert (await worker.run_once(timeout=1.0)).job_id == job.id
+    assert len(executor.calls) == 1
+
+
+# -- Failures keep the error class only -------------------------------------------------------
+
+MARKER = "sk-test-MARKER"
+
+
+async def test_failure_text_reaches_no_row_event_or_log(redis, worker_bus, gateway, log_entries):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+
+    def explode(_job: JobSpec) -> JobResult:
+        raise RuntimeError(MARKER)
+
+    async def finisher(spec: JobSpec, result: JobResult) -> None:
+        raise ValueError(MARKER)
+
+    worker = make_worker(redis, worker_bus, gateway, FakeExecutor(explode), on_result=finisher)
+
+    await worker.run_once(timeout=1.0)
+
+    row = await _row(gateway, job.id)
+    assert row.status == "failed" and row.result == {
+        "error_type": "RuntimeError",
+        "tokens_used": None,
+        "artifacts_path": None,
+    }
+    events = await events_after(gateway, after_seq=None, run_id=job.run_id)
+    assert [e.type for _, e in events] == ["job.dispatched", "job.failed"]
+    assert events[-1][1].payload["error_type"] == "RuntimeError"
+    assert MARKER not in str(row.result) + str([e.payload for _, e in events])
+    assert MARKER not in str(log_entries)
+    assert any(e.get("error_type") == "ValueError" for e in log_entries)
+
+
+async def test_a_failed_result_keeps_no_output_and_events_never_carry_output(
+    redis, worker_bus, gateway
+):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    canned = JobResult(job_id=job.id, status="failed", output=MARKER, error_type="Boom")
+    await make_worker(redis, worker_bus, gateway, FakeExecutor(canned)).run_once(timeout=1.0)
+
+    row = await _row(gateway, job.id)
+    events = await events_after(gateway, after_seq=None, run_id=job.run_id)
+    assert row.result["error_type"] == "Boom" and "output" not in row.result
+    assert MARKER not in str([e.payload for _, e in events])
+
+
+async def test_a_successful_job_stores_its_output_but_events_carry_none(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    canned = JobResult(job_id=job.id, status="succeeded", output="the answer")
+    await make_worker(redis, worker_bus, gateway, FakeExecutor(canned)).run_once(timeout=1.0)
+
+    row = await _row(gateway, job.id)
+    events = await events_after(gateway, after_seq=None, run_id=job.run_id)
+    assert row.result["output"] == "the answer"
+    assert "the answer" not in str([e.payload for _, e in events])
+
+
+# -- Delivery: at least once, bounded ---------------------------------------------------------
+
+
+async def _age_claim(gateway, job_id: UUID, attempts: int) -> None:
+    await execute(
+        gateway,
+        "UPDATE jobs SET status='dispatched', claimed_at=now() - interval '1 hour',"
+        " attempts=:n WHERE id=:id",
+        n=attempts,
+        id=job_id,
+    )
+
+
+async def test_claim_records_the_time_and_the_attempt_count(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    canned = JobResult(job_id=job.id, status="succeeded", output="ok")
+    await make_worker(redis, worker_bus, gateway, FakeExecutor(canned)).run_once(timeout=1.0)
+
+    row = await _row(gateway, job.id)
+    assert row.attempts == 1 and row.claimed_at is not None
+
+
+async def test_a_job_left_dispatched_past_the_timeout_is_requeued_and_executed(
+    redis, worker_bus, gateway
+):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    await redis.flushall()
+    await _age_claim(gateway, job.id, attempts=1)
+    executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
+    worker = make_worker(redis, worker_bus, gateway, executor)
+
+    assert await worker.requeue_from_db(gateway) == 1
+    result = await worker.run_once(timeout=1.0)
+
+    assert result is not None and result.job_id == job.id
+    row = await _row(gateway, job.id)
+    assert row.status == "succeeded" and row.attempts == 2
+
+
+async def test_a_recently_claimed_job_is_not_requeued(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    await execute(
+        gateway,
+        "UPDATE jobs SET status='dispatched', claimed_at=now(), attempts=1 WHERE id=:id",
+        id=job.id,
+    )
+    worker = make_worker(redis, worker_bus, gateway, FakeExecutor(lambda j: None))
+    await redis.flushall()
+
+    assert await worker.requeue_from_db(gateway) == 0
+    assert (await _row(gateway, job.id)).status == "dispatched"
+
+
+async def test_a_job_at_the_attempt_limit_is_abandoned_with_an_event(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    await redis.flushall()
+    await _age_claim(gateway, job.id, attempts=3)
+    executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
+    worker = make_worker(redis, worker_bus, gateway, executor)
+
+    assert await worker.requeue_from_db(gateway) == 0
+
+    row = await _row(gateway, job.id)
+    assert row.status == "failed" and row.result["error_type"] == "abandoned"
+    assert await redis.llen(QUEUE_KEY) == 0
+    [(_, event)] = await events_after(gateway, after_seq=None, run_id=job.run_id)
+    assert event.type == "job.failed"
+    assert event.payload["error_type"] == "abandoned" and event.payload["job_id"] == str(job.id)
+
+
+async def test_the_visibility_timeout_and_attempt_limit_are_configurable(
+    redis, worker_bus, gateway
+):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    await redis.flushall()
+    await _age_claim(gateway, job.id, attempts=1)
+    worker = make_worker(
+        redis,
+        worker_bus,
+        gateway,
+        FakeExecutor(lambda j: None),
+        visibility_timeout=timedelta(hours=2),
+        max_attempts=1,
+    )
+
+    assert await worker.requeue_from_db(gateway) == 0
+    assert (await _row(gateway, job.id)).status == "dispatched"  # still inside the timeout
+
+
+async def test_a_persist_failure_leaves_the_row_dispatched(redis, worker_bus, gateway, monkeypatch):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
+    worker = make_worker(redis, worker_bus, gateway, executor)
+
+    async def broken(result: JobResult) -> None:
+        raise OSError("database went away")
+
+    monkeypatch.setattr(worker, "_persist_result", broken)
+
+    await worker.run_once(timeout=1.0)  # must not raise
+
+    assert len(executor.calls) == 1
+    assert (await _row(gateway, job.id)).status == "dispatched"
+    types = [e.type for _, e in await events_after(gateway, after_seq=None, run_id=job.run_id)]
+    assert "job.completed" not in types
+
+
+async def test_run_forever_survives_a_malformed_entry(redis, worker_bus, gateway):
+    await redis.rpush(QUEUE_KEY, b"\xff\xfe not a job")
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
+    worker = make_worker(redis, worker_bus, gateway, executor, retry_delay_s=0)
+    task = asyncio.create_task(worker.run_forever())
+    try:
+
+        async def done() -> bool:
+            return (await _row(gateway, job.id)).status == "succeeded"
+
+        await wait_until(done)
+    finally:
+        await stop(task)
+
+
+async def test_run_forever_survives_a_database_error_during_claim(
+    redis, worker_bus, gateway, monkeypatch
+):
+    first = JobSpec(purpose="test.unit", prompt="first")
+    second = JobSpec(purpose="test.unit", prompt="second")
+    await enqueue(redis, gateway, first)
+    await enqueue(redis, gateway, second)
+    executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
+    worker = make_worker(redis, worker_bus, gateway, executor, retry_delay_s=0)
+    real_claim = worker._claim
+    failures = 0
+
+    async def flaky_claim(job_id: UUID):
+        nonlocal failures
+        if failures == 0:
+            failures += 1
+            raise OSError("database went away")
+        return await real_claim(job_id)
+
+    monkeypatch.setattr(worker, "_claim", flaky_claim)
+    task = asyncio.create_task(worker.run_forever())
+    try:
+
+        async def second_done() -> bool:
+            return (await _row(gateway, second.id)).status == "succeeded"
+
+        await wait_until(second_done)
+        # The first job's list entry was lost with the failed claim; its row is still queued
+        # and the reaper brings it back.
+        assert (await _row(gateway, first.id)).status == "queued"
+        assert await worker.requeue_from_db(gateway) == 1
+
+        async def first_done() -> bool:
+            return (await _row(gateway, first.id)).status == "succeeded"
+
+        await wait_until(first_done)
+    finally:
+        await stop(task)

@@ -42,7 +42,7 @@ def configure_logging(*, level: str = "INFO", json: bool = False) -> None:
         processors=[*shared_processors, structlog.processors.format_exc_info, renderer],
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
         logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
-        cache_logger_on_first_use=True,
+        cache_logger_on_first_use=False,
     )
 
     # Route stdlib logging (SQLAlchemy, APScheduler) through the same level.
