@@ -27,6 +27,9 @@ MAX_SCHEMA_BYTES = 64 * 1024
 MAX_SCHEMA_DEPTH = 32
 MAX_SCHEMA_NODES = 2_000
 MAX_OUTPUT_DEPTH = 64
+MAX_ENUM_ENTRIES = 100
+MAX_DATA_BYTES = 1024  # one `enum` entry or one `const`, serialised
+MAX_REQUIRED_NAMES = 200
 # schema nodes x output values: about 6 microseconds each in the worst case measured, so
 # validation stays well under half a second.
 MAX_VALIDATION_WORK = 60_000
@@ -73,15 +76,38 @@ def _keyword_reason(key: Any) -> str:
     return "schema_keyword_" + (text if len(text) <= 40 and set(text) <= _KEY_CHARS else "?")
 
 
+def _data_weight(key: str, value: Any) -> int:
+    """The extra work a data keyword costs per value, after checking its size caps."""
+    if key == "enum" and isinstance(value, list):
+        if len(value) > MAX_ENUM_ENTRIES:
+            raise InvalidRequest("schema_enum_too_large")
+        for entry in value:
+            _check_data_size(entry)
+        return len(value)
+    if key == "const":
+        _check_data_size(value)
+        return 1
+    if key == "required" and isinstance(value, list) and len(value) > MAX_REQUIRED_NAMES:
+        raise InvalidRequest("schema_required_too_long")
+    return 0
+
+
+def _check_data_size(value: Any) -> None:
+    if len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > MAX_DATA_BYTES:
+        raise InvalidRequest("schema_data_too_large")
+
+
 def _walk(schema: Any) -> int:
     """Visit every subschema reachable through the allowed keywords, by an explicit stack,
     refusing any keyword not allowed and any value of the wrong shape, with the depth and
     node caps applied as it goes. Data values (`enum`, `const`...) are not walked."""
     stack: list[tuple[Any, int]] = [(schema, 1)]
     nodes = 0
+    weight = 0  # nodes plus the comparisons their data keywords make per value
     while stack:
         node, depth = stack.pop()
         nodes += 1
+        weight += 1
         if nodes > MAX_SCHEMA_NODES:
             raise InvalidRequest("schema_too_many_nodes")
         if depth > MAX_SCHEMA_DEPTH:
@@ -102,16 +128,18 @@ def _walk(schema: Any) -> int:
                     raise InvalidRequest("schema_shape")
                 stack.extend((sub, depth + 1) for sub in value.values())
             elif key in PLAIN_KEYWORDS:
+                weight += _data_weight(key, value)
                 if key == "$schema" and value != DRAFT_2020_12:
                     raise InvalidRequest("schema_draft_not_supported")
             else:
                 raise InvalidRequest(_keyword_reason(key))
-    return nodes
+    return weight
 
 
 @dataclass(frozen=True)
 class CompiledSchema:
-    """A validator and the number of subschemas it was built from."""
+    """A validator and its weight: the number of subschemas plus the comparisons their `enum`
+    and `const` keywords make against each output value."""
 
     validator: Any
     nodes: int

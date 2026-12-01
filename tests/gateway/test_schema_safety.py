@@ -115,6 +115,14 @@ REFUSED = {
         {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object"},
         "schema_draft_not_supported",
     ),
+    "enum-101": (with_prop({"enum": list(range(101))}), "schema_enum_too_large"),
+    "enum-entry-1kib": (with_prop({"enum": ["e" * 1100]}), "schema_data_too_large"),
+    "enum-object-entry": (with_prop({"enum": [{"k": "v" * 1100}]}), "schema_data_too_large"),
+    "const-1kib": (with_prop({"const": "c" * 1100}), "schema_data_too_large"),
+    "required-201": (
+        {"type": "object", "required": [f"r{i}" for i in range(201)]},
+        "schema_required_too_long",
+    ),
     "unknown": (with_prop({"x-custom": 1}), "schema_keyword_x-custom"),
     "unknown-odd-name": (with_prop({"bad keyword/\u00e9": 1}), "schema_keyword_?"),
 }
@@ -320,3 +328,34 @@ def test_an_ordinary_schema_and_output_are_far_below_the_work_cap():
     }
     out = json.dumps({"items": [{"name": f"n{i}", "n": i} for i in range(500)]})
     assert check_output(build_validator(schema), out, 8000)[0] is not None
+
+
+def test_data_keywords_at_their_caps_are_accepted_and_weigh_into_the_estimate():
+    schema = {
+        "type": "object",
+        "properties": {"a": {"enum": [f"v{i}" for i in range(100)]}, "b": {"const": "c" * 900}},
+        "required": [f"r{i}" for i in range(200)],
+    }
+    plain = {"type": "object", "properties": {"a": {}, "b": {}}}
+    assert build_validator(schema).nodes == build_validator(plain).nodes + 100 + 1
+
+
+def test_a_schema_with_every_data_cap_met_applies_to_an_output_at_its_cap_quickly():
+    # 40 branches of 100 entries: as many as the 64 KiB schema size allows
+    branches = [{"enum": [f"v{i}-{j}" for j in range(100)]} for i in range(40)]
+    schema = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "array", "items": {"anyOf": [*branches, {"type": "integer"}]}}
+        },
+        "required": [f"r{i}" for i in range(200)],
+    }
+    validator = build_validator(schema)
+    count = max(MAX_VALIDATION_WORK // validator.nodes - 3, 0)
+    started = time.perf_counter()
+    data, errors = check_output(validator, json.dumps({"a": list(range(count))}), 128_000)
+    # either validated or refused as too large for the schema, but never slow
+    assert time.perf_counter() - started < 1.0
+    assert (data is not None) != bool(errors)
+    big = json.dumps({"a": list(range(100_000))})
+    assert check_output(validator, big, 128_000) == (None, ["output is too large for the schema"])
