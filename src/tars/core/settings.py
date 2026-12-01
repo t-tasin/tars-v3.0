@@ -14,3 +14,5 @@ class ServiceSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file="/run/secrets/service.env", env_prefix="TARS_")
 
     database_dsn: SecretStr
+    # Where finished trace spans are sent (OTLP/gRPC). Unset means spans are not exported.
+    otlp_endpoint: str | None = None

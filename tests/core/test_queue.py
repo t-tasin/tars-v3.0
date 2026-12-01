@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -373,6 +374,21 @@ async def test_a_successful_job_stores_its_output_but_events_carry_none(redis, w
     events = await events_after(gateway, after_seq=None, run_id=job.run_id)
     assert row.result["output"] == "the answer"
     assert "the answer" not in str([e.payload for _, e in events])
+
+
+async def test_secrets_and_addresses_in_job_output_are_not_stored(redis, worker_bus, gateway):
+    secret = "sk" + "-ant-" + "api03-" + "FAKE" * 3
+    address = "jane.doe@example.com"
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    canned = JobResult(
+        job_id=job.id, status="succeeded", output=f"use {secret}, then write to {address}"
+    )
+    await make_worker(redis, worker_bus, gateway, FakeExecutor(canned)).run_once(timeout=1.0)
+
+    stored = (await _row(gateway, job.id)).result["output"]
+    assert secret not in stored and address not in stored
+    assert stored == "use [REDACTED:anthropic_key], then write to [REDACTED:email]"
 
 
 # -- Delivery: at least once, bounded ---------------------------------------------------------
@@ -934,3 +950,16 @@ async def test_a_result_for_another_job_fails_the_claimed_job_and_spares_the_oth
     assert "job.failed" in await _types_for(gateway, job.run_id)
     assert await _types_for(gateway, other.run_id) == []
     assert [(spec.id, res.job_id) for spec, res in seen] == [(job.id, job.id)]
+
+
+async def test_json_output_stays_valid_json_without_the_address(redis, worker_bus, gateway):
+    address = "jane.doe@example.com"
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    output = json.dumps({"reply": "hello\n" + address, "n": 2})
+    canned = JobResult(job_id=job.id, status="succeeded", output=output)
+    await make_worker(redis, worker_bus, gateway, FakeExecutor(canned)).run_once(timeout=1.0)
+
+    stored = (await _row(gateway, job.id)).result["output"]
+    assert address not in stored
+    assert json.loads(stored)["n"] == 2

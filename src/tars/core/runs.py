@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import UUID, uuid4
 
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode, Tracer
 from sqlalchemy import func, select, update
 
 from tars.core.bus import EventBus
@@ -14,6 +16,7 @@ from tars.core.db import Database
 from tars.core.errors import describe_error
 from tars.core.events import Event
 from tars.core.models import LlmCallRow, RunRow, RunStageRow
+from tars.tracing.current import ensure_trace_id
 
 SOURCE = "run_recorder"
 
@@ -25,9 +28,10 @@ class RunNotActiveError(Exception):
 
 
 class RunRecorder:
-    def __init__(self, db: Database, bus: EventBus) -> None:
+    def __init__(self, db: Database, bus: EventBus, tracer: Tracer | None = None) -> None:
         self._db = db
         self._bus = bus
+        self._tracer = tracer or trace.get_tracer(__name__)
 
     async def start_run(
         self,
@@ -62,36 +66,49 @@ class RunRecorder:
         propagates). Both transitions emit an event carrying the stage's trace id.
         """
         stage_id = uuid4()
-        trace_id = uuid4().hex
-        async with self._db.session() as session:
-            session.add(
-                RunStageRow(
-                    id=stage_id, run_id=run_id, stage=name, status="running", trace_id=trace_id
-                )
-            )
-            await session.commit()
-        await self._emit("run.stage_started", run_id, {"stage": name}, trace_id)
-
-        status, stop_reason = "succeeded", None
-        try:
-            yield
-        except BaseException as exc:
-            status, stop_reason = "failed", describe_error(exc)
-            raise
-        finally:
+        with (
+            self._tracer.start_as_current_span(
+                f"stage {name}",
+                attributes={"tars.run_id": str(run_id), "tars.stage": name},
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as span,
+            ensure_trace_id() as trace_id,
+        ):
             async with self._db.session() as session:
-                await session.execute(
-                    update(RunStageRow)
-                    .where(RunStageRow.id == stage_id)
-                    .values(status=status, ended_at=func.now(), stop_reason=stop_reason)
+                session.add(
+                    RunStageRow(
+                        id=stage_id,
+                        run_id=run_id,
+                        stage=name,
+                        status="running",
+                        trace_id=trace_id,
+                    )
                 )
                 await session.commit()
-            await self._emit(
-                "run.stage_finished",
-                run_id,
-                {"stage": name, "status": status, "stop_reason": stop_reason},
-                trace_id,
-            )
+            await self._emit("run.stage_started", run_id, {"stage": name}, trace_id)
+
+            status, stop_reason = "succeeded", None
+            try:
+                yield
+            except BaseException as exc:
+                status, stop_reason = "failed", describe_error(exc)
+                span.set_status(Status(StatusCode.ERROR, stop_reason))
+                raise
+            finally:
+                async with self._db.session() as session:
+                    await session.execute(
+                        update(RunStageRow)
+                        .where(RunStageRow.id == stage_id)
+                        .values(status=status, ended_at=func.now(), stop_reason=stop_reason)
+                    )
+                    await session.commit()
+                await self._emit(
+                    "run.stage_finished",
+                    run_id,
+                    {"stage": name, "status": status, "stop_reason": stop_reason},
+                    trace_id,
+                )
 
     async def finish_run(
         self, run_id: UUID, status: RunOutcome, stop_reason: str | None = None

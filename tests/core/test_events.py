@@ -65,3 +65,16 @@ async def test_orm_insert_populates_seq_without_a_refresh(db):  # CORE-04
         await session.commit()
 
     assert isinstance(first, int) and first > 0
+
+
+def test_event_trace_id_defaults_to_the_current_span(tracer):  # OBS-02
+    with tracer.start_as_current_span("work") as span:
+        event = Event(type="a.b", source="s", payload={})
+
+    assert event.trace_id == format(span.get_span_context().trace_id, "032x")
+
+
+def test_event_trace_id_falls_back_to_a_valid_id_without_a_span():  # OBS-02
+    event = Event(type="a.b", source="s", payload={})
+
+    assert re.fullmatch(r"[0-9a-f]{32}", event.trace_id)

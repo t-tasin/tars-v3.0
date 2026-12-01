@@ -69,3 +69,34 @@ async def test_wakeups_yield_once_per_message_and_ignore_its_content(redis, db):
         await wait_until(lambda: woken == 2)
     finally:
         await stop(task)
+
+
+async def test_a_secret_and_an_address_in_a_payload_are_not_stored(bus, db):
+    key = "sk" + "-ant-" + "api03-" + "FAKE" * 3
+    event = Event(
+        type="t.x",
+        source="test",
+        payload={"note": f"use {key} and write to jane.doe@example.com", "password": "hunter2"},
+    )
+
+    seq = await bus.publish(event)
+
+    [(_, stored)] = await events_after(db, after_seq=seq - 1)
+    dump = str(stored.payload)
+    assert key not in dump and "jane.doe@example.com" not in dump and "hunter2" not in dump
+    assert stored.id == event.id and stored.type == "t.x" and stored.source == "test"
+
+
+async def test_identifiers_amounts_and_timestamps_in_a_payload_are_unchanged(bus, db):
+    payload = {
+        "job_id": "20d4cdac-ae4d-4831-8006-62250a3b7bd5",
+        "hex": "0123456789abcdef" * 2,
+        "total_usd": "1234.567890",
+        "at": "2026-12-01T10:11:12.123456+00:00",
+        "tokens_used": 12345678,
+    }
+
+    seq = await bus.publish(Event(type="t.x", source="test", payload=dict(payload)))
+
+    [(_, stored)] = await events_after(db, after_seq=seq - 1)
+    assert stored.payload == payload
