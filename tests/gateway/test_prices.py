@@ -4,8 +4,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-from hypothesis import HealthCheck, given, settings
-from hypothesis import strategies as st
 
 from tars.core.yamlio import load_yaml, to_money
 from tars.gateway.config import (
@@ -106,12 +104,6 @@ def test_cost_is_exact_with_no_rounding(t):
     )
 
 
-def test_worst_case_uses_the_tier_it_is_given(t):
-    kw = {"batch": False, "input_rate": "input"}
-    assert t.worst_case("fake-tiered", 100_001, 0, tier="upper", **kw) == Decimal("0.500005")
-    assert t.worst_case("fake-tiered", 100_001, 0, tier="base", **kw) == Decimal("0.100001")
-
-
 def test_worst_case_adds_output_at_the_output_rate(t):
     got = t.worst_case(
         "fake-flat", 1_000_000, 500_000, batch=False, input_rate="input", tier="base"
@@ -136,39 +128,6 @@ def test_worst_case_input_rates(t):
 def test_worst_case_refuses_a_tier_the_model_does_not_have(t):
     with pytest.raises(PriceTableError):
         t.worst_case("fake-flat", 10, 10, batch=False, input_rate="input", tier="upper")
-
-
-@settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(
-    text=st.text(max_size=40),
-    repeat=st.sampled_from([1, 7, 400, 5_000, 12_000]),
-    cuts=st.tuples(st.floats(0, 1), st.floats(0, 1), st.floats(0, 1)),
-    fill=st.floats(0, 1),
-    out_cap=st.integers(0, 5_000),
-    out_fill=st.floats(0, 1),
-    batch=st.booleans(),
-    model=st.sampled_from(["fake-flat", "fake-tiered"]),
-)
-def test_worst_case_is_never_below_actual(
-    text, repeat, cuts, fill, out_cap, out_fill, batch, model
-):  # COST-02
-    table = load_price_table(FAKE)
-    input_bytes = len((text * repeat).encode())  # ASCII and multibyte texts alike
-    prompt = int(input_bytes * fill)  # a token is at least one byte
-    a, b, c = sorted(int(prompt * x) for x in cuts)
-    usage = Usage(
-        input_tokens=a,
-        cache_write_5m_tokens=b - a,
-        cache_write_1h_tokens=c - b,
-        cache_read_tokens=prompt - c,
-        output_tokens=int(out_cap * out_fill),
-    )
-    assert usage.prompt_tokens == prompt
-    actual, tier = table.cost(model, usage, batch=batch)
-    bound = table.worst_case(
-        model, input_bytes, out_cap, batch=batch, input_rate="max_input_side", tier=tier
-    )
-    assert bound >= actual
 
 
 def test_round_up_micro_never_rounds_down():

@@ -1,9 +1,11 @@
 """Price table and model aliases: the data that turns token usage into money.
 
-Money is `Decimal` throughout. A cost is exact: nothing here rounds, because every price
-has few enough digits that the products are exact. Where an amount must be stored in a
-`NUMERIC(14,6)` column, `round_up_micro` rounds it up, so a stored bound is never below
-the true figure.
+Money is `Decimal`. A cost or a worst-case bound is computed exactly and returned
+unrounded: all arithmetic runs in this module's own decimal context (60 digits, with
+the Inexact and Rounded traps on), so the caller's context cannot change a result and
+any loss of precision raises instead of rounding. The only rounding in this module is
+`round_up_micro`, which quantises to six decimals (the database's NUMERIC(14,6)) with
+ROUND_CEILING, so a stored amount is never below the true figure.
 """
 
 from __future__ import annotations
@@ -13,7 +15,19 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import ROUND_CEILING, Decimal, localcontext
+from decimal import (
+    ROUND_CEILING,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DivisionByZero,
+    Inexact,
+    InvalidOperation,
+    Overflow,
+    Rounded,
+    Underflow,
+    localcontext,
+)
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Literal
@@ -26,8 +40,19 @@ from tars.core.yamlio import load_yaml_file, to_money
 Tier = Literal["base", "upper"]
 InputRate = Literal["input", "cache_write_5m", "max_input_side"]
 
-_PRECISION = 60  # far more digits than any price times any token count needs
 _MICRO = Decimal("0.000001")
+# Exact arithmetic: ample precision, and any rounding or other numeric trouble raises.
+_EXACT = Context(
+    prec=60,
+    rounding=ROUND_HALF_EVEN,
+    Emin=-999,
+    Emax=999,
+    traps=[Inexact, Rounded, InvalidOperation, DivisionByZero, Overflow, Underflow],
+)
+# For the one deliberate rounding: round up, never trapping on the rounding itself.
+_ROUND_UP = Context(
+    prec=60, rounding=ROUND_CEILING, Emin=-999, Emax=999, traps=[InvalidOperation, Overflow]
+)
 
 
 class PriceTableError(Exception):
@@ -50,15 +75,31 @@ class AliasUnknown(KeyError):
     """No alias of that name exists."""
 
 
+class InvalidUsage(ValueError):
+    """A token or byte count is negative, not an integer, or a bool."""
+
+
+class TierBoundError(PriceTableError):
+    """A base-tier bound was asked for a request that could be billed at the upper tier."""
+
+
 def round_up_micro(amount: Decimal) -> Decimal:
     """Round up to six decimals (the database's NUMERIC(14,6)); never rounds down."""
-    return amount.quantize(_MICRO, rounding=ROUND_CEILING)
+    with localcontext(_ROUND_UP):
+        return amount.quantize(_MICRO, rounding=ROUND_CEILING)
+
+
+def _count(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise InvalidUsage(f"{name} must be an integer, not {type(value).__name__}")
+    if value < 0:
+        raise InvalidUsage(f"{name} must not be negative")
+    return value
 
 
 def _per_mtok(tokens: int, price: Decimal) -> Decimal:
-    with localcontext() as ctx:
-        ctx.prec = _PRECISION
-        return (Decimal(tokens) * price).scaleb(-6)  # exact: dividing by 1,000,000
+    """tokens times a per-million price; call only inside the module's exact context."""
+    return (Decimal(tokens) * price).scaleb(-6)  # exact: dividing by 1,000,000
 
 
 @dataclass(frozen=True)
@@ -68,6 +109,16 @@ class Usage:
     cache_write_5m_tokens: int = 0
     cache_write_1h_tokens: int = 0
     cache_read_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "input_tokens",
+            "output_tokens",
+            "cache_write_5m_tokens",
+            "cache_write_1h_tokens",
+            "cache_read_tokens",
+        ):
+            _count(getattr(self, name), name)
 
     @property
     def prompt_tokens(self) -> int:
@@ -249,14 +300,15 @@ class PriceTable:
     def cost(self, model: str, usage: Usage, *, batch: bool) -> tuple[Decimal, Tier]:
         """Exact cost of one request and the tier that priced it; no rounding."""
         tier, p = self._model(model).price_set_for(usage.prompt_tokens)
-        mult = self.batch_multiplier if batch else Decimal(1)
-        total = (
-            _per_mtok(usage.input_tokens, p.input_per_mtok) * mult
-            + _per_mtok(usage.output_tokens, p.output_per_mtok) * mult
-            + _per_mtok(usage.cache_write_5m_tokens, p.cache_write_5m_per_mtok)
-            + _per_mtok(usage.cache_write_1h_tokens, p.cache_write_1h_per_mtok)
-            + _per_mtok(usage.cache_read_tokens, p.cache_read_per_mtok)
-        )
+        with localcontext(_EXACT):
+            mult = self.batch_multiplier if batch else Decimal(1)
+            total = (
+                _per_mtok(usage.input_tokens, p.input_per_mtok) * mult
+                + _per_mtok(usage.output_tokens, p.output_per_mtok) * mult
+                + _per_mtok(usage.cache_write_5m_tokens, p.cache_write_5m_per_mtok)
+                + _per_mtok(usage.cache_write_1h_tokens, p.cache_write_1h_per_mtok)
+                + _per_mtok(usage.cache_read_tokens, p.cache_read_per_mtok)
+            )
         return total, tier
 
     def worst_case(
@@ -268,11 +320,22 @@ class PriceTable:
         batch: bool,
         input_rate: InputRate,
         tier: Tier,
+        counted_prompt_tokens: int | None = None,
     ) -> Decimal:
-        """Upper bound on a request's cost: every input byte is a token at the chosen rate.
+        """Upper bound on a request's cost, exact and unrounded.
 
-        The caller decides the tier. Unrounded, so the bound is exact.
+        Every input-side token is priced at the chosen rate. The number of input-side
+        tokens is `counted_prompt_tokens` (a count from the provider) when given,
+        otherwise `input_bytes` (a token is at least one byte). The caller decides the
+        tier, but `tier="base"` on a model with a tier threshold is refused with
+        `TierBoundError` unless that number is at or below the threshold, because a
+        larger request could be billed at the upper tier and exceed the bound.
         """
+        _count(input_bytes, "input_bytes")
+        _count(max_tokens, "max_tokens")
+        if counted_prompt_tokens is not None:
+            _count(counted_prompt_tokens, "counted_prompt_tokens")
+        input_side = input_bytes if counted_prompt_tokens is None else counted_prompt_tokens
         price = self._model(model)
         if tier == "upper":
             if price.upper is None:
@@ -280,21 +343,24 @@ class PriceTable:
             p = price.upper
         else:
             p = price.base
-        mult = self.batch_multiplier if batch else Decimal(1)
-        rates = {
-            "input": p.input_per_mtok * mult,
-            "cache_write_5m": p.cache_write_5m_per_mtok,
-        }
-        if input_rate == "max_input_side":
-            rate = max(
-                p.input_per_mtok * mult,
-                p.cache_write_5m_per_mtok,
-                p.cache_write_1h_per_mtok,
-                p.cache_read_per_mtok,
-            )
-        else:
-            rate = rates[input_rate]
-        return _per_mtok(input_bytes, rate) + _per_mtok(max_tokens, p.output_per_mtok * mult)
+            if price.tier_threshold_tokens is not None and input_side > price.tier_threshold_tokens:
+                raise TierBoundError(
+                    f"{model!r}: {input_side} input tokens may be billed at the upper tier"
+                )
+        with localcontext(_EXACT):
+            mult = self.batch_multiplier if batch else Decimal(1)
+            if input_rate == "max_input_side":
+                rate = max(
+                    p.input_per_mtok * mult,
+                    p.cache_write_5m_per_mtok,
+                    p.cache_write_1h_per_mtok,
+                    p.cache_read_per_mtok,
+                )
+            elif input_rate == "cache_write_5m":
+                rate = p.cache_write_5m_per_mtok
+            else:
+                rate = p.input_per_mtok * mult
+            return _per_mtok(input_side, rate) + _per_mtok(max_tokens, p.output_per_mtok * mult)
 
 
 def load_price_table(path: Path) -> PriceTable:
