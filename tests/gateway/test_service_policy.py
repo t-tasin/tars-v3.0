@@ -242,3 +242,74 @@ async def test_the_database_refuses_a_malformed_service_name(gw_db):
     row = LlmCallRecord(**{**row.__dict__, "usd": Decimal(0)})
     with pytest.raises(DBAPIError):
         await record_call(gw_db, row)
+
+
+# ---- a stored prompt is usable only under the purpose it was registered for
+
+
+async def test_in_process_a_prompt_is_refused_under_another_purpose_like_a_missing_one(
+    gw, fake, gw_db
+):
+    h = await gw.register_prompt("core.smoke", "Another product's system prompt.\n")
+    with pytest.raises(gerr.PromptNotFound) as wrong:
+        await gw.call(req(purpose="core.other", system_prompt_hash=h))
+    with pytest.raises(gerr.PromptNotFound) as missing:
+        await gw.call(req(purpose="core.other", system_prompt_hash="0" * 64))
+    assert wrong.value.detail() == {"prompt_hash": h} and missing.value.code == wrong.value.code
+    assert fake.requests == [] and await reservations(gw_db) == [] and await all_calls(gw_db) == []
+
+
+async def test_the_same_prompt_works_under_its_own_purpose(gw, fake):
+    h = await gw.register_prompt("core.smoke", "Own prompt.\n")
+    fake.script = [result("x")]
+    await gw.call(req(purpose="core.smoke", system_prompt_hash=h))
+    assert fake.requests[0].system == "Own prompt.\n"
+
+
+@pytest.mark.parametrize(
+    ("registered", "used", "allowed"),
+    [
+        ("core.smoke", "core.smoke", True),  # an exact name matches exactly
+        ("core.smoke", "core.smoke.deep", False),
+        ("core.smoke", "core.smok", False),
+        ("core.", "core.smoke", True),  # a key ending in a dot matches by prefix
+        ("core.", "core.", True),
+        ("core.", "autopilot.fix", False),
+        ("core.sm", "core.smoke", False),  # no dot at the end: exact only
+    ],
+)
+async def test_the_purpose_rule_for_prompts_is_exact_or_prefix_with_a_trailing_dot(
+    gw, fake, registered, used, allowed
+):
+    h = await gw.register_prompt(registered, f"prompt for {registered}\n")
+    fake.script = [result("x")]
+    if allowed:
+        await gw.call(req(purpose=used, system_prompt_hash=h))
+    else:
+        with pytest.raises(gerr.PromptNotFound):
+            await gw.call(req(purpose=used, system_prompt_hash=h))
+
+
+async def test_over_http_a_wrong_purpose_and_a_missing_hash_are_byte_identical(gw, fake, gw_db):
+    h = await gw.register_prompt("core.smoke", "Private to core.smoke.\n")
+    app = create_app(gw, TOKENS, POLICIES)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+    ) as http:
+        headers = {"Authorization": "Bearer token-wide"}
+        wrong = await http.post(
+            "/v1/calls",
+            json={**BODY, "purpose": "core.other", "system_prompt_hash": h},
+            headers=headers,
+        )
+        missing = await http.post(
+            "/v1/calls",
+            json={**BODY, "purpose": "core.other", "system_prompt_hash": "b" * 64},
+            headers=headers,
+        )
+    assert wrong.status_code == missing.status_code == 400
+    assert wrong.json()["error"]["code"] == "prompt_not_found"
+    # the body names the hash the caller sent, so equal inputs give equal bytes
+    swapped = missing.content.replace(b"b" * 64, h.encode())
+    assert wrong.content == swapped
+    assert fake.requests == [] and await reservations(gw_db) == []

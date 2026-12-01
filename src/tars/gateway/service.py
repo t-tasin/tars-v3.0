@@ -134,6 +134,11 @@ class _Attempt:
     errors: list[str]
 
 
+def _purpose_covers(registered: str, used: str) -> bool:
+    """Whether a prompt registered for `registered` may be used by a call for `used`."""
+    return used == registered or (registered.endswith(".") and used.startswith(registered))
+
+
 def _sqlstate(exc: DBAPIError) -> str | None:
     orig = exc.orig
     for candidate in (orig, getattr(orig, "__cause__", None)):
@@ -229,19 +234,25 @@ class Gateway:
                 await session.commit()
         return digest
 
-    async def _load_prompt(self, prompt_hash: str | None) -> str | None:
+    async def _load_prompt(self, prompt_hash: str | None, purpose: str) -> str | None:
+        """The stored prompt with this hash, if it was registered for this purpose: the same
+        purpose exactly, or a purpose ending in a dot that `purpose` starts with (the rule
+        the budget uses for its purpose keys). A prompt registered for another purpose is
+        reported exactly as one that does not exist, after the same single lookup."""
         if prompt_hash is None:
             return None
         with _ledger_errors():
             async with self._db.session() as session:
                 found = (
                     await session.execute(
-                        select(PromptVersionRow.text).where(PromptVersionRow.hash == prompt_hash)
+                        select(PromptVersionRow.purpose, PromptVersionRow.text).where(
+                            PromptVersionRow.hash == prompt_hash
+                        )
                     )
-                ).scalar_one_or_none()
-        if found is None:
+                ).one_or_none()
+        if found is None or not _purpose_covers(found[0], purpose):
             raise gerr.PromptNotFound(prompt_hash)
-        return found
+        return found[1]
 
     # ------------------------------------------------------------------ checks
 
@@ -300,7 +311,7 @@ class Gateway:
                 raise gerr.InvalidRequest("batch_not_supported")
             messages = self._check_messages(req.messages)
             validator = build_validator(req.output_schema)
-            system = await self._load_prompt(req.system_prompt_hash)
+            system = await self._load_prompt(req.system_prompt_hash, req.purpose)
             if target.paid and not self._prices.is_complete(target.model):
                 raise gerr.PriceTableIncomplete(target.model)
             ctx = _Ctx(
