@@ -3,7 +3,6 @@ import secrets
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from pathlib import Path
 
 import asyncpg
 import pytest
@@ -11,10 +10,9 @@ from alembic import command
 from alembic.config import Config
 from testcontainers.community.postgres import PostgresContainer
 
-from tars.core.db import Database
+from tars.core.db import Database, alembic_config_path
 from tests.db.helpers import ALL_ROLES, EXPECTED_TABLES
 
-REPO = Path(__file__).resolve().parents[1]
 DB_NAME = "tars"
 
 HOST_MARKERS = ("host", "host_muscle")
@@ -65,8 +63,7 @@ class PgInstance:
 
     def alembic(self, command_name: str, revision: str) -> None:
         """Run an alembic command as the migrator role (in a thread: env.py starts its own loop)."""
-        cfg = Config(str(REPO / "alembic.ini"))
-        cfg.set_main_option("script_location", str(REPO / "migrations"))
+        cfg = Config(str(alembic_config_path()))
         cfg.set_main_option("sqlalchemy.url", self.role_dsn("tars_migrator").replace("%", "%%"))
         with ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(getattr(command, command_name), cfg, revision).result()

@@ -26,6 +26,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/tars"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "tars/migrations"
+"alembic.ini" = "tars/alembic.ini"
+
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
