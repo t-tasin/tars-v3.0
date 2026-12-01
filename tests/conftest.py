@@ -8,8 +8,11 @@ import asyncpg
 import pytest
 from alembic import command
 from alembic.config import Config
+from redis.asyncio import Redis
 from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
 
+from tars.core.bus import EventBus
 from tars.core.db import Database, alembic_config_path
 from tests.db.helpers import ALL_ROLES, EXPECTED_TABLES
 
@@ -158,3 +161,44 @@ async def _clean_tables(request: pytest.FixtureRequest) -> AsyncIterator[None]:
         f"TRUNCATE {tables} RESTART IDENTITY CASCADE",
         "INSERT INTO control_state(key, value) VALUES ('kill_switch', '{\"engaged\": false}')",
     )
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Iterator[str]:
+    """A redis:7 container, shared by the session; tests get a flushed client from `redis`."""
+    with RedisContainer("redis:7") as container:
+        host = container.get_container_host_ip()
+        yield f"redis://{host}:{container.get_exposed_port(6379)}/0"
+
+
+@pytest.fixture
+async def redis(redis_url: str) -> AsyncIterator[Redis]:
+    client = Redis.from_url(redis_url)
+    await client.flushall()
+    yield client
+    await client.flushall()
+    await client.aclose()
+
+
+@pytest.fixture
+async def dead_redis() -> AsyncIterator[Redis]:
+    """A client whose server is not there: every command fails with a connection error."""
+    client = Redis.from_url("redis://127.0.0.1:1/0", socket_connect_timeout=1)
+    yield client
+    await client.aclose()
+
+
+@pytest.fixture
+def db(db_as: Callable[[str], Database]) -> Database:
+    """Connected as the pipeline role: appends events, records runs, asks for approvals."""
+    return db_as("tars_pipeline")
+
+
+@pytest.fixture
+def bus(redis: Redis, db: Database) -> EventBus:
+    return EventBus(redis, db)
+
+
+@pytest.fixture
+def bus_with_dead_redis(dead_redis: Redis, db: Database) -> EventBus:
+    return EventBus(dead_redis, db)

@@ -18,6 +18,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     Double,
+    FetchedValue,
     Integer,
     Numeric,
     SmallInteger,
@@ -47,7 +48,9 @@ def _created() -> Mapped[datetime]:
 class EventRow(Base):
     __tablename__ = "events"
 
-    seq: Mapped[int] = mapped_column(BigInteger, unique=True, autoincrement=True)
+    # BIGSERIAL in the migration: the database assigns it, so it is omitted from the INSERT
+    # and returned afterwards.
+    seq: Mapped[int] = mapped_column(BigInteger, unique=True, server_default=FetchedValue())
     id: Mapped[UUID] = _pk()
     v: Mapped[int] = mapped_column(SmallInteger, server_default=text("1"))
     type: Mapped[str] = mapped_column(Text)
