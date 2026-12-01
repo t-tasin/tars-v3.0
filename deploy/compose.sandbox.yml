@@ -1,0 +1,34 @@
+# Network for agent attempts. Agent containers are started by the runner, not by Compose.
+#
+# `sandbox_internal` has no route out of the host. The only thing on it that can reach anywhere
+# is `egress`, which forwards one TCP port to one fixed destination (the model gateway) and
+# nothing else. Set TARS_GATEWAY_TAILNET_IP to that destination's address.
+name: ${TARS_SANDBOX_PROJECT:-tars-sandbox}
+
+networks:
+  sandbox_internal:
+    name: ${TARS_SANDBOX_NETWORK:-tars_sandbox_internal}
+    internal: true
+  sandbox_upstream:
+    name: ${TARS_SANDBOX_UPSTREAM:-tars_sandbox_upstream}
+    driver: bridge
+
+services:
+  egress:
+    # alpine/socat, pinned by digest (multi-architecture index)
+    image: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe
+    command:
+      - "TCP-LISTEN:8101,fork,reuseaddr"
+      - "TCP:${TARS_GATEWAY_TAILNET_IP:?set TARS_GATEWAY_TAILNET_IP to the gateway address}:8101"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8101"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    networks:
+      - sandbox_internal
+      - sandbox_upstream

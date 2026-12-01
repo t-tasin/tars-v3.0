@@ -1,0 +1,31 @@
+# Test-only additions to deploy/compose.sandbox.yml: a stand-in for the model gateway on the
+# upstream network, and a label on everything so leftovers can be found.
+services:
+  fake-gateway:
+    image: ${FAKE_GATEWAY_IMAGE:?}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    labels:
+      tars.test: escape
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8101/health', timeout=2)"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+    networks:
+      - sandbox_upstream
+  egress:
+    labels:
+      tars.test: escape
+    depends_on:
+      fake-gateway:
+        condition: service_healthy
+
+networks:
+  sandbox_internal:
+    labels:
+      tars.test: escape
+  sandbox_upstream:
+    labels:
+      tars.test: escape

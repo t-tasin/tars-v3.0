@@ -1,0 +1,41 @@
+#!/bin/sh
+# Refuses database commands (prisma migrate / prisma db) and otherwise runs the real tool.
+# The same file is installed under the names prisma, npx, pnpm and yarn.
+tool=$(basename "$0")
+shim_dir=$(dirname "$0")
+
+blocked() {
+    echo "blocked by sandbox: database commands are not allowed" >&2
+    exit 126
+}
+
+if [ "$tool" = prisma ]; then seen=1; else seen=0; fi
+for arg in "$@"; do
+    if [ "$seen" = 1 ]; then
+        case "$arg" in
+            migrate | db) blocked ;;
+        esac
+    else
+        case "$arg" in
+            prisma | prisma@*) seen=1 ;;
+        esac
+    fi
+done
+
+# The real binary is the first one on PATH outside the shim directory.
+real=
+old_ifs=$IFS
+IFS=:
+for dir in $PATH; do
+    [ "$dir" = "$shim_dir" ] && continue
+    if [ -x "$dir/$tool" ] && [ ! -d "$dir/$tool" ]; then
+        real="$dir/$tool"
+        break
+    fi
+done
+IFS=$old_ifs
+if [ -z "$real" ]; then
+    echo "$tool: not installed in this sandbox" >&2
+    exit 127
+fi
+exec "$real" "$@"

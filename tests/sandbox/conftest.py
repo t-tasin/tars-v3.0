@@ -1,0 +1,85 @@
+import os
+import stat
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from tars.sandbox.settings import SandboxSettings
+
+# A stand-in for the docker client. `run` records its arguments, optionally appends a line to
+# the file `fake_edit` in the mounted work directory, then either exits with the status in
+# `fake_exit` or (when `fake_hang` exists) stays alive until killed. `kill` and `rm` are
+# recorded so a test can see the runner end the container.
+FAKE_DOCKER = """#!/bin/sh
+state="$(dirname "$0")"
+sub="$1"
+echo "$@" >> "$state/calls.log"
+case "$sub" in
+  run)
+    for a in "$@"; do
+      case "$a" in *:/work:rw) work="${a%:/work:rw}" ;; esac
+    done
+    if [ -f "$state/fake_edit" ]; then cat "$state/fake_edit" >> "$work/README.txt"; fi
+    echo "fake container output"
+    if [ -f "$state/fake_hang" ]; then
+      echo $$ > "$state/hanging"
+      exec sleep 60
+    fi
+    exit "$(cat "$state/fake_exit" 2>/dev/null || echo 0)"
+    ;;
+  kill)
+    if [ -f "$state/hanging" ]; then kill "$(cat "$state/hanging")"; fi
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+"""
+
+
+class FakeDocker:
+    def __init__(self, directory: Path) -> None:
+        self.dir = directory
+        script = directory / "docker"
+        script.write_text(FAKE_DOCKER)
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        self.settings = SandboxSettings(image="tars-sandbox:fake", docker_bin=str(script))
+
+    def calls(self) -> list[list[str]]:
+        log = self.dir / "calls.log"
+        return [line.split() for line in log.read_text().splitlines()] if log.exists() else []
+
+    def edit_work_dir_with(self, line: str) -> None:
+        (self.dir / "fake_edit").write_text(line + "\n")
+
+    def hang(self) -> None:
+        (self.dir / "fake_hang").write_text("")
+
+    def exit_with(self, code: int) -> None:
+        (self.dir / "fake_exit").write_text(str(code))
+
+
+@pytest.fixture
+def fake_docker(tmp_path: Path) -> FakeDocker:
+    directory = tmp_path / "fakebin"
+    directory.mkdir()
+    return FakeDocker(directory)
+
+
+@pytest.fixture
+def tmp_repo(tmp_path: Path) -> Iterator[Path]:
+    """A small git repository with one committed file."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "t@example.com"],
+        ["config", "user.name", "t"],
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True, env=env)
+    (repo / "README.txt").write_text("hello\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env=env)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, env=env)
+    yield repo
