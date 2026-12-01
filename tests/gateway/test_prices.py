@@ -243,7 +243,7 @@ def test_yaml_numbers_round_trip_as_exact_decimals():
     assert doc["a"] == Decimal("0.125") and str(doc["a"]) == "0.125"
     assert doc["b"] == Decimal("0.1") and str(doc["b"]) == "0.1"
     assert doc["c"] == 2 and isinstance(doc["c"], int)
-    assert doc["d"] == Decimal("0.001")
+    assert doc["d"] == "1.0e-3"  # an exponent form is never read as a number
     assert doc["e"] == [Decimal("0.50"), Decimal("0.75")]
 
 
@@ -265,9 +265,11 @@ def test_yaml_loader_never_produces_a_float():
 
 
 @pytest.mark.parametrize("text", [".inf", "-.inf", ".nan"])
-def test_yaml_loader_rejects_non_finite_numbers(text):
+def test_yaml_loader_leaves_non_finite_numbers_as_text_that_money_refuses(text):
+    value = load_yaml(f"a: {text}\n")["a"]
+    assert value == text
     with pytest.raises(ValueError):
-        load_yaml(f"a: {text}\n")
+        to_money(value)
 
 
 def test_money_conversion_rejects_a_float_that_got_through():
@@ -372,3 +374,14 @@ def test_remaining_figures(real):
         Decimal(10),
     ]
     assert [fable.cache_write_1h_per_mtok, fable.cache_read_per_mtok] == [16, Decimal("0.20")]
+
+
+def test_cache_write_prices_are_pinned_for_haiku_and_sonnet(real):
+    haiku = real.models["claude-haiku-5-5"]
+    assert haiku.base.cache_write_5m_per_mtok == Decimal("0.125")
+    assert haiku.base.cache_write_1h_per_mtok == Decimal("0.20")
+    assert haiku.upper.cache_write_5m_per_mtok == Decimal("0.625")
+    assert haiku.upper.cache_write_1h_per_mtok == Decimal("1.00")
+    sonnet = real.models["claude-sonnet-5-5"].base
+    assert sonnet.cache_write_5m_per_mtok == Decimal("2.50")
+    assert sonnet.cache_write_1h_per_mtok == Decimal("4")

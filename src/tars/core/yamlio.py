@@ -1,41 +1,76 @@
-"""Reading configuration files so that money is never a binary float.
+"""Reading configuration files so that money is never a binary float or a misread number.
 
 A plain YAML loader turns `0.1` into a float, which cannot hold most decimal prices
-exactly. The loader here reads every YAML float directly from its text into a
-`Decimal`, so no float exists at any point, and `to_money` is the one conversion every
-configuration model uses for a price or an amount.
+exactly, reads `010` as 8 and `1:30` as 90, and lets a repeated key silently replace
+an earlier one. The loader here:
+
+- reads a plain decimal with a fractional part directly from its text into a `Decimal`;
+- reads only plain integers (`0` or digits without a leading zero) as integers; any
+  other number-looking scalar (octal, hex, binary, sexagesimal, underscores, exponents,
+  a leading or trailing dot, `.inf`, `.nan`) stays a string, which `to_money` refuses;
+- refuses a mapping that repeats a key, at any depth.
+
+`to_money` is the one conversion every configuration model uses for a price or amount.
 """
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+import re
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+_PLAIN_INT = re.compile(r"^[-+]?(?:0|[1-9][0-9]*)$")
+_PLAIN_DECIMAL = re.compile(r"^[-+]?(?:0|[1-9][0-9]*)\.[0-9]+$")
+_PLAIN_NUMBER = re.compile(r"^[-+]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+_INT_TAG = "tag:yaml.org,2002:int"
+_FLOAT_TAG = "tag:yaml.org,2002:float"
 
-class _DecimalLoader(yaml.SafeLoader):
-    """A safe YAML loader whose floats are `Decimal`s built from the written text."""
+
+class _StrictLoader(yaml.SafeLoader):
+    """A safe YAML loader with the restrictions described in the module docstring."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        self.flatten_mapping(node)
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            try:
+                duplicate = key in seen
+            except TypeError:
+                continue  # an unhashable key is reported by the parent constructor
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"duplicate key {key!r} at line {key_node.start_mark.line + 1}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+# Replace the number resolvers: only plain integers and plain decimals are numbers.
+_StrictLoader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in rules if tag not in (_INT_TAG, _FLOAT_TAG)]
+    for first, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_StrictLoader.add_implicit_resolver(_INT_TAG, _PLAIN_INT, list("-+0123456789"))
+_StrictLoader.add_implicit_resolver(_FLOAT_TAG, _PLAIN_DECIMAL, list("-+0123456789"))
 
 
 def _construct_decimal(loader: yaml.SafeLoader, node: yaml.Node) -> Decimal:
-    text = str(loader.construct_scalar(node)).replace("_", "")
-    try:
-        value = Decimal(text)
-    except InvalidOperation:
-        raise ValueError(f"not a decimal number: {text!r}") from None
-    if not value.is_finite():
-        raise ValueError(f"not a finite number: {text!r}")
-    return value
+    return Decimal(str(loader.construct_scalar(node)))  # type: ignore[arg-type]
 
 
-_DecimalLoader.add_constructor("tag:yaml.org,2002:float", _construct_decimal)
+_StrictLoader.add_constructor(_FLOAT_TAG, _construct_decimal)
 
 
 def load_yaml(text: str) -> Any:
-    """Parse YAML text; floats come back as `Decimal`, never as `float`."""
-    return yaml.load(text, Loader=_DecimalLoader)  # noqa: S506 - a safe-loader subclass
+    """Parse YAML text; decimals come back as `Decimal`, never as `float`."""
+    return yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - a safe-loader subclass
 
 
 def load_yaml_file(path: Path) -> Any:
@@ -43,10 +78,13 @@ def load_yaml_file(path: Path) -> Any:
 
 
 def to_money(value: object) -> Decimal:
-    """An exact `Decimal` from a string, an int or a `Decimal`.
+    """An exact `Decimal` from a plain-decimal string, an int or a `Decimal`.
 
     A float or a bool is refused with `TypeError`: a float that reached this point has
-    already lost digits, and silently accepting it would hide that.
+    already lost digits. A string must be plain decimal notation (optional sign, digits
+    without a leading zero unless the integer part is `0`, optionally one `.` and
+    digits); octal-looking, hex, sexagesimal, underscore, exponent and leading-dot forms
+    are refused with `ValueError`.
     """
     if isinstance(value, bool | float):
         raise TypeError(f"money must not be a {type(value).__name__}")
@@ -55,10 +93,9 @@ def to_money(value: object) -> Decimal:
     elif isinstance(value, int):
         result = Decimal(value)
     elif isinstance(value, str):
-        try:
-            result = Decimal(value.strip())
-        except InvalidOperation:
-            raise ValueError(f"not a decimal number: {value!r}") from None
+        if not _PLAIN_NUMBER.match(value):
+            raise ValueError(f"{value!r} is not a plain decimal number")
+        result = Decimal(value)
     else:
         raise TypeError(f"money must be a string, int or Decimal, not {type(value).__name__}")
     if not result.is_finite():

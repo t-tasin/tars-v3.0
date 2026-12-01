@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_CEILING, Decimal, localcontext
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
@@ -78,6 +79,15 @@ class Usage:
         )
 
 
+_PRICE_FIELDS = (
+    "input_per_mtok",
+    "output_per_mtok",
+    "cache_write_5m_per_mtok",
+    "cache_write_1h_per_mtok",
+    "cache_read_per_mtok",
+)
+
+
 @dataclass(frozen=True)
 class PriceSet:
     input_per_mtok: Decimal
@@ -86,26 +96,41 @@ class PriceSet:
     cache_write_1h_per_mtok: Decimal
     cache_read_per_mtok: Decimal
 
+    def __post_init__(self) -> None:
+        for name in _PRICE_FIELDS:
+            value = getattr(self, name)
+            if not isinstance(value, Decimal) or not value.is_finite():
+                raise PriceTableError(f"{name} must be a finite Decimal")
+            if value <= 0:
+                raise PriceTableError(f"{name} must be greater than zero")
+
 
 @dataclass(frozen=True)
 class ModelPrice:
-    """A model's prices. A set is None when any of its prices is null (incomplete)."""
+    """A complete set of prices for one model, with an optional tier.
 
-    base: PriceSet | None
+    The threshold and the upper set are both present or both absent, and an upper price
+    is never below the same base price.
+    """
+
+    base: PriceSet
     tier_threshold_tokens: int | None = None
     upper: PriceSet | None = None
 
-    @property
-    def is_complete(self) -> bool:
-        return self.base is not None and (
-            self.tier_threshold_tokens is None or self.upper is not None
-        )
+    def __post_init__(self) -> None:
+        if (self.tier_threshold_tokens is None) != (self.upper is None):
+            raise PriceTableError("a tier needs both a threshold and an upper set")
+        if self.tier_threshold_tokens is not None:
+            t = self.tier_threshold_tokens
+            if isinstance(t, bool) or not isinstance(t, int) or t <= 0:
+                raise PriceTableError("the tier threshold must be a positive integer")
+        if self.upper is not None:
+            for name in _PRICE_FIELDS:
+                if getattr(self.upper, name) < getattr(self.base, name):
+                    raise PriceTableError(f"upper {name} is below the base price")
 
     def price_set_for(self, prompt_tokens: int) -> tuple[Tier, PriceSet]:
         """The one set that prices a whole request: upper only when over the threshold."""
-        if not self.is_complete:
-            raise PriceTableIncomplete("model has a missing price")
-        assert self.base is not None
         if (
             self.tier_threshold_tokens is not None
             and self.upper is not None
@@ -140,8 +165,6 @@ class _RawSet(_Strict):
         values = list(self.model_dump().values())
         if any(v is None for v in values):
             return None
-        if any(v < 0 for v in values):
-            raise ValueError("a price must not be negative")
         return PriceSet(*values)
 
 
@@ -162,50 +185,65 @@ class _RawTable(_Strict):
 
 @dataclass(frozen=True)
 class PriceTable:
+    """Prices by model. `models` holds only complete models, read-only; a model with any
+    null price is listed in `incomplete` and cannot be costed."""
+
     version: str
     source_url: str
     retrieved_on: date
     verified_on: date
     batch_multiplier: Decimal
-    models: dict[str, ModelPrice] = field(default_factory=dict)
+    models: Mapping[str, ModelPrice] = field(default_factory=dict)
+    incomplete: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if not 0 < self.batch_multiplier <= 1:
+            raise PriceTableError("batch_multiplier must be above 0 and at most 1")
+        object.__setattr__(self, "models", MappingProxyType(dict(self.models)))
+        object.__setattr__(self, "incomplete", frozenset(self.incomplete))
 
     @classmethod
     def from_document(cls, doc: Mapping[str, Any]) -> PriceTable:
         try:
             raw = _RawTable.model_validate(dict(doc))
-            if not 0 < raw.batch_multiplier <= 1:
-                raise ValueError("batch_multiplier must be above 0 and at most 1")
             models: dict[str, ModelPrice] = {}
+            incomplete: set[str] = set()
             for name, m in raw.models.items():
                 if (m.tier_threshold_tokens is None) != (m.upper is None):
-                    raise ValueError(f"{name}: a tier needs both a threshold and an upper set")
-                models[name] = ModelPrice(
-                    base=m.base.build(),
-                    tier_threshold_tokens=m.tier_threshold_tokens,
-                    upper=m.upper.build() if m.upper else None,
-                )
+                    raise PriceTableError(f"{name}: a tier needs both a threshold and an upper set")
+                base = m.base.build()
+                upper = m.upper.build() if m.upper else None
+                if base is None or (m.upper is not None and upper is None):
+                    incomplete.add(name)
+                    continue
+                try:
+                    models[name] = ModelPrice(base, m.tier_threshold_tokens, upper)
+                except PriceTableError as exc:
+                    raise PriceTableError(f"{name}: {exc}") from exc
+            return cls(
+                raw.version,
+                raw.source_url,
+                raw.retrieved_on,
+                raw.verified_on,
+                raw.batch_multiplier,
+                models,
+                frozenset(incomplete),
+            )
+        except PriceTableError:
+            raise
         except (ValidationError, ValueError) as exc:
-            raise PriceTableError(f"invalid price table: {exc}") from None
-        return cls(
-            raw.version,
-            raw.source_url,
-            raw.retrieved_on,
-            raw.verified_on,
-            raw.batch_multiplier,
-            models,
-        )
+            raise PriceTableError(f"invalid price table: {exc}") from exc
 
     def _model(self, model: str) -> ModelPrice:
+        if model in self.incomplete:
+            raise PriceTableIncomplete(f"prices for {model!r} are incomplete")
         try:
-            price = self.models[model]
+            return self.models[model]
         except KeyError:
             raise PriceTableError(f"no prices for model {model!r}") from None
-        if not price.is_complete:
-            raise PriceTableIncomplete(f"prices for {model!r} are incomplete")
-        return price
 
     def is_complete(self, model: str) -> bool:
-        return model in self.models and self.models[model].is_complete
+        return model in self.models
 
     def cost(self, model: str, usage: Usage, *, batch: bool) -> tuple[Decimal, Tier]:
         """Exact cost of one request and the tier that priced it; no rounding."""
@@ -240,7 +278,6 @@ class PriceTable:
                 raise PriceTableError(f"{model!r} has no upper tier")
             p = price.upper
         else:
-            assert price.base is not None
             p = price.base
         mult = self.batch_multiplier if batch else Decimal(1)
         rates = {
@@ -262,8 +299,8 @@ class PriceTable:
 def load_price_table(path: Path) -> PriceTable:
     try:
         doc = load_yaml_file(path)
-    except Exception as exc:  # unreadable file, bad YAML or a non-finite number
-        raise PriceTableError(f"cannot read {path.name}: {type(exc).__name__}") from None
+    except Exception as exc:  # unreadable file, bad YAML or a repeated key
+        raise PriceTableError(f"cannot read {path.name}: {exc}") from exc
     if not isinstance(doc, dict):
         raise PriceTableError("a price file must be a mapping")
     return PriceTable.from_document(doc)
