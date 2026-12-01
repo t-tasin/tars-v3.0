@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 
 from tars.gateway.config import PriceTable, load_price_table
-from tars.ledger.errors import InvalidAmount
+from tars.ledger.errors import CallIdConflict, InvalidAmount
 from tars.ledger.recorder import LlmCallRecord, record_call
 from tests.db.helpers import InsufficientPrivilege, execute
 
@@ -127,10 +127,35 @@ def _table(directory: Path, version: str) -> PriceTable:
 async def test_recording_the_same_call_id_twice_adds_one_row(db_as):
     gateway = db_as("tars_gateway")
     call_id = uuid4()
-    first = await record_call(gateway, record(), call_id=call_id)
-    again = await record_call(gateway, record(), call_id=call_id)
+    row = record()  # the same call, recorded again after a lost acknowledgement
+    first = await record_call(gateway, row, call_id=call_id)
+    again = await record_call(gateway, row, call_id=call_id)
     assert first == again == call_id
     assert await execute(gateway, "SELECT count(*) FROM llm_calls") == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"status": "schema_failed"}, {"usd": D("0.0124")}, {"run_id": None}, {"tokens_out": 201}],
+    ids=["status", "usd", "run_id", "tokens"],
+)
+async def test_a_different_call_under_an_existing_id_is_refused_and_the_row_kept(db_as, change):
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    row = record()
+    await record_call(gateway, row, call_id=call_id)
+    with pytest.raises(CallIdConflict) as e:
+        await record_call(gateway, record(**{**row.__dict__, **change}), call_id=call_id)
+    assert str(call_id) in str(e.value)
+    assert await execute(gateway, "SELECT count(*), max(status) FROM llm_calls") == [(1, "ok")]
+
+
+async def test_the_same_call_without_a_creation_time_matches_its_stored_row(db_as):
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    row = record(created_at=None, run_id=None, reservation_id=None, tokens_per_second=None)
+    await record_call(gateway, row, call_id=call_id)
+    assert await record_call(gateway, row, call_id=call_id) == call_id
 
 
 async def test_a_call_id_is_generated_when_none_is_given(db_as):

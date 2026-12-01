@@ -80,3 +80,11 @@ class CycleChanged(LedgerError):
 
     def __init__(self) -> None:
         super().__init__("the current budget cycle changed during the reservation; retry")
+
+
+class CallIdConflict(LedgerError):
+    """A call was recorded under an identifier that already holds a different call."""
+
+    def __init__(self, call_id: UUID) -> None:
+        super().__init__(f"call {call_id} is already recorded with different values")
+        self.call_id = call_id

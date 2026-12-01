@@ -7,13 +7,14 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from tars.core.db import Database
 from tars.core.models import LlmCallRow
 from tars.core.yamlio import check_money_digits
 from tars.gateway.config import round_up_micro
-from tars.ledger.errors import InvalidAmount
+from tars.ledger.errors import CallIdConflict, InvalidAmount
 
 # The column is NOT NULL; a call that ran on local hardware has no price table to name.
 LOCAL_PRICE_VERSION = "local"
@@ -53,7 +54,9 @@ async def record_call(db: Database, row: LlmCallRecord, call_id: UUID | None = N
     """Insert the call and return its id. The cost is rounded up to the column's scale.
 
     A caller that may retry gives the identifier itself: an insert whose id already exists is
-    ignored, so a retry after a lost acknowledgement adds no second row."""
+    ignored, so a retry after a lost acknowledgement adds no second row. The existing row must
+    be the same call (every value equal, the creation time only if one is given), otherwise
+    `CallIdConflict` is raised and the existing row is kept."""
     if isinstance(row.usd, bool) or not isinstance(row.usd, Decimal):
         raise InvalidAmount("a call's cost must be a Decimal")
     try:
@@ -75,14 +78,23 @@ async def record_call(db: Database, row: LlmCallRecord, call_id: UUID | None = N
     if row.created_at is not None:
         values["created_at"] = row.created_at
     call_id = call_id or uuid4()
+    values.update(usd=usd, price_version=row.price_version or LOCAL_PRICE_VERSION)
     statement = (
         insert(LlmCallRow)
-        .values(
-            id=call_id, usd=usd, price_version=row.price_version or LOCAL_PRICE_VERSION, **values
-        )
+        .values(id=call_id, **values)
         .on_conflict_do_nothing(index_elements=["id"])
+        .returning(LlmCallRow.id)
     )
     async with db.session() as session:
-        await session.execute(statement)
+        inserted = (await session.execute(statement)).scalar_one_or_none()
         await session.commit()
+        if inserted is None:  # the id exists: it must hold this very call
+            names = sorted(values)
+            stored = (
+                await session.execute(
+                    select(*(getattr(LlmCallRow, n) for n in names)).where(LlmCallRow.id == call_id)
+                )
+            ).one()
+            if dict(zip(names, stored, strict=True)) != values:
+                raise CallIdConflict(call_id)
     return call_id
