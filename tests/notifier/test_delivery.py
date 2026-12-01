@@ -8,7 +8,6 @@ import json
 
 import pytest
 
-from tars.core.bus import EventBus
 from tars.core.db import Database
 from tars.notifier import delivery
 from tars.notifier.delivery import MAX_ATTEMPTS, deliver_pending
@@ -36,7 +35,6 @@ async def test_pending_notification_delivered_once(notifier_db, migrator, bus, s
     assert got.message["To"] == OWNER and got.message["From"] == FROM
     assert "something_new" in got.message["Subject"]
     assert "detail: hello" in got.message.get_content()
-    assert smtp_server.logins == [("fake-user", PASSWORD)]
 
     (row,) = await notification_rows(notifier_db)
     assert row["delivery_status"] == "sent" and row["attempts"] == 1
@@ -64,9 +62,9 @@ async def test_failed_send_leaves_log_and_event(  # COST-13
 
 async def test_failure_then_retry_delivers(notifier_db, migrator, bus, smtp_server):
     await insert_notification(migrator)
-    smtp_server.accept_login = False
+    smtp_server.refuse_data = True
     assert await deliver_pending(notifier_db, smtp_server.sender(), OWNER, bus) == 0
-    smtp_server.accept_login = True
+    smtp_server.refuse_data = False
     assert await deliver_pending(notifier_db, smtp_server.sender(), OWNER, bus) == 1
     (row,) = await notification_rows(notifier_db)
     assert row["delivery_status"] == "sent" and row["attempts"] == 2
@@ -103,12 +101,12 @@ async def test_a_dead_mail_server_costs_one_attempt_per_run_not_one_per_row(
 
 @pytest.mark.parametrize("accept_login", [False, True])
 async def test_password_never_in_last_error(  # COST-13
-    notifier_db, migrator, bus, smtp_server, log_entries, closed_port, accept_login
+    notifier_db, migrator, bus, starttls_server, log_entries, accept_login
 ):
     await insert_notification(migrator)
-    smtp_server.accept_login = accept_login
-    smtp_server.refuse_data = accept_login  # refused at DATA, or refused at login
-    await deliver_pending(notifier_db, smtp_server.sender(), OWNER, bus)
+    starttls_server.accept_login = accept_login
+    starttls_server.refuse_data = accept_login  # refused at DATA, or refused at login
+    await deliver_pending(notifier_db, starttls_server.sender(), OWNER, bus)
     stored = json.dumps(await notification_rows(notifier_db), default=str)
     events = json.dumps(await event_types(migrator), default=str)
     logs = json.dumps(log_entries, default=str)
@@ -130,15 +128,15 @@ async def test_password_in_a_foreign_exception_message_is_not_stored(
     assert PASSWORD not in json.dumps(log_entries, default=str)
 
 
-async def test_the_sender_error_does_not_carry_the_password(smtp_server):
-    smtp_server.accept_login = False
+async def test_the_sender_error_does_not_carry_the_password(starttls_server):
+    starttls_server.accept_login = False
     from email.message import EmailMessage
 
     msg = EmailMessage()
     msg["Subject"] = "t"
     msg.set_content("t")
     with pytest.raises(SmtpDeliveryError) as caught:
-        await smtp_server.sender().send(msg, OWNER)
+        await starttls_server.sender().send(msg, OWNER)
     assert PASSWORD not in str(caught.value) and PASSWORD not in repr(caught.value)
     assert "535" in str(caught.value)
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
@@ -235,16 +233,28 @@ async def test_a_bad_recipient_is_refused_before_connecting(closed_port):
             await sender.send(msg, bad)
 
 
-async def test_event_publish_needs_a_role_that_can_write_events(
-    notifier_db: Database, migrator, redis, recording_sender, log_entries
+async def test_a_failure_to_publish_the_event_loses_neither_row_nor_log(
+    notifier_db: Database, migrator, bus, recording_sender, log_entries, monkeypatch
 ):
-    """The notifier's role cannot append to the events table. A failure to announce a failed
-    send must neither lose the failure record nor stop the loop."""
     await insert_notification(migrator)
     recording_sender.fail_with = SmtpDeliveryError("SMTPServerDisconnected")
-    own_bus = EventBus(redis, notifier_db)
-    assert await deliver_pending(notifier_db, recording_sender, OWNER, own_bus) == 0
+
+    async def refuse(_event):
+        raise ConnectionError("events unavailable")
+
+    monkeypatch.setattr(bus, "publish", refuse)
+    assert await deliver_pending(notifier_db, recording_sender, OWNER, bus) == 0
     (row,) = await notification_rows(notifier_db)
     assert row["attempts"] == 1 and row["last_error"] == "SmtpDeliveryError: SMTPServerDisconnected"
     assert any(e["event"] == "notifier.event_not_published" for e in log_entries)
     assert any(e["event"] == "notifier.send_failed" for e in log_entries)
+
+
+async def test_the_notification_failed_event_is_published_as_the_notifier_role(
+    notifier_db, migrator, bus, recording_sender
+):
+    await insert_notification(migrator)
+    recording_sender.fail_with = SmtpDeliveryError("SMTPServerDisconnected")
+    await deliver_pending(notifier_db, recording_sender, OWNER, bus)
+    ((type_, payload),) = await event_types(notifier_db, "notification.failed")
+    assert type_ == "notification.failed" and payload["attempts"] == 1

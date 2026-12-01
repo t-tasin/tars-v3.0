@@ -5,10 +5,12 @@ only, in this process, and the owner address and credentials are obviously fake.
 
 from __future__ import annotations
 
+import ipaddress
 import socket
+import ssl
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -17,9 +19,14 @@ from uuid import UUID, uuid4
 
 import pytest
 from aiosmtpd.controller import Controller
-from aiosmtpd.smtp import AuthResult, LoginPassword
+from aiosmtpd.smtp import SMTP, AuthResult, LoginPassword
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from pydantic import SecretStr
 
+from tars.core.bus import EventBus
 from tars.core.db import Database
 from tars.notifier.smtp import SmtpSender
 from tests.db.helpers import execute
@@ -41,20 +48,27 @@ class Received:
 class FakeSmtpServer:
     host: str
     port: int
+    kind: str = "plain"  # plain, starttls or implicit
+    client_context: ssl.SSLContext | None = None  # trusts this server's certificate
     accept_login: bool = True
     refuse_data: bool = False
+    refuse_marker: str | None = None  # refuse (5xx) a message whose text contains this
+    quit_reply: str | None = None  # answer QUIT with this instead of 221
     received: list[Received] = field(default_factory=list)
     logins: list[tuple[str, str]] = field(default_factory=list)
 
     def sender(self, **changes: Any) -> SmtpSender:
-        args: dict[str, Any] = {
-            "host": self.host,
-            "port": self.port,
-            "username": USERNAME,
-            "password": SecretStr(PASSWORD),
-            "from_addr": FROM,
-            "starttls": False,
-        }
+        if self.kind == "plain":
+            args: dict[str, Any] = {"username": "", "password": SecretStr(""), "starttls": False}
+        else:
+            args = {
+                "username": USERNAME,
+                "password": SecretStr(PASSWORD),
+                "starttls": self.kind == "starttls",
+                "implicit_tls": self.kind == "implicit",
+                "ssl_context": self.client_context,
+            }
+        args |= {"host": self.host, "port": self.port, "from_addr": FROM}
         return SmtpSender(**{**args, **changes})
 
 
@@ -63,38 +77,102 @@ class _Handler:
         self._server = server
 
     async def handle_DATA(self, server, session, envelope):  # noqa: N802 (aiosmtpd hook name)
-        if self._server.refuse_data:
-            return "554 Transaction failed"
         parsed = BytesParser(policy=policy.default).parsebytes(envelope.original_content)
+        marker = self._server.refuse_marker
+        if self._server.refuse_data or (marker and marker in parsed.get_content()):
+            return "554 Transaction failed"
         self._server.received.append(Received(envelope.mail_from, list(envelope.rcpt_tos), parsed))
         return "250 OK"
 
 
-@pytest.fixture
-def smtp_server() -> Iterator[FakeSmtpServer]:
-    """A real SMTP server on 127.0.0.1 in this process that records what it accepts."""
+@dataclass(frozen=True)
+class Cert:
+    certfile: str
+    keyfile: str
+    pem: str
+
+
+@pytest.fixture(scope="session")
+def throwaway_cert(tmp_path_factory) -> Cert:
+    """A self-signed certificate for 127.0.0.1 and localhost, made for this test run."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    directory = tmp_path_factory.mktemp("cert")
+    certfile, keyfile = directory / "cert.pem", directory / "key.pem"
+    pem = cert.public_bytes(serialization.Encoding.PEM)
+    certfile.write_bytes(pem)
+    keyfile.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return Cert(str(certfile), str(keyfile), pem.decode())
+
+
+def _free_port() -> int:
     with socket.socket() as probe:  # the controller's readiness check needs a real port
         probe.bind(("127.0.0.1", 0))
-        free_port = probe.getsockname()[1]
-    state = FakeSmtpServer(host="127.0.0.1", port=free_port)
+        return probe.getsockname()[1]
+
+
+def _start(kind: str, cert: Cert | None) -> Iterator[FakeSmtpServer]:
+    port = _free_port()
+    state = FakeSmtpServer(host="127.0.0.1", port=port, kind=kind)
 
     def authenticate(_server, _session, _envelope, mechanism, auth_data) -> AuthResult:
-        if isinstance(auth_data, LoginPassword):
-            login = auth_data.login.decode(), auth_data.password.decode()
-        else:
-            login = ("?", "?")
+        login = (
+            (auth_data.login.decode(), auth_data.password.decode())
+            if isinstance(auth_data, LoginPassword)
+            else ("?", "?")
+        )
         state.logins.append(login)
-        ok = state.accept_login and login == (USERNAME, PASSWORD)
-        return AuthResult(success=ok, handled=False)
+        return AuthResult(
+            success=state.accept_login and login == (USERNAME, PASSWORD), handled=False
+        )
 
-    controller = Controller(
-        _Handler(state),
-        hostname="127.0.0.1",
-        port=free_port,
-        authenticator=authenticate,
-        auth_required=True,
-        auth_require_tls=False,
-    )
+    class _Smtp(SMTP):
+        async def smtp_QUIT(self, arg):  # noqa: N802 (aiosmtpd hook name)
+            if state.quit_reply is None:
+                return await super().smtp_QUIT(arg)
+            await self.push(state.quit_reply)
+            self.transport.close()
+
+    class _Controller(Controller):
+        def factory(self):
+            return _Smtp(self.handler, **self.SMTP_kwargs)
+
+    options: dict[str, Any] = {"authenticator": authenticate}
+    if kind != "plain":
+        assert cert is not None
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(cert.certfile, cert.keyfile)
+        state.client_context = ssl.create_default_context(cadata=cert.pem)
+        options["ssl_context" if kind == "implicit" else "tls_context"] = server_context
+        options["auth_required"] = True
+        # The connection is TLS from the first byte; aiosmtpd does not count that as TLS for AUTH.
+        options["auth_require_tls"] = kind != "implicit"
+    else:
+        options["auth_require_tls"] = False
+    controller = _Controller(_Handler(state), hostname="127.0.0.1", port=port, **options)
     controller.start()
     try:
         yield state
@@ -103,11 +181,35 @@ def smtp_server() -> Iterator[FakeSmtpServer]:
 
 
 @pytest.fixture
+def smtp_server() -> Iterator[FakeSmtpServer]:
+    """A plain SMTP server on 127.0.0.1 in this process; no credentials are sent to it."""
+    yield from _start("plain", None)
+
+
+@pytest.fixture
+def starttls_server(throwaway_cert) -> Iterator[FakeSmtpServer]:
+    """Offers STARTTLS with a throwaway certificate and requires login after it."""
+    yield from _start("starttls", throwaway_cert)
+
+
+@pytest.fixture
+def implicit_tls_server(throwaway_cert) -> Iterator[FakeSmtpServer]:
+    """TLS from the first byte (port 465 style), throwaway certificate, login required."""
+    yield from _start("implicit", throwaway_cert)
+
+
+@pytest.fixture
 def closed_port() -> int:
     """A loopback port nothing listens on."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+@pytest.fixture
+def bus(redis, notifier_db: Database) -> EventBus:
+    """The event bus as the notifier itself uses it: through the notifier's own role."""
+    return EventBus(redis, notifier_db)
 
 
 @pytest.fixture
@@ -142,19 +244,21 @@ async def insert_notification(
     status: str = "pending",
     attempts: int = 0,
     seq: int | None = None,
+    threshold: str | None = None,
 ) -> UUID:
     """A notification row written as the migrator, which owns the table."""
     new_id = uuid4()
     await execute(
         migrator,
         "INSERT INTO notifications(id, kind, payload, delivery_status, attempts,"
-        " source_event_seq) VALUES (:i, :k, CAST(:p AS jsonb), :s, :a, :q)",
+        " source_event_seq, threshold) VALUES (:i, :k, CAST(:p AS jsonb), :s, :a, :q, :t)",
         i=new_id,
         k=kind,
         p=payload,
         s=status,
         a=attempts,
         q=seq,
+        t=threshold,
     )
     return new_id
 

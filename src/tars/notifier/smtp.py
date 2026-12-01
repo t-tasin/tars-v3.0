@@ -1,5 +1,9 @@
 """Sending one message through the owner's mail server.
 
+A login is only ever sent over a verified TLS connection: implicit TLS (port 465 style) or
+STARTTLS, both with the certificate and host name checked. A plain connection is allowed
+only without credentials and only to a loopback host, which is what the tests use.
+
 Errors raised here describe the failure by class and SMTP reply code only. The server's reply
 text and the library's message are dropped, and the original exception is not chained, so
 neither the password nor anything the server said can reach a log, an event or a stored row.
@@ -8,21 +12,38 @@ neither the password nor anything the server said can reach a log, an event or a
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
+import ipaddress
 import re
 import smtplib
+import socket
 import ssl
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
+from typing import Any
 
 from pydantic import SecretStr
 
-TIMEOUT_SECONDS = 30
+# Per network operation, and for the whole send including connecting and logging in.
+OPERATION_TIMEOUT_SECONDS = 20
+DEADLINE_SECONDS = 60.0
 _ADDRESS = re.compile(r"[^\s<>,;\"'\\\x00-\x1f\x7f]+@[^\s<>,;\"'\\\x00-\x1f\x7f]+")
 
 
 class SmtpDeliveryError(Exception):
-    """A send that did not complete. The message is safe to store and to log."""
+    """A send that did not complete. The message is safe to store and to log.
+
+    `row_specific` is true when the server refused this message for its own content (a
+    permanent reply at the end of the message); the mail server itself is fine."""
+
+    def __init__(self, summary: str, *, row_specific: bool = False) -> None:
+        super().__init__(summary)
+        self.row_specific = row_specific
+
+
+class SmtpConfigError(ValueError):
+    """Mail settings that would send a login without encryption."""
 
 
 def check_address(address: str) -> str:
@@ -30,6 +51,36 @@ def check_address(address: str) -> str:
     if not _ADDRESS.fullmatch(address):
         raise ValueError("not a single plain mail address")
     return address
+
+
+def is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_transport(
+    host: str, username: str, password: str, *, starttls: bool, implicit_tls: bool
+) -> None:
+    """Refuse a connection that would send credentials unencrypted, or any unencrypted
+    connection to a host that is not this machine."""
+    if starttls or implicit_tls:
+        return
+    if username or password:
+        raise SmtpConfigError("credentials need TLS or STARTTLS")
+    if not is_loopback(host):
+        raise SmtpConfigError("a connection without TLS is allowed only to a loopback host")
+
+
+def _abort(sock: Any) -> None:
+    if sock is None:
+        return
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    sock.close()
 
 
 def _describe(exc: BaseException) -> str:
@@ -47,13 +98,27 @@ class SmtpSender:
         password: SecretStr,
         from_addr: str,
         starttls: bool = True,
+        *,
+        implicit_tls: bool = False,
+        ssl_context: ssl.SSLContext | None = None,
+        deadline_seconds: float = DEADLINE_SECONDS,
     ) -> None:
+        check_transport(
+            host,
+            username,
+            password.get_secret_value(),
+            starttls=starttls,
+            implicit_tls=implicit_tls,
+        )
         self._host = host
         self._port = port
         self._username = username
         self._password = password
         self._from = check_address(from_addr)
-        self._starttls = starttls
+        self._implicit_tls = implicit_tls
+        self._starttls = starttls and not implicit_tls
+        self._ssl_context = ssl_context
+        self._deadline = deadline_seconds
 
     def __repr__(self) -> str:
         return f"SmtpSender(host={self._host!r}, port={self._port!r})"
@@ -63,12 +128,20 @@ class SmtpSender:
             check_address(to_addr)
         except ValueError:
             raise SmtpDeliveryError("invalid recipient address") from None
+        state: dict[str, Any] = {}
         try:
-            await asyncio.to_thread(self._send_blocking, msg, to_addr)
+            await asyncio.wait_for(
+                asyncio.to_thread(self._send_blocking, msg, to_addr, state), self._deadline
+            )
+        except TimeoutError:
+            _abort(state.get("sock"))  # ends the thread's blocked read
+            raise SmtpDeliveryError("TimeoutError") from None
+        except smtplib.SMTPDataError as exc:
+            raise SmtpDeliveryError(_describe(exc), row_specific=exc.smtp_code >= 500) from None
         except (smtplib.SMTPException, OSError, ssl.SSLError, EOFError) as exc:
             raise SmtpDeliveryError(_describe(exc)) from None
 
-    def _send_blocking(self, msg: EmailMessage, to_addr: str) -> None:
+    def _send_blocking(self, msg: EmailMessage, to_addr: str, state: dict[str, Any]) -> None:
         outgoing = copy.deepcopy(msg)
         for name in ("From", "To", "Date", "Message-ID"):
             del outgoing[name]
@@ -76,11 +149,40 @@ class SmtpSender:
         outgoing["To"] = to_addr
         outgoing["Date"] = formatdate(localtime=False)
         outgoing["Message-ID"] = make_msgid(domain=self._from.rsplit("@", 1)[1])
-        with smtplib.SMTP(self._host, self._port, timeout=TIMEOUT_SECONDS) as client:
+        context = self._ssl_context or ssl.create_default_context()
+        client: smtplib.SMTP | None = None
+        try:
+            client = self._connect(context, state)
             client.ehlo()
             if self._starttls:
-                client.starttls(context=ssl.create_default_context())
+                client.starttls(context=context)
                 client.ehlo()
             if self._username:
                 client.login(self._username, self._password.get_secret_value())
             client.send_message(outgoing, from_addr=self._from, to_addrs=[to_addr])
+        finally:
+            # The message is the server's once it has accepted it; how the goodbye goes
+            # does not change that.
+            if client is not None:
+                try:
+                    client.quit()
+                except (smtplib.SMTPException, OSError):
+                    pass
+                finally:
+                    client.close()
+
+    def _connect(self, context: ssl.SSLContext, state: dict[str, Any]) -> smtplib.SMTP:
+        """Connect and read the greeting. The socket is kept in `state` so that a send that
+        runs past its deadline can be cut short from outside the thread."""
+        base = smtplib.SMTP_SSL if self._implicit_tls else smtplib.SMTP
+
+        class Client(base):  # type: ignore[valid-type, misc]
+            def _get_socket(self, host: str, port: int, timeout: float) -> Any:
+                sock = super()._get_socket(host, port, timeout)
+                state["sock"] = sock
+                return sock
+
+        options: dict[str, Any] = {"timeout": OPERATION_TIMEOUT_SECONDS}
+        if self._implicit_tls:
+            options["context"] = context
+        return Client(self._host, self._port, **options)

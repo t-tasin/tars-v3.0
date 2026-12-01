@@ -6,8 +6,8 @@ Sends notifications from the platform to the owner by email: the credit warnings
 by the credit monitor, and every alert raised by any producer. It reads and writes the
 `notifications` table; it never changes a limit or a budget.
 
-Process: `tars-notifier`. Database role: `tars_notifier` (reads `events`; inserts and reads
-`notifications`; updates only its delivery columns). `tars-notifier send-test` sends one
+Process: `tars-notifier`. Database role: `tars_notifier` (reads and appends `events`, never changes
+or deletes one; inserts and reads `notifications`; updates only its delivery columns). `tars-notifier send-test` sends one
 test message and exits 0 only when the mail server accepted it; it is the deploy check for
 the mail settings.
 
@@ -25,20 +25,36 @@ the mail settings.
 Server configuration only (the process's environment file), never the repository:
 `TARS_DATABASE_DSN`, `TARS_REDIS_URL`, `TARS_SMTP_HOST`, `TARS_SMTP_PORT` (587),
 `TARS_SMTP_USERNAME`, `TARS_SMTP_PASSWORD`, `TARS_SMTP_STARTTLS` (true),
+`TARS_SMTP_IMPLICIT_TLS` (false; true for port 465 style), `TARS_BUDGET_PATH` (only for the
+order of budget lines in a warning),
 `TARS_MAIL_FROM`, `TARS_OWNER_EMAIL`. A failure to load them names the variables, never
 their values.
 
 ## Delivery rules
 
-- One row per `alert.raised` event: the unique `source_event_seq` makes a restart, or two
-  runs at once, insert nothing twice. The position is the highest `source_event_seq` in the
-  table. No throttling.
+- A login is sent only over verified TLS (implicit TLS or STARTTLS, certificate and host name
+  checked). A connection without TLS is allowed only without credentials and only to a
+  loopback host (for tests); settings that say otherwise are refused at start. Every send has
+  an overall deadline.
+- Alert events are read with `type = 'alert.raised'` (index on `events (type, seq)`). One row
+  per event: the unique `source_event_seq` makes a restart, or two runs at once, insert
+  nothing twice. The position is the highest `source_event_seq` in the table, so unrelated
+  events never move it. It relies on the event bus committing events in sequence order, as
+  the bus guarantees; an event inserted by other means could be missed. No throttling.
+- One delivery run at a time: a session-level advisory lock (key `DELIVERY_LOCK`, distinct
+  from the event-append lock and the credit monitor's name-hashed locks) is taken for the run.
+  It belongs to the database session, so a crashed instance never blocks delivery.
 - A send is counted (`attempts`) before it is made. A failure stores a redacted `last_error`,
   logs `notifier.send_failed` and emits `notification.failed`; the fifth failed attempt sets
-  `failed`. A failed send ends that run, so a mail outage uses one attempt per run.
+  `failed`, as does a row whose attempts ran out without an outcome (also logged and
+  announced). A failure of the mail server ends the run, so an outage uses one attempt per
+  run; a message the server refuses for its own content fails alone.
+- The message is the server's once it has accepted it: an error while saying goodbye does not
+  make the send a failure.
 - At least once: if the process dies after the mail server accepted a message and before the
   row is marked sent, that message is sent again after the restart. The attempt limit bounds
   how often.
+- Order: credit warnings by threshold, then alerts by event sequence.
 
 ## Events in
 
@@ -53,7 +69,5 @@ their values.
 ## Events out
 
 - `notification.failed`: a send failed. Payload: `notification_id`, `kind`, `attempts`,
-  `final`, `error`. The notifier's database role cannot append to `events` today, so the
-  event is published on a best-effort basis: a refusal is logged as
-  `notifier.event_not_published`, and the row and the `notifier.send_failed` log line still
-  record the failure.
+  `final`, `error`. The row and the `notifier.send_failed` log line are written first; if
+  publishing fails it is logged as `notifier.event_not_published` and nothing else is lost.

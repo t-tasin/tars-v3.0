@@ -240,8 +240,17 @@ async def test_notifier_updates_only_delivery_columns(db_as):
     for statement in ("UPDATE notifications SET kind='x'", "DELETE FROM notifications"):
         with pytest.raises(InsufficientPrivilege):
             await execute(notifier, statement)
-    with pytest.raises(InsufficientPrivilege):
-        await execute(notifier, "INSERT INTO events(type,source,trace_id) VALUES ('a','b','c')")
+
+
+async def test_notifier_may_append_events_but_not_change_or_remove_them(db_as):
+    notifier = db_as("tars_notifier")
+    await execute(
+        notifier, "INSERT INTO events(type,source,trace_id) VALUES ('a','b',repeat('0',32))"
+    )
+    assert (await execute(notifier, "SELECT count(*) FROM events")) == [(1,)]
+    for statement in ("UPDATE events SET type='x'", "DELETE FROM events", "TRUNCATE events"):
+        with pytest.raises(InsufficientPrivilege):
+            await execute(notifier, statement)
 
 
 async def test_phoenix_role_has_no_access_to_core_tables(db_as):  # SEC-04

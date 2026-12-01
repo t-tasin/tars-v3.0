@@ -217,10 +217,53 @@ def test_a_very_long_alert_kind_keeps_the_subject_short():
 
 def test_nested_and_non_text_values_are_rendered_without_error():
     body = body_of(alert_row("something_new", {"n": 3, "d": {"a": [1, 2]}, "none": None}))
-    assert "n: 3" in body and "none: None" in body or "none: null" in body
+    assert "n: 3" in body and ("none: None" in body or "none: null" in body)
 
 
 def test_the_payload_is_not_changed_by_rendering():
     row = alert_row("something_new", {"detail": "a\nb"})
     render(row)
     assert row.payload["detail"] == "a\nb"
+
+
+def test_a_missing_cycle_confirmed_counts_as_not_confirmed():
+    payload = {k: v for k, v in THRESHOLD_PAYLOAD.items() if k != "cycle_confirmed"}
+    row = NotificationRow(
+        id=uuid4(), kind="credit_threshold", threshold=Decimal("0.5"), payload=payload
+    )
+    assert "Cycle end not yet confirmed by the owner" in body_of(row)
+
+
+def test_budget_lines_follow_the_configured_order_then_sorted_names():
+    row = threshold_row(by_line={"b_extra": "1", "reserve": "2", "trader": "3", "a_extra": "4"})
+    lines = [
+        x.strip() for x in render(row, line_order=["trader", "reserve"]).get_content().splitlines()
+    ]
+    shown = [x.split(":")[0] for x in lines if x.endswith(tuple("0123456789")) and ": $" in x]
+    names = [n for n in shown if n in {"b_extra", "reserve", "trader", "a_extra"}]
+    assert names == ["trader", "reserve", "a_extra", "b_extra"]
+
+
+def test_without_a_configured_order_lines_are_sorted_by_name():
+    row = threshold_row(by_line={"trader": "3", "autopilot_live": "1", "reserve": "2"})
+    body = body_of(row)
+    assert body.index("autopilot_live") < body.index("reserve") < body.index("trader")
+
+
+def test_a_huge_nested_value_is_cut_with_a_visible_marker():
+    deep: object = "leaf"
+    for _ in range(200):
+        deep = {"k": deep}
+    body = body_of(alert_row("something_new", {"big": list(range(1_000_000)), "deep": deep}))
+    assert "[truncated]" in body and len(body) < 5_000
+
+
+def test_too_many_fields_are_cut_with_a_visible_marker():
+    payload = {f"field_{i:03d}": "v" for i in range(200)}
+    body = body_of(alert_row("something_new", payload))
+    assert "truncated" in body and "field_199" not in body
+
+
+def test_a_long_value_ends_with_the_marker():
+    body = body_of(alert_row("something_new", {"detail": "a" * 1_000}))
+    assert "[truncated]" in body
