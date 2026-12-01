@@ -1,7 +1,6 @@
-import ipaddress
-import socket
 from collections.abc import Callable, Iterator
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from opentelemetry.trace import Tracer
@@ -21,51 +20,28 @@ from tests.gateway.helpers import (
     LocalServer,
     target,
 )
+from tests.gateway.network_guard import NetworkGuard
 from tests.ledger.conftest import budget, ledger, ledger_factory, seeded  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
 def no_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Fail any test that resolves a name or connects anywhere but the test containers.
-
-    Names are never looked up (an IP literal needs no lookup) and the only ports that may be
-    connected to are those of the database and cache containers the test itself uses. A
-    violation is recorded as well as raised, so code that swallows the error still fails the
-    test.
-    """
-    allowed_ports: set[int] = set()
+    """Fail any test that touches the network (see `NetworkGuard`). The containers' own
+    hosts and ports are read from the fixtures the test uses, not matched by pattern."""
+    hosts: set[str] = set()
+    ports: set[int] = set()
     if "migrated_db" in request.fixturenames:
-        allowed_ports.add(request.getfixturevalue("migrated_db").port)
+        pg = request.getfixturevalue("migrated_db")
+        hosts.add(pg.host)
+        ports.add(pg.port)
     if "redis_url" in request.fixturenames:
-        allowed_ports.add(int(request.getfixturevalue("redis_url").rsplit(":", 1)[1].split("/")[0]))
-    allowed_hosts = {"localhost", "127.0.0.1", "::1"}
-    violations: list[str] = []
-    real_getaddrinfo = socket.getaddrinfo
-    real_connect = socket.socket.connect
-
-    def getaddrinfo(host, *args, **kwargs):
-        name = host.decode() if isinstance(host, bytes) else host
-        try:
-            ipaddress.ip_address(name)
-        except (ValueError, TypeError):
-            if name not in allowed_hosts and not (
-                isinstance(name, str) and name.endswith(".local")
-            ):
-                violations.append(f"lookup of {name!r}")
-                raise OSError("name lookups are not allowed in gateway tests") from None
-        return real_getaddrinfo(host, *args, **kwargs)
-
-    def connect(self, address):
-        port = address[1] if isinstance(address, tuple) and len(address) > 1 else None
-        if port not in allowed_ports:
-            violations.append(f"connection to {address!r}")
-            raise OSError("network connections are not allowed in gateway tests")
-        return real_connect(self, address)
-
-    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(socket.socket, "connect", connect)
+        parsed = urlsplit(request.getfixturevalue("redis_url"))
+        hosts.add(parsed.hostname or "")
+        ports.add(parsed.port or 0)
+    guard = NetworkGuard(hosts, ports)
+    guard.install(monkeypatch)
     yield
-    assert violations == []
+    assert guard.violations == []
 
 
 @pytest.fixture
