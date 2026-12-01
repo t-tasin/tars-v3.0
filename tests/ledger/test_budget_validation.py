@@ -134,3 +134,23 @@ def test_hard_stop_is_exact_under_a_hostile_caller_context(tmp_path):
     ctx = decimal.Context(prec=4, rounding=decimal.ROUND_DOWN, traps=[])
     with decimal.localcontext(ctx):
         assert c.hard_stop_usd == Decimal("97.123456")
+
+
+def test_an_agent_sharing_a_line_with_a_run_capped_agent_needs_its_own_run_cap(tmp_path):
+    purposes = {"autopilot.": "a", "sandbox.passthrough": "a", "x.": "b"}
+    caps = {"autopilot": {"per_run_usd": "2", "per_day_usd": None}}
+    with pytest.raises(BudgetConfigError, match="sandbox"):
+        load_budget_config(write_budget(tmp_path, purpose_lines=purposes, agent_caps=caps))
+    caps["sandbox"] = {"per_run_usd": "2", "per_day_usd": None}
+    loaded = load_budget_config(write_budget(tmp_path, purpose_lines=purposes, agent_caps=caps))
+    assert loaded.agent_caps["sandbox"].per_run_usd == Decimal(2)
+
+
+def test_a_per_day_cap_alone_does_not_satisfy_the_shared_line_rule(tmp_path):
+    purposes = {"autopilot.": "a", "sandbox.passthrough": "a"}
+    caps = {
+        "autopilot": {"per_run_usd": "2", "per_day_usd": None},
+        "sandbox": {"per_run_usd": None, "per_day_usd": "5"},
+    }
+    with pytest.raises(BudgetConfigError, match="sandbox"):
+        load_budget_config(write_budget(tmp_path, purpose_lines=purposes, agent_caps=caps))

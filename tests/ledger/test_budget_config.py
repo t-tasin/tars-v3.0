@@ -46,6 +46,7 @@ def test_budget_lines_match_spec_and_sum_to_credit():  # COST-06
     assert sum(c.lines.values()) == c.credit_usd == 100
     assert c.hard_stop_usd == Decimal("97")
     assert c.agent_caps["autopilot"].per_run_usd == 2
+    assert c.agent_caps["sandbox"].per_run_usd == 2  # shares Autopilot's line, so its cap
 
 
 def test_budget_file_values():
@@ -54,6 +55,7 @@ def test_budget_file_values():
     assert c.hard_stop_margin_usd == 3
     assert c.thresholds == (Decimal("0.50"), Decimal("0.75"), Decimal("0.90"))
     assert c.agent_caps["autopilot"] == AgentCaps(per_run_usd=Decimal(2), per_day_usd=None)
+    assert c.agent_caps["sandbox"] == AgentCaps(per_run_usd=Decimal(2), per_day_usd=None)
     assert c.orphan_ttl == timedelta(minutes=15)
     assert all(isinstance(v, Decimal) for v in c.lines.values())
 

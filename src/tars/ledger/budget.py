@@ -129,6 +129,16 @@ def load_budget_config(path: Path) -> BudgetConfig:
     ghosts = set(raw.agent_caps) - agents
     if ghosts:
         raise BudgetConfigError(f"agent caps for agents with no purpose: {sorted(ghosts)}")
+    capped_agents = {a for a, c in raw.agent_caps.items() if c.per_run_usd is not None}
+    capped_lines = {line for k, line in raw.purpose_lines.items() if agent_of(k) in capped_agents}
+    uncapped = sorted(
+        {agent_of(k) for k, line in raw.purpose_lines.items() if line in capped_lines}
+        - capped_agents
+    )
+    if uncapped:
+        raise BudgetConfigError(
+            f"agents {uncapped} share a line with a per-run-capped agent and need a per-run cap"
+        )
     return BudgetConfig(
         version=raw.version,
         credit_usd=raw.credit_usd,

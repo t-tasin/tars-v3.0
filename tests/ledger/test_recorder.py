@@ -1,0 +1,124 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from tars.gateway.config import PriceTable, load_price_table
+from tars.ledger.errors import InvalidAmount
+from tars.ledger.recorder import LlmCallRecord, record_call
+from tests.db.helpers import InsufficientPrivilege, execute
+
+D = Decimal
+
+
+def record(**overrides) -> LlmCallRecord:
+    base = dict(
+        run_id=uuid4(),
+        purpose="core.smoke",
+        provider="anthropic",
+        model="m1",
+        alias="fast",
+        tokens_in=1000,
+        tokens_out=200,
+        cache_write=10,
+        cache_write_1h=20,
+        cache_read=30,
+        batch=True,
+        usd=D("0.0123"),
+        price_version="2031-03",
+        price_tier="upper",
+        latency_ms=1200,
+        ttft_ms=300,
+        tokens_per_second=45.5,
+        prompt_hash="abc123",
+        trace_id="a" * 32,
+        status="ok",
+        reservation_id=uuid4(),
+        escalated_from="fast-small",
+        budget_line="experiments",
+    )
+    return LlmCallRecord(**{**base, **overrides})
+
+
+async def test_every_column_is_recorded(db_as):  # COST-01
+    gateway = db_as("tars_gateway")
+    row = record()
+    call_id = await record_call(gateway, row)
+    got = await execute(
+        gateway,
+        "SELECT run_id, purpose, provider, model, alias, tokens_in, tokens_out, cache_write,"
+        " cache_write_1h, cache_read, batch, usd, price_version, price_tier, latency_ms, ttft_ms,"
+        " tokens_per_second, prompt_hash, trace_id, status, reservation_id, escalated_from,"
+        " budget_line FROM llm_calls WHERE id = :i",
+        i=call_id,
+    )
+    assert got == [
+        (
+            row.run_id, "core.smoke", "anthropic", "m1", "fast", 1000, 200, 10, 20, 30, True,
+            D("0.0123"), "2031-03", "upper", 1200, 300, 45.5, "abc123", "a" * 32, "ok",
+            row.reservation_id, "fast-small", "experiments",
+        )
+    ]  # fmt: skip
+
+
+async def test_recorded_row_keeps_its_price_version_after_table_change(db_as, tmp_path):  # COST-02
+    gateway = db_as("tars_gateway")
+    older = _table(tmp_path, "2031-03")
+    newer = _table(tmp_path, "2031-04")
+    first = await record_call(gateway, record(price_version=older.version, usd=D("0.5")))
+    # the price table changes; later calls carry the new version, the old row is untouched
+    await record_call(gateway, record(price_version=newer.version, usd=D("0.6")))
+    rows = await execute(gateway, "SELECT id, price_version, usd FROM llm_calls ORDER BY usd")
+    assert rows == [(first, "2031-03", D("0.5")), (rows[1][0], "2031-04", D("0.6"))]
+    with pytest.raises(InsufficientPrivilege):
+        await execute(gateway, "UPDATE llm_calls SET price_version = 'x'")
+
+
+async def test_local_call_has_no_price_version_and_costs_nothing(db_as):
+    gateway = db_as("tars_gateway")
+    call_id = await record_call(
+        gateway, record(provider="local", price_version=None, usd=D(0), price_tier="base")
+    )
+    assert await execute(
+        gateway, "SELECT price_version, usd FROM llm_calls WHERE id = :i", i=call_id
+    ) == [("local", D(0))]
+    with pytest.raises(ValueError, match="price version"):
+        await record_call(gateway, record(price_version=None, usd=D("0.01")))
+
+
+async def test_cost_is_rounded_up_never_down_and_negative_is_refused(db_as):
+    gateway = db_as("tars_gateway")
+    call_id = await record_call(gateway, record(usd=D("0.0000011")))
+    assert await execute(gateway, "SELECT usd FROM llm_calls WHERE id = :i", i=call_id) == [
+        (D("0.000002"),)
+    ]
+    with pytest.raises(ValueError, match="negative"):
+        await record_call(gateway, record(usd=D("-0.01")))
+    with pytest.raises(ValueError):
+        await record_call(gateway, record(usd=D("100000000")))
+
+
+@pytest.mark.parametrize("usd", [0.5, "0.5", 1, True, None, D("NaN"), D("Infinity")])
+async def test_a_cost_that_is_not_a_finite_decimal_is_refused(db_as, usd):
+    gateway = db_as("tars_gateway")
+    with pytest.raises(InvalidAmount):
+        await record_call(gateway, record(usd=usd))
+    assert await execute(gateway, "SELECT count(*) FROM llm_calls") == [(0,)]
+
+
+async def test_created_at_may_be_given(db_as):
+    gateway = db_as("tars_gateway")
+    at = datetime(2031, 3, 10, 12, tzinfo=UTC)
+    call_id = await record_call(gateway, record(created_at=at))
+    assert await execute(gateway, "SELECT created_at FROM llm_calls WHERE id = :i", i=call_id) == [
+        (at,)
+    ]
+
+
+def _table(directory: Path, version: str) -> PriceTable:
+    text = (Path(__file__).parents[1] / "fixtures" / "prices_fake.yaml").read_text()
+    path = directory / f"{version}.yaml"
+    path.write_text(text.replace("version: fake-2031-01-01", f"version: {version}"))
+    return load_price_table(path)
