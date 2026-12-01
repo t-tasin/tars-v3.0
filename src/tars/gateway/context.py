@@ -43,5 +43,8 @@ class Tasks:
         return task
 
     async def wait(self) -> None:
+        """Wait until every tracked task is done, including tasks started meanwhile. If this
+        wait is cancelled, the tasks keep running (they are shielded) and the cancellation is
+        raised."""
         while self._running:
-            await asyncio.gather(*list(self._running), return_exceptions=True)
+            await asyncio.shield(asyncio.gather(*list(self._running), return_exceptions=True))
