@@ -45,7 +45,7 @@ def readapi_db(db_as: Callable[[str], Database]) -> Database:
 
 @pytest.fixture
 def listener(redis: Redis, readapi_db: Database):
-    return bus_listener(EventBus(redis, readapi_db), readapi_db)
+    return bus_listener(EventBus(redis, readapi_db))
 
 
 @pytest.fixture

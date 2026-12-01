@@ -98,7 +98,7 @@ async def test_replay_then_live_has_no_gap_or_duplicate(db, app, auth, bus, redi
     """Events keep arriving while an old backlog is replayed in small pages."""
     small = create_app(
         readapi_db,
-        bus_listener(EventBus(redis, readapi_db), readapi_db),
+        bus_listener(EventBus(redis, readapi_db)),
         app.state.client_tokens,
         catchup_s=0.1,
         page_size=2,

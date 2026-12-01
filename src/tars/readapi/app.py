@@ -10,22 +10,38 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from tars.core.db import Database
+from tars.core.logging import get_logger
 from tars.ledger.errors import NoCurrentCycle
-from tars.ledger.reservations import current_cycle
-from tars.ledger.spend import cycle_spend
+from tars.ledger.reservations import current_cycle_in
+from tars.ledger.spend import cycle_spend_in
 from tars.readapi.encode import json_response
 from tars.readapi.metrics import NoDayColumn, UnknownMetric, read_metric
-from tars.readapi.stream import BusListener, event_stream
+from tars.readapi.stream import (
+    LISTENER_RETRY_S,
+    MAX_STREAMS,
+    RETRY_AFTER_S,
+    BusListener,
+    StreamHub,
+    event_stream,
+    tail_seq,
+)
+
+log = get_logger(__name__)
 
 DEFAULT_HOST = "127.0.0.1"
 
@@ -49,6 +65,20 @@ APPROVAL_COLUMNS = (
 )
 
 Limit = Annotated[int, Query(ge=1, le=5000)]
+Offset = Annotated[int, Query(ge=0, le=10_000_000)]
+
+
+@asynccontextmanager
+async def read_snapshot(db: Database) -> AsyncIterator[AsyncSession]:
+    """One read-only transaction on a single snapshot: every statement sees the database as
+    it was when the first one ran, and none can write."""
+    async with db.session() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        yield session
+
+
+_STATUS_CODES = {401: "unauthorized", 404: "not_found", 405: "method_not_allowed"}
+_GENERIC = {"Not Found", "Method Not Allowed", "Unauthorized"}
 
 
 async def _rows(db: Database, sql: str, **params: Any) -> list[dict[str, Any]]:
@@ -76,13 +106,44 @@ def create_app(
     heartbeat_s: float = 15.0,
     catchup_s: float = 5.0,
     page_size: int = 500,
+    max_streams: int = MAX_STREAMS,
+    listener_retry_s: float = LISTENER_RETRY_S,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> FastAPI:
-    """`client_tokens` maps a client name to the SHA-256 (hex) of its bearer token."""
+    """`client_tokens` maps a client name to the SHA-256 (hex) of its bearer token, never the
+    token itself. `bus_listener` yields one item per live wake-up (the items are ignored)."""
     app = FastAPI(title="TARS read API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.db = db
     app.state.client_tokens = dict(client_tokens)
     app.state.heartbeat_s = heartbeat_s
+    hub = StreamHub(bus_listener, max_streams=max_streams, retry_s=listener_retry_s)
+    app.state.hub = hub
+
+    # Error bodies are fixed codes and parameter names. They never repeat what the client sent.
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError) -> Response:
+        parameters = [
+            {
+                "in": str(err["loc"][0]) if err["loc"] else "request",
+                "name": str(err["loc"][1]) if len(err["loc"]) > 1 else "",
+                "code": str(err["type"]),
+            }
+            for err in exc.errors()
+        ]
+        return json_response({"error": "invalid_request", "parameters": parameters}, 422)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException) -> Response:
+        code = _STATUS_CODES.get(exc.status_code) if exc.detail in _GENERIC else str(exc.detail)
+        response = json_response({"error": code or "error"}, exc.status_code)
+        for key, value in (exc.headers or {}).items():
+            response.headers[key] = value
+        return response
+
+    @app.exception_handler(Exception)
+    async def unexpected(request: Request, exc: Exception) -> Response:
+        log.error("readapi.unhandled_error", error=type(exc).__name__)
+        return json_response({"error": "internal_error"}, 500)
 
     def authenticate(request: Request) -> str:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -122,13 +183,16 @@ def create_app(
         return json_response(rows[0])
 
     @router.get("/runs/{run_id}/stages")
-    async def get_stages(run_id: UUID) -> Response:
+    async def get_stages(run_id: UUID, limit: Limit = 500, offset: Offset = 0) -> Response:
         if not await _rows(db, "SELECT 1 FROM runs WHERE id = :id", id=run_id):
             raise HTTPException(404, "no such run")
         rows = await _rows(
             db,
-            f"SELECT {STAGE_COLUMNS} FROM run_stages WHERE run_id = :id ORDER BY started_at, id",
+            f"SELECT {STAGE_COLUMNS} FROM run_stages WHERE run_id = :id"
+            " ORDER BY started_at, id LIMIT :limit OFFSET :offset",
             id=run_id,
+            limit=limit,
+            offset=offset,
         )
         return json_response({"items": rows})
 
@@ -152,30 +216,40 @@ def create_app(
 
     @router.get("/budgets/current")
     async def budgets_current() -> Response:
-        try:
-            view = await current_cycle(db)
-        except NoCurrentCycle:
-            raise HTTPException(404, "no billing cycle has been set up") from None
-        start = view.charging.start
-        (cycle,) = await _rows(
-            db,
-            "SELECT credit_usd, hard_stop_usd, reserved_usd, spent_usd FROM budget_cycles"
-            " WHERE cycle_start = :s",
-            s=start,
-        )
-        lines = await _rows(
-            db,
-            "SELECT line, cap_usd, reserved_usd, spent_usd FROM budget_lines"
-            " WHERE cycle_start = :s ORDER BY line",
-            s=start,
-        )
-        spend = await cycle_spend(db, start)
+        async with read_snapshot(db) as session:
+            try:
+                view = await current_cycle_in(session)
+            except NoCurrentCycle:
+                raise HTTPException(404, "no billing cycle has been set up") from None
+            start = view.charging.start
+            cycle = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT credit_usd, hard_stop_usd, reserved_usd, spent_usd"
+                            " FROM budget_cycles WHERE cycle_start = :s"
+                        ),
+                        {"s": start},
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            line_rows = await session.execute(
+                text(
+                    "SELECT line, cap_usd, reserved_usd, spent_usd FROM budget_lines"
+                    " WHERE cycle_start = :s ORDER BY line"
+                ),
+                {"s": start},
+            )
+            lines = [dict(r) for r in line_rows.mappings()]
+            spend = await cycle_spend_in(session, start)
         pending = view.pending
         charging = {
             "cycle_start": start,
             "cycle_end": view.charging.end,
             "confirmed": view.charging.confirmed,
-            **cycle,
+            **dict(cycle),
             "effective_spend_usd": spend.effective_usd,
             "ledger_usd": spend.ledger_usd,
             "provider_reconciled_usd": spend.provider_reconciled_usd,
@@ -203,14 +277,18 @@ def create_app(
         return json_response({"items": rows})
 
     @router.get("/experiments/{experiment_id}/results")
-    async def experiment_results(experiment_id: UUID) -> Response:
+    async def experiment_results(
+        experiment_id: UUID, limit: Limit = 500, offset: Offset = 0
+    ) -> Response:
         if not await _rows(db, "SELECT 1 FROM experiments WHERE id = :id", id=experiment_id):
             raise HTTPException(404, "no such experiment")
         rows = await _rows(
             db,
             f"SELECT {RESULT_COLUMNS} FROM eval_results WHERE experiment_id = :id"
-            " ORDER BY task_id, attempt",
+            " ORDER BY task_id, attempt LIMIT :limit OFFSET :offset",
             id=experiment_id,
+            limit=limit,
+            offset=offset,
         )
         return json_response({"items": rows})
 
@@ -259,12 +337,22 @@ def create_app(
         after: int | None = None
         if raw is not None:
             if not _LAST_EVENT_ID.fullmatch(raw.strip()):
-                raise HTTPException(400, "Last-Event-ID must be a sequence number")
+                raise HTTPException(400, "invalid_last_event_id")
             after = int(raw)
+        slot = hub.reserve()
+        if slot is None:
+            raise HTTPException(503, "too_many_streams", {"Retry-After": str(RETRY_AFTER_S)})
+        try:
+            if after is not None and after > await tail_seq(db):
+                raise HTTPException(409, "last_event_id_ahead_of_log")
+        except BaseException:
+            slot.release()
+            raise
         return StreamingResponse(
             event_stream(
                 db,
-                bus_listener,
+                hub,
+                slot,
                 after=after,
                 run_id=run_id,
                 heartbeat_s=heartbeat_s,
@@ -273,6 +361,7 @@ def create_app(
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            background=BackgroundTask(slot.release),
         )
 
     app.include_router(router)

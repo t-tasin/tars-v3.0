@@ -237,3 +237,34 @@ async def test_cache_hit_share_counts_one_hour_cache_writes_as_input(client, mig
     await execute(migrator, "UPDATE llm_calls SET cache_write_1h = 200")
     (item,) = (await client.get("/v1/metrics/cache_hit_share")).json()["items"]
     assert D(item["cache_hit_share"]) == D("0.25")
+
+
+async def test_opposite_gaps_in_two_workspaces_do_not_cancel_in_the_gross_figures(client, migrator):
+    from tests.ledger.helpers import insert_reconciliation
+
+    # w1: ledger 10, provider 5 (delta -5); w2: ledger 0, provider 5 (delta +5)
+    await insert_reconciliation(migrator, date(2031, 3, 10), "m1", "10", "5", "w1")
+    await insert_reconciliation(migrator, date(2031, 3, 10), "m1", "0", "5", "w2")
+    (item,) = (await client.get("/v1/metrics/ledger_provider_delta")).json()["items"]
+    # the net columns keep their meaning: totals over workspaces, where gaps can cancel
+    assert (item["ledger_usd"], item["provider_usd"], item["delta"]) == (
+        "10.000000", "10.000000", "0.000000",
+    )  # fmt: skip
+    assert D(item["delta_ratio"]) == 0
+    # the gross columns show both gaps
+    assert item["gross_delta"] == "10.000000"
+    assert D(item["gross_delta_ratio"]) == 1
+
+
+async def test_a_zero_provider_total_with_spend_in_the_ledger_has_a_null_ratio(client, migrator):
+    from tests.ledger.helpers import insert_reconciliation
+
+    await insert_reconciliation(migrator, date(2031, 3, 10), "m2", "5", "0", "w1")
+    await insert_reconciliation(migrator, date(2031, 3, 10), "m3", "0", "0", "w1")
+    items = (await client.get("/v1/metrics/ledger_provider_delta")).json()["items"]
+    by_model = {i["model"]: i for i in items}
+    breach = by_model["m2"]
+    assert breach["delta"] == "-5.000000" and breach["gross_delta"] == "5.000000"
+    assert breach["delta_ratio"] is None and breach["gross_delta_ratio"] is None
+    quiet = by_model["m3"]
+    assert D(quiet["delta_ratio"]) == 0 and D(quiet["gross_delta_ratio"]) == 0

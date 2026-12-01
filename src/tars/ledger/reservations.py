@@ -147,22 +147,24 @@ async def ensure_cycle(
         return bounds
 
 
-async def current_cycle(db: Database) -> CycleView:
-    """The charging cycle and the pending proposal, by plain SELECTs: nothing is created."""
-    async with db.session() as session:
-        rows = (
-            await session.execute(
-                text(
-                    "SELECT cycle_start, cycle_end, confirmed FROM budget_cycles"
-                    " ORDER BY cycle_start"
-                )
-            )
-        ).all()
+async def current_cycle_in(session: AsyncSession) -> CycleView:
+    """`current_cycle` inside the caller's transaction (plain SELECTs, nothing is created)."""
+    rows = (
+        await session.execute(
+            text("SELECT cycle_start, cycle_end, confirmed FROM budget_cycles ORDER BY cycle_start")
+        )
+    ).all()
     confirmed = [CycleBounds(r[0], r[1], True) for r in rows if r[2]]
     pending = [CycleBounds(r[0], r[1], False) for r in rows if not r[2]]
     if not confirmed:
         raise NoCurrentCycle
     return CycleView(confirmed[-1], pending[-1] if pending else None)
+
+
+async def current_cycle(db: Database) -> CycleView:
+    """The charging cycle and the pending proposal, by plain SELECTs: nothing is created."""
+    async with db.session() as session:
+        return await current_cycle_in(session)
 
 
 class Ledger:

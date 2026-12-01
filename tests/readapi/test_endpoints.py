@@ -210,3 +210,63 @@ async def test_budgets_current_creates_nothing(client, migrator, seeded_pending_
 
 def test_default_bind_address_is_loopback():
     assert DEFAULT_HOST == "127.0.0.1"
+
+
+async def test_stage_and_result_lists_are_bounded_and_pageable(client, migrator, seeded):
+    page = (await client.get(f"/v1/runs/{RUN_A}/stages", params={"limit": 1})).json()["items"]
+    rest = (await client.get(f"/v1/runs/{RUN_A}/stages", params={"limit": 1, "offset": 1})).json()[
+        "items"
+    ]
+    assert [s["stage"] for s in page + rest] == ["fetch", "draft"]
+    assert (await client.get(f"/v1/runs/{RUN_A}/stages", params={"offset": 5})).json() == {
+        "items": []
+    }
+    for path in (f"/v1/runs/{RUN_A}/stages", f"/v1/experiments/{EXPERIMENT}/results"):
+        assert (await client.get(path, params={"limit": 0})).status_code == 422
+        assert (await client.get(path, params={"limit": 5001})).status_code == 422
+        assert (await client.get(path, params={"offset": -1})).status_code == 422
+    first = (await client.get(f"/v1/experiments/{EXPERIMENT}/results", params={"limit": 1})).json()[
+        "items"
+    ]
+    assert len(first) == 1
+    beyond = (
+        await client.get(f"/v1/experiments/{EXPERIMENT}/results", params={"offset": 1})
+    ).json()["items"]
+    assert beyond == []
+
+
+async def test_a_large_stage_list_is_cut_at_the_default_limit(client, migrator, seeded):
+    await execute(
+        migrator,
+        "INSERT INTO run_stages(run_id, stage, status) SELECT :r, 's' || g, 'succeeded'"
+        " FROM generate_series(1, 700) g",
+        r=RUN_B,
+    )
+    items = (await client.get(f"/v1/runs/{RUN_B}/stages")).json()["items"]
+    assert len(items) == 500
+    more = (await client.get(f"/v1/runs/{RUN_B}/stages", params={"limit": 5000})).json()["items"]
+    assert len(more) == 700
+
+
+async def test_budget_snapshot_is_one_read_only_repeatable_read_transaction(
+    readapi_db, migrator, seeded_cycle
+):
+    from tars.readapi.app import read_snapshot
+
+    async with read_snapshot(readapi_db) as session:
+        from sqlalchemy import text
+
+        shown = (await session.execute(text("SHOW transaction_isolation"))).scalar_one()
+        read_only = (await session.execute(text("SHOW transaction_read_only"))).scalar_one()
+        assert (shown, read_only) == ("repeatable read", "on")
+        before = (await session.execute(text("SELECT count(*) FROM budget_cycles"))).scalar_one()
+        # another connection commits a new cycle while the snapshot is open
+        await execute(
+            migrator,
+            "INSERT INTO budget_cycles(cycle_start, cycle_end, confirmed)"
+            " VALUES ('2031-04-05T00:00Z', '2031-05-05T00:00Z', false)",
+        )
+        after = (await session.execute(text("SELECT count(*) FROM budget_cycles"))).scalar_one()
+        assert before == after == 1
+        with pytest.raises(DBAPIError):
+            await session.execute(text("DELETE FROM runs"))
