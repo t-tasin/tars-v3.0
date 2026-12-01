@@ -27,6 +27,9 @@ def test_run_args_contain_every_required_setting():  # CORE-17
     for token in ("--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only"):
         assert token in args
     assert _pair(args, "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m")
+    assert _pair(
+        args, "--tmpfs", "/home/sandbox:rw,exec,nosuid,size=512m,uid=10001,gid=10001,mode=0700"
+    )
     assert _pair(args, "--user", "10001:10001")
     assert _pair(args, "--cpus", "2.0")
     assert _pair(args, "--memory", "4g")
@@ -39,7 +42,7 @@ def test_run_args_contain_every_required_setting():  # CORE-17
         "ANTHROPIC_BASE_URL=http://egress:8101",
         f"ANTHROPIC_API_KEY={TOKEN}",
         f"TARS_RUN_TOKEN={TOKEN}",
-        "HOME=/work/.home",
+        "HOME=/home/sandbox",
     ):
         assert _pair(args, "-e", env)
     assert _pair(args, "--name", "tars-sbx-test")
@@ -95,17 +98,16 @@ async def test_patch_hash_matches_patch(tmp_repo: Path, fake_docker: FakeDocker)
     assert "fake container output" in result.logs
 
 
-async def test_patch_includes_new_files_and_excludes_home(
+async def test_patch_includes_files_the_attempt_created(
     tmp_repo: Path, fake_docker: FakeDocker
 ):  # CORE-19
-    (tmp_repo / ".home").mkdir()
-    (tmp_repo / ".home" / "cache").write_text("scratch")
-    (tmp_repo / "new.txt").write_text("brand new\n")
+    (tmp_repo / "before.txt").write_text("present before the attempt\n")
+    fake_docker.sandbox_runs("echo brand new > new.txt; rm before.txt")
     result = await run_attempt(
         fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
     )
     assert "b/new.txt" in result.patch
-    assert ".home" not in result.patch
+    assert "deleted file mode" in result.patch and "a/before.txt" in result.patch
 
 
 async def test_run_attempt_passes_command_after_image(tmp_repo: Path, fake_docker: FakeDocker):

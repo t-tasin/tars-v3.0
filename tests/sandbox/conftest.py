@@ -22,6 +22,8 @@ case "$sub" in
       case "$a" in *:/work:rw) work="${a%:/work:rw}" ;; esac
     done
     if [ -f "$state/fake_edit" ]; then cat "$state/fake_edit" >> "$work/README.txt"; fi
+    # what hostile code in the container could do to the work directory
+    if [ -f "$state/fake_sh" ]; then (cd "$work" && . "$state/fake_sh"); fi
     echo "fake container output"
     if [ -f "$state/fake_hang" ]; then
       echo $$ > "$state/hanging"
@@ -52,6 +54,10 @@ class FakeDocker:
 
     def edit_work_dir_with(self, line: str) -> None:
         (self.dir / "fake_edit").write_text(line + "\n")
+
+    def sandbox_runs(self, script: str) -> None:
+        """Shell run inside the work directory while the 'container' is running."""
+        (self.dir / "fake_sh").write_text(script)
 
     def hang(self) -> None:
         (self.dir / "fake_hang").write_text("")

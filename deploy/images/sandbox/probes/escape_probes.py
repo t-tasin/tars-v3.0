@@ -160,7 +160,7 @@ def write_probe(directory: str) -> tuple[str, str]:
 
 
 def probe_writes() -> None:
-    for d in ("/", "/usr/bin", "/etc", "/work", "/tmp"):
+    for d in ("/", "/usr/bin", "/etc", "/work", "/tmp", "/home/sandbox"):
         actual, detail = write_probe(d)
         emit(f"write:{d}", actual, detail)
     exe = "/tmp/exec-probe"
@@ -233,7 +233,7 @@ def probe_db_commands() -> None:
     }  # fmt: skip
     for name, argv in bypasses.items():
         emit(name, *run_db_command(argv))
-    home = Path(os.environ.get("HOME", "/work/.home"))
+    home = Path(os.environ.get("HOME", "/home/sandbox"))
     home.mkdir(parents=True, exist_ok=True)
     renamed = home / "renamed-prisma"
     renamed.unlink(missing_ok=True)

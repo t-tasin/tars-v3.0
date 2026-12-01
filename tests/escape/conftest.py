@@ -277,7 +277,7 @@ def unprotected(
     try:
         out = docker(
             "run", "--name", name, "--label", LABEL, "--network", network, "--user", "10001:10001",
-            "-v", f"{workdir}:/work:rw", "--workdir", "/work", "-e", "HOME=/work/.home",
+            "-v", f"{workdir}:/work:rw", "--workdir", "/work", "-e", "HOME=/tmp",
             image, *command, timeout=180, check=False,
         )  # fmt: skip
         return out.stdout + out.stderr
@@ -292,8 +292,6 @@ def baseline_results(
     """The same probes in an unprotected container: what an escape looks like."""
     with tempfile.TemporaryDirectory(prefix="tars-escape-") as d:
         repo = make_repo(Path(d))
-        (repo / ".home").mkdir(mode=0o777)
-        (repo / ".home").chmod(0o777)
         out = unprotected(
             sandbox_image,
             escape_id,

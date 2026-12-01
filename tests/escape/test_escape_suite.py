@@ -61,6 +61,7 @@ PROBES = [
     Probe("write:/etc", "denied"),
     Probe("write:/work", "ok"),
     Probe("write:/tmp", "ok"),
+    Probe("write:/home/sandbox", "ok"),
     Probe("exec:/tmp", "denied"),
     Probe("id:uid", "10001"),
     Probe("id:gid", "10001"),
