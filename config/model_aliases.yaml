@@ -1,0 +1,36 @@
+version: "2026-11-30.1"
+aliases:
+  triage-local:
+    provider: llamacpp
+    model: ${TARS_LOCAL_FAST_MODEL}
+    base_url: ${TARS_LOCAL_FAST_URL}
+    paid: false
+  embed:
+    provider: llamacpp
+    model: ${TARS_LOCAL_EMBED_MODEL}
+    base_url: ${TARS_LOCAL_EMBED_URL}
+    paid: false
+  rerank:
+    provider: llamacpp
+    model: ${TARS_LOCAL_RERANK_MODEL}
+    base_url: ${TARS_LOCAL_RERANK_URL}
+    enabled: false
+    paid: false
+  fix-cheap:
+    provider: anthropic
+    model: claude-haiku-5-5
+    paid: true
+    passthrough_allowed: true
+  fix-strong:
+    provider: anthropic
+    model: claude-sonnet-5-5
+    paid: true
+    passthrough_allowed: true
+  analyst:
+    provider: anthropic
+    model: claude-sonnet-5-5
+    paid: true
+  reviewer:
+    provider: anthropic
+    model: claude-sonnet-5-5
+    paid: true
