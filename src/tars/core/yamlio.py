@@ -16,7 +16,17 @@ an earlier one. The loader here:
 from __future__ import annotations
 
 import re
-from decimal import Decimal
+from decimal import (
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DivisionByZero,
+    Inexact,
+    InvalidOperation,
+    Overflow,
+    Rounded,
+    Underflow,
+)
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +35,18 @@ import yaml
 _PLAIN_INT = re.compile(r"^[-+]?(?:0|[1-9][0-9]*)$")
 _PLAIN_DECIMAL = re.compile(r"^[-+]?(?:0|[1-9][0-9]*)\.[0-9]+$")
 _PLAIN_NUMBER = re.compile(r"^[-+]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+MAX_FRACTION_DIGITS = 12
+MAX_INTEGER_DIGITS = 18
+
+# Exact arithmetic: ample precision, and any rounding or other numeric trouble raises.
+# Money limited to the digits above always fits, so nothing here ever rounds.
+EXACT_CONTEXT = Context(
+    prec=60,
+    rounding=ROUND_HALF_EVEN,
+    Emin=-999,
+    Emax=999,
+    traps=[Inexact, Rounded, InvalidOperation, DivisionByZero, Overflow, Underflow],
+)
 _INT_TAG = "tag:yaml.org,2002:int"
 _FLOAT_TAG = "tag:yaml.org,2002:float"
 
@@ -93,11 +115,26 @@ def to_money(value: object) -> Decimal:
     elif isinstance(value, int):
         result = Decimal(value)
     elif isinstance(value, str):
-        if not _PLAIN_NUMBER.match(value):
+        if not _PLAIN_NUMBER.fullmatch(value):
             raise ValueError(f"{value!r} is not a plain decimal number")
         result = Decimal(value)
     else:
         raise TypeError(f"money must be a string, int or Decimal, not {type(value).__name__}")
-    if not result.is_finite():
-        raise ValueError("money must be finite")
+    check_money_digits(result)
     return result
+
+
+def check_money_digits(value: Decimal) -> None:
+    """Refuse a value that is not finite or has more digits than money may carry
+    (12 after the point, 18 before it), so exact arithmetic on it can never round."""
+    if not value.is_finite():
+        raise ValueError("money must be finite")
+    sign, digits, exponent = value.as_tuple()
+    assert isinstance(exponent, int)
+    fraction = max(0, -exponent)
+    integer = max(0, len(digits) + exponent)
+    if fraction > MAX_FRACTION_DIGITS or integer > MAX_INTEGER_DIGITS:
+        raise ValueError(
+            f"money has too many digits (at most {MAX_INTEGER_DIGITS} before and "
+            f"{MAX_FRACTION_DIGITS} after the point)"
+        )

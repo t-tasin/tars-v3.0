@@ -17,15 +17,10 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import (
     ROUND_CEILING,
-    ROUND_HALF_EVEN,
     Context,
     Decimal,
-    DivisionByZero,
-    Inexact,
     InvalidOperation,
     Overflow,
-    Rounded,
-    Underflow,
     localcontext,
 )
 from pathlib import Path
@@ -35,20 +30,15 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
-from tars.core.yamlio import load_yaml_file, to_money
+from tars.core.yamlio import EXACT_CONTEXT, check_money_digits, load_yaml_file, to_money
 
 Tier = Literal["base", "upper"]
 InputRate = Literal["input", "cache_write_5m", "max_input_side"]
 
 _MICRO = Decimal("0.000001")
-# Exact arithmetic: ample precision, and any rounding or other numeric trouble raises.
-_EXACT = Context(
-    prec=60,
-    rounding=ROUND_HALF_EVEN,
-    Emin=-999,
-    Emax=999,
-    traps=[Inexact, Rounded, InvalidOperation, DivisionByZero, Overflow, Underflow],
-)
+_INPUT_RATES = ("input", "cache_write_5m", "max_input_side")
+_TIERS = ("base", "upper")
+_EXACT = EXACT_CONTEXT
 # For the one deliberate rounding: round up, never trapping on the rounding itself.
 _ROUND_UP = Context(
     prec=60, rounding=ROUND_CEILING, Emin=-999, Emax=999, traps=[InvalidOperation, Overflow]
@@ -155,6 +145,10 @@ class PriceSet:
                 raise PriceTableError(f"{name} must be a finite Decimal")
             if value <= 0:
                 raise PriceTableError(f"{name} must be greater than zero")
+            try:
+                check_money_digits(value)
+            except ValueError as exc:
+                raise PriceTableError(f"{name}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -249,7 +243,14 @@ class PriceTable:
     incomplete: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
-        if not 0 < self.batch_multiplier <= 1:
+        m = self.batch_multiplier
+        if not isinstance(m, Decimal) or not m.is_finite():
+            raise PriceTableError("batch_multiplier must be a finite Decimal")
+        try:
+            check_money_digits(m)
+        except ValueError as exc:
+            raise PriceTableError(f"batch_multiplier: {exc}") from exc
+        if not 0 < m <= 1:
             raise PriceTableError("batch_multiplier must be above 0 and at most 1")
         object.__setattr__(self, "models", MappingProxyType(dict(self.models)))
         object.__setattr__(self, "incomplete", frozenset(self.incomplete))
@@ -331,6 +332,10 @@ class PriceTable:
         `TierBoundError` unless that number is at or below the threshold, because a
         larger request could be billed at the upper tier and exceed the bound.
         """
+        if input_rate not in _INPUT_RATES:
+            raise ValueError(f"input_rate must be one of {_INPUT_RATES}, not {input_rate!r}")
+        if tier not in _TIERS:
+            raise ValueError(f"tier must be one of {_TIERS}, not {tier!r}")
         _count(input_bytes, "input_bytes")
         _count(max_tokens, "max_tokens")
         if counted_prompt_tokens is not None:
@@ -358,7 +363,7 @@ class PriceTable:
                 )
             elif input_rate == "cache_write_5m":
                 rate = p.cache_write_5m_per_mtok
-            else:
+            else:  # "input"; every other value was refused above
                 rate = p.input_per_mtok * mult
             return _per_mtok(input_side, rate) + _per_mtok(max_tokens, p.output_per_mtok * mult)
 

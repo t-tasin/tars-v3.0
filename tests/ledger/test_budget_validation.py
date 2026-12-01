@@ -110,3 +110,27 @@ def test_cycle_end_given_with_an_offset_must_still_be_midnight_utc():
     env = {**FIRST, "TARS_CYCLE_END_AT": "2031-04-05T00:00:00-05:00"}
     with pytest.raises(CycleConfigError):
         load_cycle_config(env)
+
+
+def test_purpose_key_with_a_trailing_newline_is_refused(tmp_path):
+    with pytest.raises(BudgetConfigError, match="purpose"):
+        load_budget_config(write_budget(tmp_path, purpose_lines={"x.\n": "a"}))
+
+
+def test_line_sum_check_is_exact_under_a_hostile_caller_context(tmp_path):
+    import decimal
+
+    path = write_budget(tmp_path, lines={"a": "60", "b": "40.000001"})
+    ctx = decimal.Context(prec=4, rounding=decimal.ROUND_DOWN, traps=[])
+    with decimal.localcontext(ctx), pytest.raises(BudgetConfigError, match="sum"):
+        load_budget_config(path)
+
+
+def test_hard_stop_is_exact_under_a_hostile_caller_context(tmp_path):
+    import decimal
+
+    path = write_budget(tmp_path, credit_usd="100.123456", lines={"a": "60.123456", "b": "40"})
+    c = load_budget_config(path)
+    ctx = decimal.Context(prec=4, rounding=decimal.ROUND_DOWN, traps=[])
+    with decimal.localcontext(ctx):
+        assert c.hard_stop_usd == Decimal("97.123456")

@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated
@@ -14,7 +14,7 @@ from typing import Annotated
 import yaml
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
-from tars.core.yamlio import load_yaml_file, to_money
+from tars.core.yamlio import EXACT_CONTEXT, load_yaml_file, to_money
 
 
 class BudgetConfigError(Exception):
@@ -58,7 +58,8 @@ class BudgetConfig:
 
     @property
     def hard_stop_usd(self) -> Decimal:
-        return self.credit_usd - self.hard_stop_margin_usd
+        with localcontext(EXACT_CONTEXT):
+            return self.credit_usd - self.hard_stop_margin_usd
 
     def line_for_purpose(self, purpose: str) -> str:
         """The line of the longest matching prefix in `purpose_lines`."""
@@ -105,12 +106,14 @@ def load_budget_config(path: Path) -> BudgetConfig:
         raise BudgetConfigError(f"invalid budget file {path.name}: {exc}") from exc
     if raw.hard_stop_margin_usd >= raw.credit_usd:
         raise BudgetConfigError("the hard-stop margin must be below the credit")
-    if sum(raw.lines.values(), Decimal(0)) != raw.credit_usd:
+    with localcontext(EXACT_CONTEXT):
+        lines_total = sum(raw.lines.values(), Decimal(0))
+    if lines_total != raw.credit_usd:
         raise BudgetConfigError("the lines must sum exactly to the credit")
     ts = raw.thresholds
     if any(not 0 < t < 1 for t in ts) or any(a >= b for a, b in zip(ts, ts[1:], strict=False)):
         raise BudgetConfigError("thresholds must be strictly ascending fractions between 0 and 1")
-    bad_keys = [k for k in raw.purpose_lines if not _PURPOSE_KEY.match(k)]
+    bad_keys = [k for k in raw.purpose_lines if not _PURPOSE_KEY.fullmatch(k)]
     if bad_keys:
         raise BudgetConfigError(f"purpose keys must be an agent prefix or full name: {bad_keys}")
     unknown = set(raw.purpose_lines.values()) - set(raw.lines)
