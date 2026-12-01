@@ -4,13 +4,19 @@ version = "0.1.0"
 description = "A small, self-hosted agent platform."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
+    "pydantic-settings>=2.16.3",
+    "sqlalchemy[asyncio]>=2.1.9",
+]
 
 [dependency-groups]
 dev = [
     "pytest",
     "pytest-asyncio",
     "ruff",
+    "testcontainers[postgres]>=4.15.0",
 ]
 
 [build-system]
