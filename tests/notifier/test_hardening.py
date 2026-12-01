@@ -33,7 +33,7 @@ def message() -> EmailMessage:
     return msg
 
 
-# I-1: the relay reads alert rows only -----------------------------------------------------
+# the relay reads alert rows only -----------------------------------------------------
 
 
 async def test_the_relay_reads_only_alert_rows(notifier_db, bus, monkeypatch):
@@ -65,7 +65,7 @@ async def test_the_events_table_has_an_index_on_type_and_seq(migrator):
     assert any("(type, seq)" in r[0] for r in rows)
 
 
-# I-2: one delivery run at a time ----------------------------------------------------------
+# one delivery run at a time ----------------------------------------------------------
 
 
 class GatedSender:
@@ -118,7 +118,7 @@ async def test_a_dead_holder_does_not_block_delivery(db_as, migrator, bus, recor
     assert await deliver_pending(db_as("tars_notifier"), recording_sender, OWNER, bus) == 1
 
 
-# I-3: logins only over verified TLS --------------------------------------------------------
+# logins only over verified TLS --------------------------------------------------------
 
 
 def test_plaintext_with_a_password_to_a_remote_host_is_refused_before_connecting(closed_port):
@@ -204,7 +204,7 @@ async def test_a_send_has_an_overall_deadline():
         server.close()
 
 
-# M-1: acceptance is success, whatever QUIT says -------------------------------------------
+# acceptance is success, whatever QUIT says -------------------------------------------
 
 
 async def test_an_error_on_quit_after_acceptance_is_still_a_success(
@@ -219,7 +219,7 @@ async def test_an_error_on_quit_after_acceptance_is_still_a_success(
     assert row["delivery_status"] == "sent" and row["attempts"] == 1
 
 
-# M-2: giving up is announced --------------------------------------------------------------
+# giving up is announced --------------------------------------------------------------
 
 
 async def test_a_row_closed_for_used_up_attempts_is_logged_and_announced(
@@ -237,7 +237,7 @@ async def test_a_row_closed_for_used_up_attempts_is_logged_and_announced(
     assert len(await event_types(migrator, "notification.failed")) == 1
 
 
-# M-4, M-5: fairness and order -------------------------------------------------------------
+# fairness and order -------------------------------------------------------------
 
 
 async def test_a_message_the_server_refuses_for_itself_does_not_hold_up_the_rest(
