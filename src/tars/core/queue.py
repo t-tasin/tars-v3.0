@@ -18,6 +18,7 @@ forever and is killed first by any client socket timeout.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -84,6 +85,8 @@ class Worker:
         retry_delay_s: float = 2.0,
         visibility_timeout: timedelta = timedelta(minutes=15),
         max_attempts: int = 3,
+        reap_interval: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._redis = redis
         self._bus = bus
@@ -96,13 +99,16 @@ class Worker:
         self._retry_delay_s = retry_delay_s
         self._visibility_timeout = visibility_timeout
         self._max_attempts = max_attempts
+        self._reap_interval = reap_interval
+        self._clock = clock
 
     async def requeue_from_db(self, db: Database) -> int:
         """Rebuild the Redis list from the database; return how many ids were pushed.
 
         Jobs stuck in `dispatched` longer than the visibility timeout go back to `queued`,
         unless they have used up their attempts, in which case they are marked failed as
-        abandoned (with an event). Every `queued` row's id is then pushed.
+        abandoned (with an event). The id of every `queued` row that is not already in the
+        list is then pushed; the return value counts the `queued` rows.
         """
         cutoff = datetime.now(UTC) - self._visibility_timeout
         stuck = (JobRow.status == "dispatched", JobRow.claimed_at < cutoff)
@@ -141,8 +147,10 @@ class Worker:
             log.warning("job.abandoned", job_id=str(job_id))
             result = JobResult(job_id=job_id, status="failed", output="", error_type=ABANDONED)
             await self._bus.publish(_job_event("job.failed", job_id, run_id, result, "failed"))
+        present = {raw.decode() for raw in await self._redis.lrange(self._queue_key, 0, -1)}
         for job_id in queued:
-            await self._redis.rpush(self._queue_key, str(job_id))
+            if str(job_id) not in present:
+                await self._redis.rpush(self._queue_key, str(job_id))
         return len(queued)
 
     async def _pop(self, timeout: float) -> UUID | None:  # noqa: ASYNC109 - the redis pop's own timeout
@@ -269,13 +277,28 @@ class Worker:
         return await self._process(job_id)
 
     async def run_forever(self) -> None:
-        """Resident worker loop. Only cancellation ends it: any other error (Redis or
-        database trouble, a malformed entry) is logged by type, backed off, and survived.
-        A job whose claim failed keeps its `queued` row and returns via `requeue_from_db`.
+        """Resident worker loop. Only cancellation ends it.
+
+        The loop reaps for itself: it calls `requeue_from_db` once at start and then every
+        `reap_interval` seconds, between pops, so a job whose list entry was lost (Redis
+        flushed, or a claim that failed) or that is stuck in `dispatched` comes back
+        without any outside caller. Any other error (Redis or database trouble, a failed
+        reap, a malformed entry) is logged by type, backed off, and survived.
         """
+        next_reap = self._clock()
+        pop_timeout = min(2.0, max(self._reap_interval, 0.05))
         while True:
             try:
-                await self.run_once(timeout=2.0)
+                if self._clock() >= next_reap:
+                    next_reap = self._clock() + self._reap_interval
+                    await self._reap()
+                await self.run_once(timeout=pop_timeout)
             except Exception as exc:
                 log.warning("worker.loop_error", error_type=describe_error(exc))
                 await asyncio.sleep(self._retry_delay_s)
+
+    async def _reap(self) -> None:
+        try:
+            await self.requeue_from_db(self._db)
+        except Exception as exc:
+            log.warning("worker.reap_failed", error_type=describe_error(exc))

@@ -543,3 +543,109 @@ async def test_run_forever_survives_a_database_error_during_claim(
         await wait_until(first_done)
     finally:
         await stop(task)
+
+
+# -- The worker loop reaps for itself ---------------------------------------------------------
+
+
+def _ok(job: JobSpec) -> JobResult:
+    return JobResult(job_id=job.id, status="succeeded", output="ok")
+
+
+async def _succeeded(gateway, job_id: UUID) -> bool:
+    return (await _row(gateway, job_id)).status == "succeeded"
+
+
+async def test_run_forever_picks_up_a_queued_row_that_has_no_redis_entry(
+    redis, worker_bus, gateway
+):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    await redis.flushall()
+    worker = make_worker(redis, worker_bus, gateway, FakeExecutor(_ok), reap_interval=0.05)
+    task = asyncio.create_task(worker.run_forever())
+    try:
+        await wait_until(lambda: _succeeded(gateway, job.id))
+    finally:
+        await stop(task)
+
+
+async def test_run_forever_picks_up_a_job_stuck_in_dispatched(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    await redis.flushall()
+    await _age_claim(gateway, job.id, attempts=1)
+    worker = make_worker(redis, worker_bus, gateway, FakeExecutor(_ok), reap_interval=0.05)
+    task = asyncio.create_task(worker.run_forever())
+    try:
+        await wait_until(lambda: _succeeded(gateway, job.id))
+    finally:
+        await stop(task)
+
+
+async def test_run_forever_keeps_reaping_while_it_runs(redis, worker_bus, gateway):
+    worker = make_worker(redis, worker_bus, gateway, FakeExecutor(_ok), reap_interval=0.05)
+    task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.sleep(0)  # let the loop start and finish its first reap
+        job = JobSpec(purpose="test.unit", prompt="hi")
+        await enqueue(redis, gateway, job)
+        await redis.flushall()  # the entry is lost after the loop is already running
+        await wait_until(lambda: _succeeded(gateway, job.id))
+    finally:
+        await stop(task)
+
+
+async def test_a_reap_that_raises_does_not_stop_the_loop(
+    redis, worker_bus, gateway, monkeypatch, log_entries
+):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    worker = make_worker(redis, worker_bus, gateway, FakeExecutor(_ok), reap_interval=0.02)
+    real_reap = worker.requeue_from_db
+    calls = 0
+
+    async def flaky_reap(db):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise OSError(MARKER)
+        return await real_reap(db)
+
+    monkeypatch.setattr(worker, "requeue_from_db", flaky_reap)
+    task = asyncio.create_task(worker.run_forever())
+    try:
+        await wait_until(lambda: calls >= 3)
+        await wait_until(lambda: _succeeded(gateway, job.id))
+    finally:
+        await stop(task)
+    assert any(e["event"] == "worker.reap_failed" for e in log_entries)
+    assert MARKER not in str(log_entries)
+
+
+async def test_pushing_an_id_that_is_already_in_the_list_is_harmless(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)  # the id is already in the Redis list
+    executor = FakeExecutor(_ok)
+    worker = make_worker(redis, worker_bus, gateway, executor)
+
+    await worker.requeue_from_db(gateway)
+    await redis.rpush(QUEUE_KEY, str(job.id))
+    first = await worker.run_once(timeout=1.0)
+    while await redis.llen(QUEUE_KEY):  # drain every duplicate entry
+        assert await worker.run_once(timeout=1.0) is None
+
+    assert first is not None and len(executor.calls) == 1
+    row = await _row(gateway, job.id)
+    assert row.status == "succeeded" and row.attempts == 1
+
+
+async def test_requeue_does_not_grow_the_list_with_ids_it_already_holds(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    worker = make_worker(redis, worker_bus, gateway, FakeExecutor(_ok))
+
+    await worker.requeue_from_db(gateway)
+    await worker.requeue_from_db(gateway)
+
+    assert await redis.lrange(QUEUE_KEY, 0, -1) == [str(job.id).encode()]

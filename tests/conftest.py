@@ -208,11 +208,15 @@ def bus_with_dead_redis(dead_redis: Redis, db: Database) -> EventBus:
     return EventBus(dead_redis, db)
 
 
+# Tests capture logs by swapping the processors, which cached loggers would ignore, so the
+# test session configures logging uncached. The real configuration keeps caching on.
+configure_logging(cache_loggers=False)
+
+
 @pytest.fixture
 def log_entries() -> Iterator[list[dict[str, Any]]]:
     """Every structured log event emitted during the test, as dictionaries."""
-    configure_logging()
     capture = structlog.testing.LogCapture()
     structlog.configure(processors=[capture])
     yield capture.entries
-    configure_logging()
+    configure_logging(cache_loggers=False)

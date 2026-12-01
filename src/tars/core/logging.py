@@ -19,8 +19,15 @@ import structlog
 _configured = False
 
 
-def configure_logging(*, level: str = "INFO", json: bool = False) -> None:
-    """Configure structlog and stdlib logging. Idempotent."""
+def configure_logging(
+    *, level: str = "INFO", json: bool = False, cache_loggers: bool = True
+) -> None:
+    """Configure structlog and stdlib logging. Idempotent.
+
+    `cache_loggers` keeps each logger bound after first use (faster). Tests that swap the
+    processors to capture output configure with it off, since a cached logger ignores later
+    reconfiguration.
+    """
     global _configured
 
     log_level = getattr(logging, level.upper(), logging.INFO)
@@ -42,7 +49,7 @@ def configure_logging(*, level: str = "INFO", json: bool = False) -> None:
         processors=[*shared_processors, structlog.processors.format_exc_info, renderer],
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
         logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
-        cache_logger_on_first_use=False,
+        cache_logger_on_first_use=cache_loggers,
     )
 
     # Route stdlib logging (SQLAlchemy, APScheduler) through the same level.
