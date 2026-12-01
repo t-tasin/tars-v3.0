@@ -8,10 +8,9 @@ has been reduced to a safe alphabet. Money and dates are formatted here from the
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from email.message import EmailMessage
@@ -23,6 +22,9 @@ from tars.core.redaction import redact_obj
 MAX_VALUE_CHARS = 300
 MAX_KIND_CHARS = 64
 MAX_FIELDS = 40
+MAX_DEPTH = 4
+MAX_ITEMS = 20
+TRUNCATED = "[truncated]"
 
 _CENT = Decimal("0.01")
 _UNSAFE_KIND = re.compile(r"[^A-Za-z0-9_.-]")
@@ -59,20 +61,63 @@ ALERT_HEADLINES: dict[str, str] = {
 }
 
 
+class _Enough(Exception):
+    """Raised once a value has produced more text than will be shown."""
+
+
+def _flatten(value: object, out: list[str], size: list[int], limit: int, depth: int = 0) -> None:
+    """Compact text for a value, stopping early on depth, item count and total length, so
+    the work done is bounded however large the value is."""
+
+    def add(piece: str) -> None:
+        out.append(piece)
+        size[0] += len(piece)
+        if size[0] > limit:
+            raise _Enough
+
+    if isinstance(value, dict | list | tuple):
+        if depth >= MAX_DEPTH:
+            add(TRUNCATED)
+            return
+        pairs = value.items() if isinstance(value, dict) else enumerate(value)
+        add("{" if isinstance(value, dict) else "[")
+        for count, (key, item) in enumerate(pairs):
+            if count >= MAX_ITEMS:
+                add(f", {TRUNCATED}")
+                break
+            if count:
+                add(", ")
+            if isinstance(value, dict):
+                add(f"{str(key)[:60]}: ")
+            _flatten(item, out, size, limit, depth + 1)
+        add("}" if isinstance(value, dict) else "]")
+    else:
+        add(str(value)[: limit + 1])
+
+
 def one_line(value: object, limit: int = MAX_VALUE_CHARS) -> str:
     """Text safe to place in a single line: control and separator characters become spaces,
-    runs of spaces collapse, and the result is cut to `limit` characters."""
+    runs of spaces collapse, and the result is cut to `limit` characters with a visible
+    marker. The work done is bounded by the limit, not by the size of the value."""
+    cut = False
     if isinstance(value, str):
-        text = value
-    elif isinstance(value, dict | list | tuple):
-        text = json.dumps(value, ensure_ascii=True, default=str, sort_keys=True)
+        text = value[: limit * 4]
+        cut = len(text) < len(value)
     else:
-        text = str(value)
+        parts: list[str] = []
+        try:
+            _flatten(value, parts, [0], limit)
+        except _Enough:
+            cut = True
+        text = "".join(parts)
     cleaned = "".join(
         " " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in text
     )
     cleaned = " ".join(cleaned.split())
-    return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+    if cut or len(cleaned) > limit:
+        keep = max(limit - len(TRUNCATED) - 1, 0)
+        return f"{cleaned[:keep]} {TRUNCATED}"
+    return cleaned
 
 
 def safe_kind(kind: object) -> str:
@@ -103,7 +148,13 @@ def _message(subject: str, lines: list[str]) -> EmailMessage:
     return message
 
 
-def _render_credit(row: NotificationRow) -> EmailMessage:
+def _ordered_lines(by_line: dict[str, Any], line_order: Sequence[str]) -> list[tuple[str, Any]]:
+    """Budget lines in the configured order, then any others by name."""
+    rank = {name: i for i, name in enumerate(line_order)}
+    return sorted(by_line.items(), key=lambda item: (rank.get(item[0], len(rank)), item[0]))
+
+
+def _render_credit(row: NotificationRow, line_order: Sequence[str]) -> EmailMessage:
     payload = row.payload
     threshold = row.threshold if row.threshold is not None else Decimal(str(payload["threshold"]))
     cycle_start = row.cycle_start.strftime("%Y-%m-%d") if row.cycle_start else None
@@ -114,7 +165,7 @@ def _render_credit(row: NotificationRow) -> EmailMessage:
         "",
         f"Cycle: {cycle_start} to {_day(payload['cycle_end'])}",
     ]
-    if not payload.get("cycle_confirmed", True):
+    if payload.get("cycle_confirmed") is not True:
         lines.append("Cycle end not yet confirmed by the owner")
     lines += [
         f"Spend to date: {_usd(payload['spend_usd'])}",
@@ -126,7 +177,7 @@ def _render_credit(row: NotificationRow) -> EmailMessage:
         "",
         "Spend by budget line:",
     ]
-    for line, usd in payload["by_line"].items():
+    for line, usd in _ordered_lines(payload["by_line"], line_order):
         lines.append(f"  {one_line(line, 60)}: {_usd(usd)}")
     subject = f"TARS credit at {_percent(threshold)}% for cycle starting {cycle_start}"
     return _message(subject, lines)
@@ -136,7 +187,7 @@ def _fields(payload: dict[str, Any], skip: tuple[str, ...] = ("kind",)) -> list[
     shown = redact_obj({k: v for k, v in payload.items() if k not in skip})
     lines = [f"{one_line(k, 60)}: {one_line(v)}" for k, v in list(shown.items())[:MAX_FIELDS]]
     if len(shown) > MAX_FIELDS:
-        lines.append(f"... and {len(shown) - MAX_FIELDS} more fields")
+        lines.append(f"... and {len(shown) - MAX_FIELDS} more fields ({TRUNCATED})")
     return lines
 
 
@@ -174,11 +225,11 @@ def _boundary_keys() -> tuple[str, ...]:
     return ("charging_start", "charging_end", "proposed_start", "proposed_end")
 
 
-def render(notification: NotificationRow) -> EmailMessage:
+def render(notification: NotificationRow, line_order: Sequence[str] = ()) -> EmailMessage:
     """The email for one notification row. Raises if the payload lacks what its kind needs."""
     kind = notification.kind
     if kind == "credit_threshold":
-        return _render_credit(notification)
+        return _render_credit(notification, line_order)
     if kind.startswith("alert:"):
         return _render_alert(notification, kind.removeprefix("alert:"))
     return _render_alert(notification, kind)

@@ -10,9 +10,11 @@ after a restart that message is sent again, at most `MAX_ATTEMPTS` times in all.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from email.message import EmailMessage
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 from sqlalchemy import select, text
@@ -21,7 +23,6 @@ from tars.core.bus import EventBus
 from tars.core.db import Database
 from tars.core.errors import describe_error
 from tars.core.events import Event
-from tars.core.events_query import events_after
 from tars.core.logging import get_logger
 from tars.core.models import NotificationRow
 from tars.core.redaction import redact_text
@@ -30,6 +31,11 @@ from tars.notifier.smtp import SmtpDeliveryError
 
 log = get_logger(__name__)
 
+# Key of the session-level advisory lock that keeps delivery to one run at a time. The other
+# advisory locks in the tree are the event-append lock (`tars.core.bus.EVENT_APPEND_LOCK`,
+# 0x5441_5253_4556_0001) and name-hashed transaction locks in the credit monitor; this key
+# differs from both.
+DELIVERY_LOCK = 0x5441_5253_4E4F_0001
 MAX_ATTEMPTS = 5
 BATCH_SIZE = 50
 SOURCE = "notifier"
@@ -52,23 +58,35 @@ async def _highest_relayed_seq(db: Database) -> int | None:
         ).scalar_one()
 
 
+_ALERTS_AFTER = text(
+    "SELECT seq, payload FROM events WHERE type = 'alert.raised' AND seq > :after"
+    " ORDER BY seq LIMIT :limit"
+)
+
+
+async def _alert_events(db: Database, after: int, limit: int) -> list[tuple[int, dict[str, Any]]]:
+    """The next alert events after `after`, oldest first. Only alert rows are read."""
+    async with db.session() as session:
+        rows = (await session.execute(_ALERTS_AFTER, {"after": after, "limit": limit})).all()
+    return [(int(seq), payload) for seq, payload in rows]
+
+
 async def relay_alerts(db: Database, bus: EventBus, *, page_size: int = 500) -> int:
     """One `pending` notification per `alert.raised` event after the last one relayed.
     Returns how many rows were inserted. The position is the highest `source_event_seq` in the
-    table, so a restart, or a second run at the same time, inserts nothing twice."""
+    table, so unrelated events never move it and a restart, or a second run at the same
+    time, inserts nothing twice."""
     del bus  # alerts are read from the events table; the bus is part of the process wiring
-    after = await _highest_relayed_seq(db)
+    after = await _highest_relayed_seq(db) or 0
     inserted = 0
-    while page := await events_after(db, after, limit=page_size):
+    while page := await _alert_events(db, after, page_size):
         async with db.session() as session:
-            for seq, event in page:
-                if event.type != "alert.raised":
-                    continue
+            for seq, payload in page:
                 row = await session.execute(
                     _INSERT_ALERT,
                     {
-                        "kind": "alert:" + safe_kind(event.payload.get("kind")),
-                        "payload": json.dumps(event.payload),
+                        "kind": "alert:" + safe_kind(payload.get("kind")),
+                        "payload": json.dumps(payload),
                         "seq": seq,
                     },
                 )
@@ -78,19 +96,23 @@ async def relay_alerts(db: Database, bus: EventBus, *, page_size: int = 500) -> 
     return inserted
 
 
-async def _give_up_on_unfinished(db: Database) -> None:
+async def _give_up_on_unfinished(db: Database) -> list[tuple[UUID, str, int]]:
     """Rows whose attempts ran out without a recorded outcome (the process kept dying
-    between sending and marking) are closed as failed."""
+    between sending and marking) are closed as failed. Returns (id, kind, attempts) of each."""
     async with db.session() as session:
-        await session.execute(
-            text(
-                "UPDATE notifications SET delivery_status = 'failed',"
-                " last_error = coalesce(last_error, 'attempts used up without an outcome')"
-                " WHERE delivery_status = 'pending' AND attempts >= :max"
-            ),
-            {"max": MAX_ATTEMPTS},
-        )
+        rows = (
+            await session.execute(
+                text(
+                    "UPDATE notifications SET delivery_status = 'failed',"
+                    " last_error = coalesce(last_error, 'attempts used up without an outcome')"
+                    " WHERE delivery_status = 'pending' AND attempts >= :max"
+                    " RETURNING id, kind, attempts, last_error"
+                ),
+                {"max": MAX_ATTEMPTS},
+            )
+        ).all()
         await session.commit()
+    return [(r[0], r[1], r[2]) for r in rows]
 
 
 async def _pending(db: Database) -> list[NotificationRow]:
@@ -99,7 +121,11 @@ async def _pending(db: Database) -> list[NotificationRow]:
         .where(
             NotificationRow.delivery_status == "pending", NotificationRow.attempts < MAX_ATTEMPTS
         )
-        .order_by(NotificationRow.source_event_seq.nulls_first(), NotificationRow.id)
+        .order_by(
+            NotificationRow.source_event_seq.nulls_first(),
+            NotificationRow.threshold,
+            NotificationRow.id,
+        )
         .limit(BATCH_SIZE)
     )
     async with db.session() as session:
@@ -142,6 +168,36 @@ def _error_text(exc: BaseException) -> str:
     return describe_error(exc)
 
 
+async def _announce_failure(
+    bus: EventBus, notification_id: UUID, kind: str, attempts: int, final: bool, error: str
+) -> None:
+    """The log line first, then the event; a failure to publish is logged and goes no further."""
+    log.warning(
+        "notifier.send_failed",
+        notification_id=str(notification_id),
+        kind=safe_kind(kind),
+        attempts=attempts,
+        final=final,
+        error=error,
+    )
+    try:
+        await bus.publish(
+            Event(
+                type="notification.failed",
+                source=SOURCE,
+                payload={
+                    "notification_id": str(notification_id),
+                    "kind": safe_kind(kind),
+                    "attempts": attempts,
+                    "final": final,
+                    "error": error,
+                },
+            )
+        )
+    except Exception as publish_error:  # the failure is already recorded in the row and the log
+        log.warning("notifier.event_not_published", error=describe_error(publish_error))
+
+
 async def _record_failure(
     db: Database, bus: EventBus, row: NotificationRow, attempts: int, exc: BaseException
 ) -> None:
@@ -158,47 +214,67 @@ async def _record_failure(
             )
         ).scalar_one()
         await session.commit()
-    final = status == "failed"
-    log.warning(
-        "notifier.send_failed",
-        notification_id=str(row.id),
-        kind=safe_kind(row.kind),
-        attempts=attempts,
-        final=final,
-        error=error,
-    )
-    try:
-        await bus.publish(
-            Event(
-                type="notification.failed",
-                source=SOURCE,
-                payload={
-                    "notification_id": str(row.id),
-                    "kind": safe_kind(row.kind),
-                    "attempts": attempts,
-                    "final": final,
-                    "error": error,
-                },
-            )
+    await _announce_failure(bus, row.id, row.kind, attempts, status == "failed", error)
+
+
+@asynccontextmanager
+async def _one_run_at_a_time(db: Database) -> AsyncIterator[bool]:
+    """Yields whether this call holds the delivery lock. The lock belongs to a database
+    session, so it is released by the unlock below or, if this process dies, when the
+    server notices the connection is gone."""
+    async with db.engine.connect() as conn:
+        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        held = bool(
+            (
+                await conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": DELIVERY_LOCK})
+            ).scalar_one()
         )
-    except Exception as publish_error:  # the failure is already recorded in the row and the log
-        log.warning("notifier.event_not_published", error=describe_error(publish_error))
+        try:
+            yield held
+        finally:
+            if held:
+                try:
+                    await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": DELIVERY_LOCK})
+                except Exception:  # never hand a connection that may still hold the lock back
+                    await conn.invalidate()
+                    raise
 
 
-async def deliver_pending(db: Database, sender: Sender, to_addr: str, bus: EventBus) -> int:
+async def deliver_pending(
+    db: Database,
+    sender: Sender,
+    to_addr: str,
+    bus: EventBus,
+    *,
+    line_order: Sequence[str] = (),
+) -> int:
     """Send each pending notification and mark it sent. A failure counts an attempt, stores
     the redacted error, logs `notifier.send_failed` and emits `notification.failed`; the fifth
-    failed attempt closes the row as failed. A failed send ends the run (the mail server is
-    the same for every row), so an outage uses one attempt per run, not one per row.
-    Returns the number sent."""
-    await _give_up_on_unfinished(db)
+    failed attempt closes the row as failed. A failure of the mail server ends the run (it is
+    the same for every row), so an outage uses one attempt per run, not one per row; a message
+    the server refuses for its own content fails alone. Only one run at a time proceeds; a
+    second one returns 0 at once. Returns the number sent."""
+    async with _one_run_at_a_time(db) as held:
+        if not held:
+            log.info("notifier.delivery_busy")
+            return 0
+        return await _deliver(db, sender, to_addr, bus, line_order)
+
+
+async def _deliver(
+    db: Database, sender: Sender, to_addr: str, bus: EventBus, line_order: Sequence[str]
+) -> int:
+    for notification_id, kind, attempts in await _give_up_on_unfinished(db):
+        await _announce_failure(
+            bus, notification_id, kind, attempts, True, "attempts used up without an outcome"
+        )
     sent = 0
     for row in await _pending(db):
         attempts = await _count_attempt(db, row.id)
         if attempts is None:
             continue
         try:
-            message = render(row)
+            message = render(row, line_order)
         except Exception as exc:  # a row that cannot be rendered fails alone
             await _record_failure(db, bus, row, attempts, exc)
             continue
@@ -206,6 +282,8 @@ async def deliver_pending(db: Database, sender: Sender, to_addr: str, bus: Event
             await sender.send(message, to_addr)
         except Exception as exc:
             await _record_failure(db, bus, row, attempts, exc)
+            if isinstance(exc, SmtpDeliveryError) and exc.row_specific:
+                continue
             break
         await _mark_sent(db, row.id)
         sent += 1

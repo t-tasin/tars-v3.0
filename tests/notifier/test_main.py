@@ -31,6 +31,7 @@ ENV = {
     "smtp_port": 2525,
     "smtp_username": "fake-user",
     "smtp_password": PASSWORD,
+    "smtp_starttls": True,
     "mail_from": "tars@example.invalid",
     "owner_email": OWNER,
 }
@@ -62,6 +63,38 @@ def test_settings_reject_an_address_with_a_line_break():
         settings(owner_email="a@example.invalid\r\nBcc: b@example.invalid")
 
 
+def test_the_owner_address_and_sender_are_hidden_in_repr():
+    cfg = settings()
+    assert OWNER not in repr(cfg) and "tars@example.invalid" not in repr(cfg)
+
+
+def test_settings_refuse_a_login_without_encryption_to_a_remote_host():
+    for host in ("mail.example.invalid", "10.1.2.3"):
+        with pytest.raises(ValidationError):
+            settings(smtp_host=host, smtp_starttls=False, smtp_implicit_tls=False)
+
+
+def test_settings_refuse_plaintext_with_credentials_even_on_loopback():
+    with pytest.raises(ValidationError):
+        settings(smtp_host="127.0.0.1", smtp_starttls=False)
+
+
+def test_settings_allow_plaintext_only_without_credentials_on_loopback():
+    cfg = settings(smtp_host="localhost", smtp_starttls=False, smtp_username="", smtp_password="")
+    assert cfg.smtp_starttls is False
+    with pytest.raises(ValidationError):
+        settings(
+            smtp_host="mail.example.invalid",
+            smtp_starttls=False,
+            smtp_username="",
+            smtp_password="",
+        )
+
+
+def test_settings_accept_implicit_tls_to_a_remote_host():
+    assert settings(smtp_host="mail.example.invalid", smtp_implicit_tls=True, smtp_port=465)
+
+
 def test_settings_read_the_environment_names(monkeypatch):
     for key, value in ENV.items():
         monkeypatch.setenv("TARS_" + key.upper(), str(value))
@@ -69,32 +102,44 @@ def test_settings_read_the_environment_names(monkeypatch):
     assert cfg.smtp_port == 2525 and cfg.owner_email == OWNER
 
 
+def plain(server: FakeSmtpServer) -> NotifierSettings:
+    """Settings for the plain server: no credentials, loopback, no encryption."""
+    return settings(smtp_port=server.port, smtp_username="", smtp_password="", smtp_starttls=False)
+
+
 async def test_send_test_exits_zero_on_acceptance(smtp_server, capsys):
-    cfg = settings(smtp_port=smtp_server.port)
-    assert await send_test(cfg, starttls=False) == 0
+    assert await send_test(plain(smtp_server)) == 0
     (got,) = smtp_server.received
     assert got.recipients == [OWNER]
     assert "test" in got.message["Subject"].lower()
+
+
+async def test_send_test_works_over_starttls_with_login(starttls_server, capsys):
+    cfg = settings(smtp_port=starttls_server.port)
+    assert await send_test(cfg, ssl_context=starttls_server.client_context) == 0
+    assert starttls_server.logins == [("fake-user", PASSWORD)]
     out = capsys.readouterr()
     assert PASSWORD not in out.out + out.err
 
 
 async def test_send_test_exits_nonzero_when_the_server_refuses(smtp_server, capsys):
     smtp_server.refuse_data = True
-    assert await send_test(settings(smtp_port=smtp_server.port), starttls=False) != 0
+    assert await send_test(plain(smtp_server)) != 0
     out = capsys.readouterr()
     assert PASSWORD not in out.out + out.err
 
 
-async def test_send_test_exits_nonzero_on_bad_login(smtp_server, capsys):
-    smtp_server.accept_login = False
-    assert await send_test(settings(smtp_port=smtp_server.port), starttls=False) != 0
+async def test_send_test_exits_nonzero_on_bad_login(starttls_server, capsys):
+    starttls_server.accept_login = False
+    cfg = settings(smtp_port=starttls_server.port)
+    assert await send_test(cfg, ssl_context=starttls_server.client_context) != 0
     out = capsys.readouterr()
     assert PASSWORD not in out.out + out.err and "535" in out.err
 
 
 async def test_send_test_exits_nonzero_when_nothing_listens(closed_port):
-    assert await send_test(settings(smtp_port=closed_port), starttls=False) != 0
+    cfg = settings(smtp_port=closed_port, smtp_username="", smtp_password="", smtp_starttls=False)
+    assert await send_test(cfg) != 0
 
 
 async def test_tick_relays_then_delivers(notifier_db, bus, smtp_server):
@@ -125,7 +170,7 @@ async def test_a_failing_step_is_logged_and_does_not_stop_the_tick(
 
 
 async def test_a_warning_from_the_credit_monitor_is_emailed(
-    db_as, migrator, bus, smtp_server, tmp_path
+    db_as, migrator, bus, smtp_server, tmp_path, redis
 ):
     """The row and payload the credit monitor writes are what the notifier can render."""
     from tars.ledger.budget import load_budget_config
@@ -140,11 +185,11 @@ async def test_a_warning_from_the_credit_monitor_is_emailed(
     from tars.core.bus import EventBus
 
     await check_thresholds(
-        creditmon, budget, datetime(2031, 3, 12, 12, tzinfo=UTC), EventBus(bus._redis, creditmon)
+        creditmon, budget, datetime(2031, 3, 12, 12, tzinfo=UTC), EventBus(redis, creditmon)
     )
     notifier = db_as("tars_notifier")
     assert await tick(notifier, smtp_server.sender(), OWNER, bus) == (0, 2)
-    subjects = sorted(g.message["Subject"] for g in smtp_server.received)
+    subjects = [g.message["Subject"] for g in smtp_server.received]  # in threshold order
     assert subjects == [
         "TARS credit at 50% for cycle starting 2031-03-02",
         "TARS credit at 75% for cycle starting 2031-03-02",

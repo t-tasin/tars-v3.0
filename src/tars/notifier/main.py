@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ssl
 import sys
 from collections.abc import Sequence
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any
 
-from pydantic import SecretStr, ValidationError, field_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from redis.asyncio import Redis
 
 from tars.core.bus import EventBus
@@ -22,8 +24,9 @@ from tars.core.db import Database
 from tars.core.errors import describe_error
 from tars.core.logging import configure_logging, get_logger
 from tars.core.settings import ServiceSettings
+from tars.ledger.budget import load_budget_config
 from tars.notifier.delivery import Sender, deliver_pending, relay_alerts
-from tars.notifier.smtp import SmtpDeliveryError, SmtpSender, check_address
+from tars.notifier.smtp import SmtpDeliveryError, SmtpSender, check_address, check_transport
 
 log = get_logger(__name__)
 
@@ -36,9 +39,12 @@ class NotifierSettings(ServiceSettings):
     smtp_username: str
     smtp_password: SecretStr
     smtp_starttls: bool = True
-    mail_from: str
-    owner_email: str
+    smtp_implicit_tls: bool = False
+    mail_from: str = Field(repr=False)
+    owner_email: str = Field(repr=False)
     redis_url: SecretStr
+    # Read only for the order of the budget lines in a warning; a missing file is not fatal.
+    budget_path: Path = Path("config/budget.yaml")
 
     @field_validator("mail_from", "owner_email")
     @classmethod
@@ -47,6 +53,17 @@ class NotifierSettings(ServiceSettings):
             return check_address(value)
         except ValueError:
             raise ValueError("must be one plain mail address") from None
+
+    @model_validator(mode="after")
+    def _no_login_without_encryption(self) -> NotifierSettings:
+        check_transport(
+            self.smtp_host,
+            self.smtp_username,
+            self.smtp_password.get_secret_value(),
+            starttls=self.smtp_starttls,
+            implicit_tls=self.smtp_implicit_tls,
+        )
+        return self
 
 
 class SettingsError(Exception):
@@ -63,18 +80,29 @@ def load_settings(**overrides: Any) -> NotifierSettings:
         raise SettingsError("missing or invalid settings: " + ", ".join(names)) from None
 
 
-def build_sender(settings: NotifierSettings, *, starttls: bool | None = None) -> SmtpSender:
+def build_sender(
+    settings: NotifierSettings, *, ssl_context: ssl.SSLContext | None = None
+) -> SmtpSender:
     return SmtpSender(
         settings.smtp_host,
         settings.smtp_port,
         settings.smtp_username,
         settings.smtp_password,
         settings.mail_from,
-        settings.smtp_starttls if starttls is None else starttls,
+        settings.smtp_starttls,
+        implicit_tls=settings.smtp_implicit_tls,
+        ssl_context=ssl_context,
     )
 
 
-async def tick(db: Database, sender: Sender, to_addr: str, bus: EventBus) -> tuple[int, int]:
+async def tick(
+    db: Database,
+    sender: Sender,
+    to_addr: str,
+    bus: EventBus,
+    *,
+    line_order: Sequence[str] = (),
+) -> tuple[int, int]:
     """One round: relay alerts, then deliver. A failing step is logged and does not stop the
     other. Returns (rows relayed, messages sent)."""
     relayed = sent = 0
@@ -83,19 +111,21 @@ async def tick(db: Database, sender: Sender, to_addr: str, bus: EventBus) -> tup
     except Exception as exc:
         log.error("notifier.tick_failed", step="relay_alerts", error=describe_error(exc))
     try:
-        sent = await deliver_pending(db, sender, to_addr, bus)
+        sent = await deliver_pending(db, sender, to_addr, bus, line_order=line_order)
     except Exception as exc:
         log.error("notifier.tick_failed", step="deliver_pending", error=describe_error(exc))
     return relayed, sent
 
 
-async def send_test(settings: NotifierSettings, *, starttls: bool | None = None) -> int:
+async def send_test(
+    settings: NotifierSettings, *, ssl_context: ssl.SSLContext | None = None
+) -> int:
     """Send one test message. 0 when the mail server accepted it, 1 otherwise."""
     message = EmailMessage()
     message["Subject"] = "TARS notifier test message"
     message.set_content("This is a test message from the TARS notifier. No action is needed.\n")
     try:
-        await build_sender(settings, starttls=starttls).send(message, settings.owner_email)
+        await build_sender(settings, ssl_context=ssl_context).send(message, settings.owner_email)
     except Exception as exc:
         detail = str(exc) if isinstance(exc, SmtpDeliveryError) else describe_error(exc)
         print(f"send-test failed: {detail}", file=sys.stderr)
@@ -112,8 +142,13 @@ async def run() -> None:
     bus = EventBus(redis, db)
     sender = build_sender(settings)
     try:
+        line_order = list(load_budget_config(settings.budget_path).lines)
+    except Exception as exc:  # only the order of lines in a warning depends on it
+        log.warning("notifier.budget_not_loaded", error=describe_error(exc))
+        line_order = []
+    try:
         while True:
-            await tick(db, sender, settings.owner_email, bus)
+            await tick(db, sender, settings.owner_email, bus, line_order=line_order)
             await asyncio.sleep(INTERVAL_SECONDS)
     finally:
         await redis.aclose()
