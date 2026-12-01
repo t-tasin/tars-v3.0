@@ -577,7 +577,7 @@ def _redact(obj: Any, depth: int, card: bool = False) -> Any:
 # words (split at `_`, `-`, `.`, spaces and lower-to-upper changes), taken from the end, join
 # to one of these (the last word may carry a plural `s` or trailing digits: `cards`,
 # `card1`, `card_number_2`); so `payment.card` and `cardNumber` match, while `panel`, `company`,
-# `card_type` and `discard_count` do not. Plurals (`cards`) are deliberately not listed.
+# `card_type` and `discard_count` do not.
 CARD_KEY_NAMES = frozenset(
     {
         "card",
@@ -597,16 +597,33 @@ CARD_KEY_NAMES = frozenset(
         "ccn",
         "cc",
         "primaryaccountnumber",
+        "pannumber",
+        "cardpan",
+        "giftcard",
+        "accountno",
+        "acctnum",
+        "acctno",
     }
 )
 _KEY_WORD_BREAK = re.compile(r"[\s._-]+|(?<=[a-z0-9])(?=[A-Z])")
 
 
+# Members of a card-like field's mapping that carry the number itself (`{"card": {"number": N}}`).
+CARD_MEMBER_NAMES = frozenset({"number", "num", "no", "value", "digits"})
+_KEY_TAIL = 64  # characters of a key that can matter: the longest listed name is shorter
+_KEY_WORDS = 4  # and spans at most this many words
+
+
 def _is_card_key(key: object) -> bool:
+    """Work is bounded by the key's last `_KEY_TAIL` characters, whatever its length."""
     try:
-        words = [w.lower() for w in _KEY_WORD_BREAK.split(str(key)) if w]
+        text = str(key)
+        words = [w.lower() for w in _KEY_WORD_BREAK.split(text[-_KEY_TAIL:]) if w]
+        if len(text) > _KEY_TAIL:
+            words = words[1:]  # the first word of the tail may be cut short
         while words and words[-1].isdigit():
             words.pop()  # `card_number_2`
+        words = words[-_KEY_WORDS:]
         if not words:
             return False
         last = words[-1].rstrip("0123456789")  # `card1`
@@ -620,10 +637,20 @@ def _is_card_key(key: object) -> bool:
         return False
 
 
-def _mapping_value(key: object, value: Any, depth: int) -> Any:
+def _is_card_member(key: object) -> bool:
+    try:
+        return re.sub(r"[\s._-]+", "", str(key)[:64]).lower() in CARD_MEMBER_NAMES
+    except Exception:
+        return False
+
+
+def _mapping_value(key: object, value: Any, depth: int, card: bool) -> Any:
     if _is_secret_key(key, value):
         return _SECRET
-    return _redact(value, depth + 1, _is_card_key(key))
+    # Under a card-like field, its mapping's obvious number members inherit the flag
+    # (one level only: a mapping under such a member is not flagged).
+    inherited = card and _is_card_member(key) and not isinstance(value, Mapping)
+    return _redact(value, depth + 1, inherited or _is_card_key(key))
 
 
 def _is_header_list(obj: list | tuple) -> bool:
@@ -634,12 +661,12 @@ def _is_header_list(obj: list | tuple) -> bool:
     )
 
 
-def _redact_header(pair: list | tuple, depth: int) -> Any:
+def _redact_header(pair: list | tuple, depth: int, card: bool) -> Any:
     if _is_secret_key(pair[0], pair[1]):
         return type(pair)((redact_text(pair[0]), _SECRET))
-    if _is_card_key(pair[0]):
+    if card or _is_card_key(pair[0]):
         return type(pair)((_redact(pair[0], depth + 1), _redact(pair[1], depth + 1, True)))
-    return _redact(pair, depth)
+    return _redact(pair, depth, card)
 
 
 def _redact_value(obj: Any, depth: int, card: bool) -> Any:
@@ -655,10 +682,10 @@ def _redact_value(obj: Any, depth: int, card: bool) -> Any:
         return "[REDACTED:depth]"
     if isinstance(obj, Mapping):
         seen: set[object] = set()
-        return {_key(k, seen): _mapping_value(k, v, depth) for k, v in obj.items()}
+        return {_key(k, seen): _mapping_value(k, v, depth, card) for k, v in obj.items()}
     if isinstance(obj, list | tuple):
         if _is_header_list(obj):
-            items = [_redact_header(item, depth + 1) for item in obj]
+            items = [_redact_header(item, depth + 1, card) for item in obj]
         else:
             items = [_redact(item, depth + 1, card) for item in obj]
         return items if isinstance(obj, list) else tuple(items)
@@ -673,7 +700,7 @@ def _redact_value(obj: Any, depth: int, card: bool) -> Any:
                 return items
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         fields = {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
-        return _redact(fields, depth + 1)
+        return _redact(fields, depth + 1, card)
     if isinstance(obj, BaseModel):
-        return _redact(obj.model_dump(), depth + 1)
+        return _redact(obj.model_dump(), depth + 1, card)
     return redact_text(str(obj))

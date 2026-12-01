@@ -10,6 +10,7 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel
 
+from tars.core import redaction
 from tars.core.redaction import redact_json_text, redact_obj, redact_text
 
 # Samples are assembled at runtime so that no source line looks like a real credential.
@@ -783,6 +784,12 @@ CARD_KEYS = (
     "card_number_2",
     "primary_account_number",
     "Cards",
+    "pan_number",
+    "card_pan",
+    "gift_card",
+    "account_no",
+    "acct_num",
+    "acct_no",
 )
 OTHER_KEYS = (
     "id",
@@ -959,3 +966,63 @@ def test_cc_numbers_are_checked_and_cc_text_follows_the_text_rules():  # OBS-03
     note = "someone at " + "jane" + "@" + "example.org as text"
     assert redact_obj({"cc": number}) == {"cc": CARD_MARK}
     assert redact_obj({"cc": note}) == {"cc": "someone at [REDACTED:email] as text"}
+
+
+def _best_time(fn, runs: int = 5) -> float:
+    best = float("inf")
+    for _ in range(runs):
+        start = time.perf_counter()
+        fn()
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
+def test_card_key_matching_is_bounded_for_huge_keys():  # OBS-03
+    big = "word_" * 200_000 + "card"
+    assert len(big) > 1_000_000
+    assert redaction._is_card_key(big)
+    assert not redaction._is_card_key("word_" * 200_000 + "other")
+    assert not redaction._is_card_key("x" * 1_000_000 + "card")  # one long word, not `card`
+    assert _best_time(lambda: redaction._is_card_key(big)) < 0.05
+    assert redact_obj({big: int(_card_digits())}) == {big: CARD_MARK}
+
+
+def test_card_key_matching_cost_does_not_grow_with_key_length():  # OBS-03
+    small = "word_" * 6_400 + "card"
+    big = "word_" * 200_000 + "card"
+    t_small = _best_time(lambda: redaction._is_card_key(small))
+    t_big = _best_time(lambda: redaction._is_card_key(big))
+    # Linear growth would be a factor of about 31; bounded work stays near 1.
+    assert t_big < 8 * max(t_small, 2e-5)
+
+
+def test_the_card_flag_survives_lists_of_pairs_under_a_card_key():  # OBS-03
+    digits = _card_digits()
+    number = int(digits)
+    assert redact_obj({"card": [["visa", number]]}) == {"card": [["visa", CARD_MARK]]}
+    assert redact_obj({"card": (("visa", number),)}) == {"card": (("visa", CARD_MARK),)}
+    assert redact_obj({"card": [[("visa", [number])]]}) == {"card": [[("visa", [CARD_MARK])]]}
+    assert redact_obj({"other": [["visa", number]]}) == {"other": [["visa", number]]}
+    out = redact_json_text(f'{{"card": [["visa", {digits}], ["mc", [{digits}]]]}}')
+    assert json.loads(out) == {"card": [["visa", CARD_MARK], ["mc", [CARD_MARK]]]}
+    out = redact_json_text(f'{{"other": [["visa", {digits}]]}}')
+    assert json.loads(out) == {"other": [["visa", number]]}
+
+
+def test_a_card_mapping_flags_only_its_obvious_number_members():  # OBS-03
+    number = int(_card_digits())
+    got = redact_obj({"card": {"number": number, "id": number, "exp_year": 2031}})
+    assert got == {"card": {"number": CARD_MARK, "id": number, "exp_year": 2031}}
+    assert redact_obj({"payment": {"card": {"num": number}}}) == {
+        "payment": {"card": {"num": CARD_MARK}}
+    }
+    assert redact_obj({"order": {"number": number}}) == {"order": {"number": number}}
+    for name in ("no", "value", "digits", "Number", "card-number"):
+        assert redact_obj({"card": {name: number}}) == {"card": {name: CARD_MARK}}
+    for name in ("last4", "brand", "exp_month", "cvv"):
+        assert redact_obj({"card": {name: number}}) == {"card": {name: number}}
+    # no deeper inheritance
+    deep = {"card": {"number": {"value": number}, "meta": {"number": number}}}
+    assert redact_obj(deep) == deep
+    text = f'{{"card": {{"number": {number}, "id": {number}}}}}'
+    assert json.loads(redact_json_text(text)) == {"card": {"number": CARD_MARK, "id": number}}
