@@ -29,7 +29,7 @@ import asyncio
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
 from typing import Any, Protocol
@@ -77,8 +77,13 @@ class ProviderDailyCost:
 
 @dataclass(frozen=True)
 class ProviderCostReport:
+    """`rows` hold only non-negative amounts, one per (day, workspace, model). A negative line
+    (a credit or an adjustment) is never added into a row, so it can never lower a figure;
+    it is listed in `negative_lines` with its own amount instead."""
+
     rows: list[ProviderDailyCost]
     data_refreshed_at: datetime
+    negative_lines: list[ProviderDailyCost] = field(default_factory=list)
 
 
 class UsageSource(Protocol):
@@ -173,6 +178,7 @@ class AnthropicAnalyticsSource:
 
     async def _read_all(self, start: date, end_exclusive: date) -> ProviderCostReport:
         totals: dict[tuple[date, str, str], Decimal] = {}
+        negatives: list[ProviderDailyCost] = []
         refreshed: datetime | None = None
         page: str | None = None
         first = True
@@ -188,7 +194,10 @@ class AnthropicAnalyticsSource:
                 first = False
             for item in data:
                 key, usd = _parse_row(item)
-                totals[key] = totals.get(key, Decimal(0)) + usd
+                if usd < 0:
+                    negatives.append(ProviderDailyCost(*key, usd))
+                else:
+                    totals[key] = totals.get(key, Decimal(0)) + usd
             has_more = body.get("has_more")
             page = body.get("next_page")
             if not has_more:
@@ -204,7 +213,9 @@ class AnthropicAnalyticsSource:
             ProviderDailyCost(day, workspace, model, usd)
             for (day, workspace, model), usd in sorted(totals.items())
         ]
-        return ProviderCostReport(rows, refreshed if refreshed is not None else NEVER_REFRESHED)
+        return ProviderCostReport(
+            rows, refreshed if refreshed is not None else NEVER_REFRESHED, negatives
+        )
 
     async def _get_page(self, start: date, end_exclusive: date, page: str | None) -> dict[str, Any]:
         params: list[tuple[str, str]] = [
@@ -288,8 +299,6 @@ def _parse_row(item: object) -> tuple[tuple[date, str, str], Decimal]:
         usd = parse_cents(cost.get("amount"))  # type: ignore[arg-type]
     except ValueError:
         raise UsageSourceError("a report row has an amount that is not a decimal string") from None
-    if usd < 0:
-        raise UsageSourceError("a report row has a negative amount")
     model = group.get("model") or NO_MODEL
     workspace = group.get("workspace_id") or NO_WORKSPACE
     if not isinstance(model, str) or not isinstance(workspace, str):

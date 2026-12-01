@@ -43,6 +43,7 @@ class FakeSource:
 
     def __init__(self) -> None:
         self.rows: dict[tuple[date, str, str], Decimal] = {}
+        self.negatives: dict[tuple[date, str, str], Decimal] = {}
         self.data_refreshed_at = datetime(2032, 1, 1, tzinfo=UTC)
         self.reads: list[tuple[date, date]] = []
 
@@ -55,7 +56,11 @@ class FakeSource:
         workspace_id: str = WS,
         data_refreshed_at: datetime | None = None,
     ) -> None:
-        self.rows[(day, workspace_id, model)] = Decimal(provider_usd)
+        amount = Decimal(provider_usd)
+        if amount < 0:  # as the real source does: a negative line is reported apart
+            self.negatives[(day, workspace_id, model)] = amount
+        else:
+            self.rows[(day, workspace_id, model)] = amount
         if data_refreshed_at is not None:
             self.data_refreshed_at = data_refreshed_at
 
@@ -66,7 +71,12 @@ class FakeSource:
             for (day, ws, model), usd in sorted(self.rows.items())
             if start <= day < end_exclusive
         ]
-        return ProviderCostReport(rows, self.data_refreshed_at)
+        negatives = [
+            ProviderDailyCost(day, ws, model, usd)
+            for (day, ws, model), usd in sorted(self.negatives.items())
+            if start <= day < end_exclusive
+        ]
+        return ProviderCostReport(rows, self.data_refreshed_at, negatives)
 
 
 @pytest.fixture

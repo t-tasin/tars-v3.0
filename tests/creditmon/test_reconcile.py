@@ -6,7 +6,6 @@ from decimal import Decimal
 import pytest
 
 from tars.creditmon.reconcile import _ratio, reconcile_window
-from tars.creditmon.usage_source import UsageSourceError
 from tars.ledger.spend import cycle_spend
 from tests.creditmon.conftest import (
     HAIKU,
@@ -323,22 +322,86 @@ async def test_alert_is_recorded_when_redis_is_down(db, migrator, fake_source, b
     assert await alert_kinds(db) == ["reconciliation_gap"]
 
 
-async def test_a_negative_figure_hiding_a_gap_is_refused_and_nothing_is_stored(
+async def negative_alerts(db):
+    return [a for a in await alerts(db) if a["kind"] == "provider_negative_amount"]
+
+
+async def test_a_negative_line_does_not_hide_spend_in_another_workspace(
+    db, seeded, fake_source, bus
+):
+    fake_source.report(workspace_id="wrkspc_TEST_other", provider_usd="40.00")
+    fake_source.report(workspace_id="wrkspc_TEST_other", model=SONNET, provider_usd="-0.10")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert (await cycle_spend(db, FIRST_START)).effective_usd == Decimal("40.00")
+    assert "spend_outside_tars_workspace" in await alert_kinds(db)
+    (negative,) = await negative_alerts(db)
+    assert negative == {
+        "kind": "provider_negative_amount",
+        "day": "2031-03-10",
+        "workspace_id": "wrkspc_TEST_other",
+        "model": SONNET,
+        "amount": "-0.10",
+    }
+    row = await reconciliation(db, D, SONNET, "wrkspc_TEST_other")
+    assert row[1] == 0  # the negative line is stored as zero
+
+
+async def test_a_negative_day_does_not_stop_other_days_being_judged(db, migrator, fake_source, bus):
+    d2 = D + timedelta(days=1)
+    await ledger_usd(migrator, d2, HAIKU, "3.00")
+    fake_source.report(day=d2, provider_usd="2.00")
+    fake_source.report(day=D, provider_usd="-0.25")
+    await reconcile_window(db, fake_source, settled_now(d2), bus, tars_workspace_id=WS)
+    kinds = await alert_kinds(db)
+    assert "reconciliation_gap" in kinds and "provider_negative_amount" in kinds
+    assert (await reconciliation(db, d2, HAIKU))[1] == Decimal("2.00")
+
+
+async def test_a_reread_does_not_repeat_the_negative_alert_but_a_revision_does(
+    db, fake_source, bus
+):
+    fake_source.report(provider_usd="-0.10")
+    now = settled_now(D)
+    for hours in (0, 6, 30):  # the last read is more than a day later
+        await reconcile_window(
+            db, fake_source, now + timedelta(hours=hours), bus, tars_workspace_id=WS
+        )
+    assert len(await negative_alerts(db)) == 1
+    fake_source.report(provider_usd="-0.20")
+    await reconcile_window(db, fake_source, now + timedelta(hours=36), bus, tars_workspace_id=WS)
+    assert [a["amount"] for a in await negative_alerts(db)] == ["-0.10", "-0.20"]
+
+
+async def test_a_net_negative_day_for_the_tars_workspace_stores_zero_and_is_compared(
     db, migrator, fake_source, bus
 ):
     await ledger_usd(migrator, D, HAIKU, "1.00")
     fake_source.report(provider_usd="-0.05")
-    with pytest.raises(UsageSourceError, match="negative"):
-        await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
-    assert await count(db, "usage_reconciliations") == 0
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    row = await reconciliation(db, D, HAIKU)
+    assert row[1] == 0 and row[0] == Decimal("1.00") and row[3] == Decimal("1")
+    kinds = await alert_kinds(db)
+    assert "reconciliation_gap" in kinds and "provider_negative_amount" in kinds
 
 
-async def test_a_negative_figure_in_another_workspace_is_refused(db, fake_source, bus):
-    fake_source.report(provider_usd="5.00")
-    fake_source.report(workspace_id="wrkspc_TEST_other", provider_usd="-4.50")
-    with pytest.raises(UsageSourceError, match="negative"):
-        await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
-    assert await count(db, "usage_reconciliations") == 0
+async def test_a_source_that_returns_a_negative_row_is_treated_the_same_way(db, bus):
+    from tars.creditmon.usage_source import ProviderCostReport, ProviderDailyCost
+
+    class Sloppy:
+        async def daily_costs(self, start, end_exclusive):
+            rows = [ProviderDailyCost(D, WS, HAIKU, Decimal("-0.05"))]
+            return ProviderCostReport(rows, datetime(2032, 1, 1, tzinfo=UTC))
+
+    await reconcile_window(db, Sloppy(), settled_now(D), bus, tars_workspace_id=WS)
+    assert (await reconciliation(db, D, HAIKU))[1] == 0
+    assert len(await negative_alerts(db)) == 1
+
+
+async def test_a_long_provider_identifier_is_cut_in_the_alert(db, fake_source, bus):
+    fake_source.report(workspace_id="w" * 500, provider_usd="-0.10")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    (negative,) = await negative_alerts(db)
+    assert len(negative["workspace_id"]) <= 100
 
 
 def test_a_negative_provider_figure_never_gives_a_negative_ratio():

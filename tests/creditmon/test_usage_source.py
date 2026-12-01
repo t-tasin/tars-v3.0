@@ -253,13 +253,25 @@ async def test_a_revised_report_reads_with_its_new_figures_and_refresh_time(resp
     assert second.data_refreshed_at > first.data_refreshed_at
 
 
-@pytest.mark.parametrize("amount", ["-0.000001", "-500.000000"])
-async def test_a_negative_amount_is_a_malformed_report(respx_mock, source, amount):
+async def test_a_negative_line_counts_as_zero_and_is_reported_apart(respx_mock, source):
     body = fixture("cost_day.json")
-    body["data"][0]["cost"]["amount"] = amount
+    body["data"][0]["cost"]["amount"] = "-500.000000"
     respx_mock.get(URL).mock(return_value=httpx.Response(200, json=body))
-    with pytest.raises(UsageSourceError, match="negative"):
-        await source.daily_costs(D, D + timedelta(days=1))
+    report = await source.daily_costs(D, D + timedelta(days=1))
+    assert [r.model for r in report.rows] == ["claude-sonnet-5-5"]
+    assert report.rows[0].usd == Decimal("0.05")
+    (negative,) = report.negative_lines
+    assert negative.model == "claude-haiku-5-5" and negative.usd == Decimal("-5.00000000")
+
+
+async def test_a_negative_line_never_lowers_a_positive_one_of_the_same_key(respx_mock, source):
+    body = fixture("cost_day.json")
+    body["data"].append(json.loads(json.dumps(body["data"][0])))
+    body["data"][-1]["cost"]["amount"] = "-50.000000"
+    respx_mock.get(URL).mock(return_value=httpx.Response(200, json=body))
+    report = await source.daily_costs(D, D + timedelta(days=1))
+    haiku = [r for r in report.rows if r.model == "claude-haiku-5-5"]
+    assert haiku[0].usd == Decimal("1.019") and len(report.negative_lines) == 1
 
 
 async def test_an_endless_cursor_stops_at_the_page_cap(respx_mock, source):

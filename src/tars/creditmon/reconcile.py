@@ -23,8 +23,8 @@ from tars.core.db import Database
 from tars.core.errors import describe_error
 from tars.core.logging import get_logger
 from tars.core.models import UsageReconciliationRow
-from tars.creditmon.alerts import raise_alert
-from tars.creditmon.usage_source import NEVER_REFRESHED, UsageSource, UsageSourceError
+from tars.creditmon.alerts import raise_alert, raise_alert_once
+from tars.creditmon.usage_source import NEVER_REFRESHED, ProviderDailyCost, UsageSource
 from tars.gateway.config import round_up_micro
 
 log = get_logger(__name__)
@@ -91,14 +91,23 @@ async def reconcile_window(
     report = await source.daily_costs(first_day, today)
     refreshed = report.data_refreshed_at.astimezone(UTC)
 
+    # A negative line (a credit or adjustment) counts as zero in every figure and is reported
+    # on its own; every other line is stored and judged as usual.
     provider: dict[tuple[date, str, str], Decimal] = {}
+    negatives: list[ProviderDailyCost] = [
+        n for n in report.negative_lines if first_day <= n.day < today
+    ]
     for item in report.rows:
-        if item.usd < 0:  # checked before anything is stored
-            raise UsageSourceError("the report holds a negative amount")
-        if first_day <= item.day < today:
-            key = (item.day, item.model, item.workspace_id)
-            provider[key] = provider.get(key, _ZERO) + item.usd
+        if not first_day <= item.day < today:
+            continue
+        if item.usd < 0:
+            negatives.append(item)
+            continue
+        key = (item.day, item.model, item.workspace_id)
+        provider[key] = provider.get(key, _ZERO) + item.usd
     provider = {k: round_up_micro(v) for k, v in provider.items()}
+    for n in negatives:
+        provider.setdefault((n.day, n.model, n.workspace_id), _ZERO)
 
     pending: list[_Pending] = []
     async with db.session() as session:
@@ -157,6 +166,18 @@ async def reconcile_window(
             rows.append(row)
         await session.commit()
 
+    for n in negatives:
+        try:
+            await raise_alert_once(
+                db, bus, "provider_negative_amount", _negative_payload(n), now=now
+            )
+        except Exception as exc:  # no record is kept, so the next run raises it again
+            log.warning(
+                "reconcile.alert_not_published",
+                kind="provider_negative_amount",
+                error=describe_error(exc),
+            )
+
     for item in pending:
         kind = "reconciliation_gap" if item.kind == "gap" else "spend_outside_tars_workspace"
         try:
@@ -177,6 +198,19 @@ async def reconcile_window(
             if (row.day, row.model, row.workspace_id) == item.key:
                 row.alerted = True
     return rows
+
+
+_MAX_ID = 100
+
+
+def _negative_payload(line: ProviderDailyCost) -> dict[str, str]:
+    """Only identifiers (cut to a safe length) and the amount: nothing else from the provider."""
+    return {
+        "day": line.day.isoformat(),
+        "workspace_id": line.workspace_id[:_MAX_ID],
+        "model": line.model[:_MAX_ID],
+        "amount": format(line.usd, "f"),
+    }
 
 
 def _payload(ours: bool, row: UsageReconciliationRow) -> dict[str, str]:

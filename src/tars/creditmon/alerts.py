@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import text
@@ -33,6 +33,14 @@ async def raise_alert(
     )
 
 
+# Advisory locks in use in this database. The lock functions have two forms that never
+# conflict with each other: one 64-bit key, and a pair of 32-bit keys.
+#   - one 64-bit key `EVENT_APPEND_LOCK` (tars.core.bus): taken by every event insert.
+#   - pair (`LOCK_CLASS`, hashtext(name)) below: the credit monitor's check-then-emit locks.
+# The pair form can therefore never be the bus's lock, whatever the name hashes to.
+LOCK_CLASS = 0x5441_5253  # "TARS"
+
+
 @asynccontextmanager
 async def exclusive(db: Database, name: str) -> AsyncIterator[None]:
     """Hold a database-wide lock named `name` for the block, so that a check followed by an
@@ -40,7 +48,8 @@ async def exclusive(db: Database, name: str) -> AsyncIterator[None]:
     own transaction, separate from whatever the block does, and is released at the end."""
     async with db.session() as session:
         await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": name}
+            text("SELECT pg_advisory_xact_lock(:cls, hashtext(:name))"),
+            {"cls": LOCK_CLASS, "name": name},
         )
         try:
             yield
@@ -72,6 +81,22 @@ async def alert_raised_since(
     """Whether an alert of this kind (and whose payload holds every `subject` pair) was
     recorded after `since`."""
     return await event_recorded(db, "alert.raised", since, {**(subject or {}), "kind": kind})
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+async def raise_alert_once(
+    db: Database, bus: EventBus, kind: str, payload: dict[str, Any], *, now: datetime
+) -> bool:
+    """Raise the alert unless an alert of this kind with exactly these payload values was
+    ever recorded. A payload that differs (a revised amount) is a new alert."""
+    lock = f"alert-once:{kind}:{json.dumps(payload, sort_keys=True)}"
+    async with exclusive(db, lock):
+        if await alert_raised_since(db, kind, _EPOCH, payload):
+            return False
+        await raise_alert(bus, kind, payload, created_at=now)
+        return True
 
 
 async def raise_alert_daily(
