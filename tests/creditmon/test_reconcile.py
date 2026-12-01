@@ -3,7 +3,10 @@
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-from tars.creditmon.reconcile import reconcile_window
+import pytest
+
+from tars.creditmon.reconcile import _ratio, reconcile_window
+from tars.creditmon.usage_source import UsageSourceError
 from tars.ledger.spend import cycle_spend
 from tests.creditmon.conftest import (
     HAIKU,
@@ -305,12 +308,8 @@ async def test_a_failing_source_raises_and_changes_nothing(db, fake_source, bus)
         async def daily_costs(self, start, end_exclusive):
             raise RuntimeError("provider down")
 
-    try:
+    with pytest.raises(RuntimeError):
         await reconcile_window(db, Broken(), settled_now(D), bus, tars_workspace_id=WS)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("expected the failure to propagate")
     assert await count(db, "usage_reconciliations") == 0 and await alerts(db) == []
 
 
@@ -322,3 +321,51 @@ async def test_alert_is_recorded_when_redis_is_down(db, migrator, fake_source, b
         db, fake_source, settled_now(D), bus_with_dead_redis, tars_workspace_id=WS
     )
     assert await alert_kinds(db) == ["reconciliation_gap"]
+
+
+async def test_a_negative_figure_hiding_a_gap_is_refused_and_nothing_is_stored(
+    db, migrator, fake_source, bus
+):
+    await ledger_usd(migrator, D, HAIKU, "1.00")
+    fake_source.report(provider_usd="-0.05")
+    with pytest.raises(UsageSourceError, match="negative"):
+        await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await count(db, "usage_reconciliations") == 0
+
+
+async def test_a_negative_figure_in_another_workspace_is_refused(db, fake_source, bus):
+    fake_source.report(provider_usd="5.00")
+    fake_source.report(workspace_id="wrkspc_TEST_other", provider_usd="-4.50")
+    with pytest.raises(UsageSourceError, match="negative"):
+        await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await count(db, "usage_reconciliations") == 0
+
+
+def test_a_negative_provider_figure_never_gives_a_negative_ratio():
+    assert _ratio(Decimal("1.00"), Decimal("-0.05")) == 1
+    assert _ratio(Decimal("0"), Decimal("-0.05")) == 0
+
+
+async def test_a_stored_negative_never_lowers_the_governing_figure(db, migrator, seeded):
+    await execute(
+        migrator,
+        "INSERT INTO usage_reconciliations(day, model, workspace_id, ledger_usd, provider_usd,"
+        " delta) VALUES (:d, 'm', 'a', 0, 5, 5), (:d, 'm', 'b', 0, -4.50, -4.50)",
+        d=D,
+    )
+    assert (await cycle_spend(db, FIRST_START)).effective_usd == Decimal("5")
+
+
+async def test_a_gap_of_a_few_millionths_is_alerted_today(db, migrator, fake_source, bus):
+    """Pins current behaviour so the choice is visible: the 2% rule has no absolute floor, so
+    a two-millionths difference on a day of almost no spend still alerts."""
+    await execute(
+        migrator,
+        "INSERT INTO llm_calls(purpose, provider, model, usd, price_version, trace_id, status,"
+        " created_at) VALUES ('core.t', 'anthropic', :m, 0.000051, 'p', repeat('0', 32), 'ok', :t)",
+        m=HAIKU,
+        t=datetime(2031, 3, 10, 12, tzinfo=UTC),
+    )
+    fake_source.report(provider_usd="0.000049")
+    await reconcile_window(db, fake_source, settled_now(D), bus, tars_workspace_id=WS)
+    assert await last_alert_kind(db) == "reconciliation_gap"

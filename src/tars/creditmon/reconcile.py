@@ -24,7 +24,7 @@ from tars.core.errors import describe_error
 from tars.core.logging import get_logger
 from tars.core.models import UsageReconciliationRow
 from tars.creditmon.alerts import raise_alert
-from tars.creditmon.usage_source import NEVER_REFRESHED, UsageSource
+from tars.creditmon.usage_source import NEVER_REFRESHED, UsageSource, UsageSourceError
 from tars.gateway.config import round_up_micro
 
 log = get_logger(__name__)
@@ -61,6 +61,7 @@ def _end_of(day: date) -> datetime:
 
 
 def _ratio(ledger: Decimal, provider: Decimal) -> Decimal:
+    provider = max(provider, _ZERO)  # a negative figure is never a denominator
     if provider == 0:
         return _ZERO if ledger == 0 else _ONE
     if ledger == 0:
@@ -92,6 +93,8 @@ async def reconcile_window(
 
     provider: dict[tuple[date, str, str], Decimal] = {}
     for item in report.rows:
+        if item.usd < 0:  # checked before anything is stored
+            raise UsageSourceError("the report holds a negative amount")
         if first_day <= item.day < today:
             key = (item.day, item.model, item.workspace_id)
             provider[key] = provider.get(key, _ZERO) + item.usd

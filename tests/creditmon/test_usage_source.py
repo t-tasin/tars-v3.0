@@ -10,7 +10,9 @@ import pytest
 from pydantic import SecretStr
 
 from tars.creditmon.usage_source import (
+    API_VERSION,
     BETA_HEADER,
+    MAX_PAGES,
     AnthropicAnalyticsSource,
     UsageSourceError,
     parse_cents,
@@ -249,3 +251,62 @@ async def test_a_revised_report_reads_with_its_new_figures_and_refresh_time(resp
     assert {r.model: r.usd for r in first.rows}["claude-haiku-5-5"] == Decimal("1.019")
     assert {r.model: r.usd for r in second.rows}["claude-haiku-5-5"] == Decimal("1.10")
     assert second.data_refreshed_at > first.data_refreshed_at
+
+
+@pytest.mark.parametrize("amount", ["-0.000001", "-500.000000"])
+async def test_a_negative_amount_is_a_malformed_report(respx_mock, source, amount):
+    body = fixture("cost_day.json")
+    body["data"][0]["cost"]["amount"] = amount
+    respx_mock.get(URL).mock(return_value=httpx.Response(200, json=body))
+    with pytest.raises(UsageSourceError, match="negative"):
+        await source.daily_costs(D, D + timedelta(days=1))
+
+
+async def test_an_endless_cursor_stops_at_the_page_cap(respx_mock, source):
+    counter = iter(range(10_000))
+
+    def endless(request):
+        body = fixture("cost_two_pages_1.json")
+        body["next_page"] = f"page_{next(counter)}"
+        return httpx.Response(200, json=body)
+
+    route = respx_mock.get(URL).mock(side_effect=endless)
+    with pytest.raises(UsageSourceError, match="pages"):
+        await source.daily_costs(D, D + timedelta(days=1))
+    assert route.call_count == MAX_PAGES
+
+
+async def test_a_repeated_cursor_is_refused_and_nothing_is_double_counted(respx_mock, source):
+    body = fixture("cost_two_pages_1.json")
+    body["next_page"] = "page_same"
+    route = respx_mock.get(URL).mock(return_value=httpx.Response(200, json=body))
+    with pytest.raises(UsageSourceError, match="cursor"):
+        await source.daily_costs(D, D + timedelta(days=1))
+    assert route.call_count == 2
+
+
+def _timeout(request):
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
+@pytest.mark.parametrize(
+    "respond",
+    [
+        lambda r: httpx.Response(401, text=f"bad key {FAKE_KEY}"),
+        lambda r: httpx.Response(429, headers={"retry-after": "1"}),
+        lambda r: httpx.Response(503, text=FAKE_KEY),
+        _timeout,
+        lambda r: httpx.Response(200, json={"data": [{"starting_at": "x"}], "echo": FAKE_KEY}),
+    ],
+    ids=["401", "429", "5xx", "timeout", "bad-shape"],
+)
+async def test_failure_messages_never_hold_the_key_or_the_request_headers(
+    respx_mock, source, respond
+):
+    respx_mock.get(URL).mock(side_effect=respond)
+    with pytest.raises(UsageSourceError) as info:
+        await source.daily_costs(D, D + timedelta(days=1))
+    message = str(info.value)
+    assert message and FAKE_KEY not in message
+    for header_value in (API_VERSION, BETA_HEADER, "x-api-key", "anthropic-beta"):
+        assert header_value not in message

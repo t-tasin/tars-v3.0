@@ -48,6 +48,7 @@ COST_PATH = "/v1/organizations/analytics/cost"
 BUCKET_WIDTH = "1d"
 GROUP_BY = ("workspace_id", "model")
 PAGE_SIZE = 1000
+MAX_PAGES = 20
 MAX_RANGE_DAYS = 31
 NO_MODEL = "(no model)"
 NO_WORKSPACE = "(no workspace)"
@@ -175,7 +176,8 @@ class AnthropicAnalyticsSource:
         refreshed: datetime | None = None
         page: str | None = None
         first = True
-        while True:
+        seen: set[str] = set()
+        for _ in range(MAX_PAGES):
             body = await self._get_page(start, end_exclusive, page)
             data = body.get("data")
             if not isinstance(data, list):
@@ -193,6 +195,11 @@ class AnthropicAnalyticsSource:
                 break
             if not isinstance(page, str) or not page:
                 raise UsageSourceError("the report says there is more but gives no cursor")
+            if page in seen:
+                raise UsageSourceError("the report repeated a page cursor")
+            seen.add(page)
+        else:
+            raise UsageSourceError(f"the report needs more than {MAX_PAGES} pages")
         rows = [
             ProviderDailyCost(day, workspace, model, usd)
             for (day, workspace, model), usd in sorted(totals.items())
@@ -281,6 +288,8 @@ def _parse_row(item: object) -> tuple[tuple[date, str, str], Decimal]:
         usd = parse_cents(cost.get("amount"))  # type: ignore[arg-type]
     except ValueError:
         raise UsageSourceError("a report row has an amount that is not a decimal string") from None
+    if usd < 0:
+        raise UsageSourceError("a report row has a negative amount")
     model = group.get("model") or NO_MODEL
     workspace = group.get("workspace_id") or NO_WORKSPACE
     if not isinstance(model, str) or not isinstance(workspace, str):

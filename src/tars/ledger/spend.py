@@ -9,7 +9,8 @@ money still reserved:
 - `ledger_day`: settled amounts of every reservation that settled on that UTC date,
   whichever cycle it was reserved against (spend is by day, not by the reserving cycle).
 - `provider_day`: the provider's dollar figure for that date summed over every workspace
-  and model (the credit belongs to the whole organisation).
+  and model (the credit belongs to the whole organisation). A negative stored figure counts
+  as zero, so it can never lower the total.
 - `open_reserved`: reserved amounts still open or orphaned that (a) belong to this cycle,
   (b) were made on one of its days, or (c) when the cycle has no confirmed successor,
   belong to any earlier cycle (such a reservation can only settle on a day of this cycle's
@@ -66,7 +67,7 @@ WITH c AS (
        AND r.settled_at >= (SELECT first_ts FROM c) AND r.settled_at < (SELECT end_ts FROM c)
      GROUP BY 1
 ), p AS (
-    SELECT u.day, sum(u.provider_usd) AS usd
+    SELECT u.day, sum(greatest(u.provider_usd, 0)) AS usd
       FROM usage_reconciliations u
      WHERE u.day >= (SELECT (first_ts AT TIME ZONE 'UTC')::date FROM c)
        AND u.day < (SELECT CASE WHEN end_ts = 'infinity' THEN 'infinity'::date
