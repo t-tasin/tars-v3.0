@@ -72,3 +72,11 @@ class ReservationNotOpen(LedgerError):
     def __init__(self, reservation_id: UUID) -> None:
         super().__init__(f"reservation {reservation_id} is not open")
         self.reservation_id = reservation_id
+
+
+class CycleChanged(LedgerError):
+    """The set of cycles to check kept changing while the reservation was being made; the
+    reservation was not made and the caller should try again."""
+
+    def __init__(self) -> None:
+        super().__init__("the current budget cycle changed during the reservation; retry")

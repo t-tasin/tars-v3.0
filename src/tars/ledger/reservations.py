@@ -43,6 +43,7 @@ from tars.ledger.budget import BudgetConfig, agent_of
 from tars.ledger.cycle import CycleBounds
 from tars.ledger.errors import (
     BudgetExhausted,
+    CycleChanged,
     HardStopReached,
     InvalidAmount,
     LedgerError,
@@ -56,6 +57,11 @@ log = get_logger(__name__)
 
 MAX_AMOUNT = Decimal("99999999.999999")  # the largest value of NUMERIC(14,6)
 _OPEN_STATES = ("open", "orphaned")
+_MAX_ATTEMPTS = 3
+
+
+class _Restart(Exception):
+    """The set of cycles to check changed under the reservation: start it over."""
 
 
 def utcnow() -> datetime:
@@ -202,7 +208,43 @@ class Ledger:
         if run_id is None and caps is not None and caps.per_run_usd is not None:
             raise RunIdRequired(purpose)
         now = self._clock().astimezone(UTC)
+        for _ in range(_MAX_ATTEMPTS):
+            try:
+                return await self._reserve_once(
+                    purpose=purpose, run_id=run_id, amount=amount, run_cap_usd=run_cap_usd,
+                    line=line, agent=agent, caps=caps, now=now,
+                )  # fmt: skip
+            except _Restart:
+                continue
+        raise CycleChanged
 
+    async def _newest_confirmed(self, s: AsyncSession) -> datetime | None:
+        """The newest confirmed cycle that has started: the one whose days contain "now"."""
+        if self._cycle_sql == "test_clock":
+            now_sql, params = ":now", {"now": self._clock()}
+        else:
+            now_sql, params = "now()", {}
+        result = await s.execute(
+            text(
+                "SELECT max(cycle_start) FROM budget_cycles"
+                f" WHERE confirmed AND cycle_start <= {now_sql}"
+            ),
+            params,
+        )
+        return result.scalar_one()
+
+    async def _reserve_once(
+        self,
+        *,
+        purpose: str,
+        run_id: UUID | None,
+        amount: Decimal,
+        run_cap_usd: Decimal | None,
+        line: str,
+        agent: str,
+        caps: Any,
+        now: datetime,
+    ) -> Reservation:
         separate_cycle_call = self._cycle_sql == "test_clock"
         if separate_cycle_call:
             async with (self._cycle_db or self._db).session() as cycle_session:
@@ -213,34 +255,35 @@ class Ledger:
             if not separate_cycle_call:
                 cycle_start = await _call_ensure(s, self._cycle_sql, self._clock)
 
-            # The cycle whose days contain "now" is the one where this spend will land. It is
-            # the charging cycle in every normal case; if the two differ (a confirmation
-            # landed between the two reads) both hard stops must hold, and both rows are
-            # locked in ascending order so the lock order stays fixed.
-            if self._cycle_sql == "test_clock":
-                now_sql, now_params = ":now", {"now": self._clock()}
-            else:
-                now_sql, now_params = "now()", {}
-            current = (
-                await s.execute(
-                    text(
-                        "SELECT max(cycle_start) FROM budget_cycles"
-                        f" WHERE confirmed AND cycle_start <= {now_sql}"
-                    ),
-                    now_params,
-                )
-            ).scalar_one()
-            checked = [cycle_start] if current in (None, cycle_start) else [cycle_start, current]
-            locked = {
-                row[0]: (Decimal(row[1]), Decimal(row[2]))
-                for row in await s.execute(
-                    text(
-                        "SELECT cycle_start, credit_usd, hard_stop_usd FROM budget_cycles"
-                        " WHERE cycle_start IN (:a, :b) ORDER BY cycle_start FOR UPDATE"
-                    ),
-                    {"a": checked[0], "b": checked[-1]},
-                )
-            }
+            # Which cycles to check is decided while holding their locks. (1) Lock the
+            # charging cycle. (2) Read the newest confirmed cycle: it is the one whose days
+            # contain "now", the charging cycle in every normal case. If it is a later one,
+            # (3) lock it too (ascending start order). (4) Read once more with every lock
+            # held; a confirmation needs the predecessor's row lock, so none can commit now,
+            # but if the set changed anyway the attempt restarts rather than use a stale set.
+            locked: dict[datetime, tuple[Decimal, Decimal]] = {}
+
+            async def lock(start: datetime) -> None:
+                row = (
+                    await s.execute(
+                        text(
+                            "SELECT credit_usd, hard_stop_usd FROM budget_cycles"
+                            " WHERE cycle_start = :s FOR UPDATE"
+                        ),
+                        {"s": start},
+                    )
+                ).one()
+                locked[start] = (Decimal(row[0]), Decimal(row[1]))
+
+            await lock(cycle_start)
+            current = await self._newest_confirmed(s)
+            if current is not None and current != cycle_start:
+                if current < cycle_start:
+                    raise _Restart  # locking it now would break the ascending order
+                await lock(current)
+            if await self._newest_confirmed(s) != current:
+                raise _Restart
+            checked = sorted(locked)
             line_row = (
                 await s.execute(
                     text(
