@@ -60,12 +60,14 @@ class Dispatcher:
     async def dispatch_one(self, event: Event) -> None:
         """Run every agent subscribed to `event.type` and publish what each returns.
 
-        One agent's failure is logged and does not stop the others.
+        One agent's failure, in handling or in publishing its output, is logged and does
+        not stop the others.
         """
         matching = [a for a in self._agents if event.type in a.subscribed_event_types]
         for agent in matching:
             try:
                 results = await agent.handle(event)
+                await self._publish_all(results)
             except Exception as exc:
                 log.warning(
                     "agent.handle_failed",
@@ -73,8 +75,6 @@ class Dispatcher:
                     event_type=event.type,
                     error_type=describe_error(exc),
                 )
-                continue
-            await self._publish_all(results)
 
     async def run(self) -> None:
         """Dispatch every event persisted from now on, in `seq` order, each exactly once.
@@ -85,7 +85,13 @@ class Dispatcher:
         events persisted while Redis was down. Agent-returned events are re-published
         through the bus, so multi-hop chains need no extra glue.
         """
-        self._cursor = await self._current_max_seq()
+        while True:
+            try:
+                self._cursor = await self._current_max_seq()
+                break
+            except Exception as exc:
+                log.warning("dispatcher.start_failed", error_type=describe_error(exc))
+                await asyncio.sleep(self._resubscribe_delay_s)
         self.ready.set()
         wake = asyncio.Event()
         listener = asyncio.create_task(self._listen(wake))

@@ -1,11 +1,10 @@
 import asyncio
-import json
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from tars.core.bus import CHANNEL, EventBus
 from tars.core.events import Event
 from tars.core.events_query import events_after
-from tests.waiting import stop, wait_for_subscriber
+from tests.waiting import stop, wait_for_subscriber, wait_until
 
 RUN = UUID(int=42)
 
@@ -35,10 +34,10 @@ async def test_publish_survives_redis_down(bus_with_dead_redis, db):  # CORE-03
     assert (await events_after(db, seq - 1))[0][1].id == event.id
 
 
-async def test_publish_puts_sequence_and_event_on_the_channel(bus, redis):
+async def test_publish_puts_only_the_sequence_on_the_channel(bus, redis):
     pubsub = redis.pubsub()
     await pubsub.subscribe(CHANNEL)
-    event = Event(type="system.demo", source="tester", payload={"n": 1})
+    event = Event(type="system.demo", source="tester", payload={"secret": "sk-test-MARKER"})
 
     seq = await bus.publish(event)
 
@@ -50,27 +49,23 @@ async def test_publish_puts_sequence_and_event_on_the_channel(bus, redis):
     await pubsub.aclose()
     assert message is not None
     assert message["channel"].decode() == CHANNEL
-    envelope = json.loads(message["data"])
-    assert envelope["seq"] == seq
-    assert Event.model_validate(envelope["event"]) == event
+    assert message["data"] == str(seq).encode()
 
 
-async def test_listen_receives_published_event_with_its_sequence(redis, db):
-    publisher = EventBus(redis, db)
+async def test_wakeups_yield_once_per_message_and_ignore_its_content(redis, db):
     subscriber = EventBus(redis, db)
-    received: asyncio.Future[tuple[int, Event]] = asyncio.get_running_loop().create_future()
+    woken = 0
 
     async def consume():
-        async for item in subscriber.listen():
-            received.set_result(item)
-            break
+        nonlocal woken
+        async for _ in subscriber.wakeups():
+            woken += 1
 
     task = asyncio.create_task(consume())
     try:
         await wait_for_subscriber(redis)
-        event = Event(type="system.demo", source="tester", payload={"n": 2}, run_id=uuid4())
-        seq = await publisher.publish(event)
-
-        assert await asyncio.wait_for(received, timeout=5.0) == (seq, event)
+        await redis.publish(CHANNEL, b"\xff not even text")
+        await EventBus(redis, db).publish(Event(type="system.demo", source="tester", payload={}))
+        await wait_until(lambda: woken == 2)
     finally:
         await stop(task)

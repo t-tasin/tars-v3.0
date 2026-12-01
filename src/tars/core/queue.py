@@ -60,6 +60,17 @@ async def enqueue(redis: Redis, db: Database, job: JobSpec, *, queue_key: str = 
     await redis.rpush(queue_key, str(job.id))
 
 
+def _as_job_id(raw: bytes | str) -> UUID | None:
+    """A list entry as a job id; None if it is not valid text or not a UUID.
+
+    Handles both `bytes` and `str`, so it does not depend on the client's `decode_responses`.
+    """
+    try:
+        return UUID(raw.decode() if isinstance(raw, bytes) else raw)
+    except ValueError:  # includes undecodable bytes
+        return None
+
+
 def _job_event(
     event_type: str, job_id: UUID, run_id: UUID | None, result: JobResult | None, status: str
 ) -> Event:
@@ -103,12 +114,13 @@ class Worker:
         self._clock = clock
 
     async def requeue_from_db(self, db: Database) -> int:
-        """Rebuild the Redis list from the database; return how many ids were pushed.
+        """Rebuild the Redis list from the database; return how many `queued` rows exist.
 
-        Jobs stuck in `dispatched` longer than the visibility timeout go back to `queued`,
-        unless they have used up their attempts, in which case they are marked failed as
-        abandoned (with an event). The id of every `queued` row that is not already in the
-        list is then pushed; the return value counts the `queued` rows.
+        First, jobs stuck in `dispatched` past the visibility timeout (a live worker keeps
+        renewing its lease, so these have lost their worker) are handled: those with
+        attempts left go back to `queued`, the rest are marked failed as abandoned, with a
+        `job.failed` event. Then the id of every `queued` row that is not already in the
+        list is pushed. List entries that are not job ids are ignored.
         """
         cutoff = datetime.now(UTC) - self._visibility_timeout
         stuck = (JobRow.status == "dispatched", JobRow.claimed_at < cutoff)
@@ -147,25 +159,32 @@ class Worker:
             log.warning("job.abandoned", job_id=str(job_id))
             result = JobResult(job_id=job_id, status="failed", output="", error_type=ABANDONED)
             await self._bus.publish(_job_event("job.failed", job_id, run_id, result, "failed"))
-        present = {raw.decode() for raw in await self._redis.lrange(self._queue_key, 0, -1)}
+        present = await self._ids_in_list()
         for job_id in queued:
-            if str(job_id) not in present:
+            if job_id not in present:
                 await self._redis.rpush(self._queue_key, str(job_id))
         return len(queued)
+
+    async def _ids_in_list(self) -> set[UUID]:
+        try:
+            entries = await self._redis.lrange(self._queue_key, 0, -1)
+        except UnicodeDecodeError:  # a client that decodes responses met a non-text entry
+            return set()  # treat as nothing present: a duplicate push is harmless
+        return {job_id for raw in entries if (job_id := _as_job_id(raw)) is not None}
 
     async def _pop(self, timeout: float) -> UUID | None:  # noqa: ASYNC109 - the redis pop's own timeout
         popped = await self._redis.blpop([self._queue_key], timeout=timeout)
         if popped is None:
             return None
         _, raw = popped
-        try:
-            return UUID(raw.decode())
-        except ValueError:  # includes undecodable bytes
+        job_id = _as_job_id(raw)
+        if job_id is None:
             log.warning("job.entry_discarded", reason="not_a_job_id")
-            return None
+        return job_id
 
-    async def _claim(self, job_id: UUID) -> dict | None:
-        """Move the row from `queued` to `dispatched` and return its stored spec.
+    async def _claim(self, job_id: UUID) -> tuple[dict, int, UUID | None] | None:
+        """Move the row from `queued` to `dispatched`; return its stored spec, the attempt
+        number this claim took, and its run id.
 
         The row, not the list, decides which worker runs a job and how often: a list entry
         can be duplicated, forged or stale. None means there was nothing claimable.
@@ -179,14 +198,18 @@ class Worker:
                 attempts=JobRow.attempts + 1,
                 updated_at=func.now(),
             )
-            .returning(JobRow.spec)
+            .returning(JobRow.spec, JobRow.attempts, JobRow.run_id)
         )
         async with self._db.session() as session:
-            spec = (await session.execute(stmt)).scalar_one_or_none()
+            claimed = (await session.execute(stmt)).one_or_none()
             await session.commit()
-        return spec
+        return None if claimed is None else (claimed[0], claimed[1], claimed[2])
 
-    async def _persist_result(self, result: JobResult) -> None:
+    async def _persist_result(self, result: JobResult, attempts: int) -> bool:
+        """Record the result if, and only if, the row is still held by the claim that
+        produced it (`dispatched`, with the same attempt number). False means the claim was
+        superseded or the job already reached a terminal state; the row is left alone.
+        """
         stored: dict[str, object] = {
             "tokens_used": result.tokens_used,
             "artifacts_path": result.artifacts_path,
@@ -197,23 +220,80 @@ class Worker:
             stored["error_type"] = result.error_type
         stmt = (
             update(JobRow)
-            .where(JobRow.id == result.job_id)
+            .where(
+                JobRow.id == result.job_id,
+                JobRow.status == "dispatched",
+                JobRow.attempts == attempts,
+            )
             .values(
                 status=result.status,
                 actual_usd=result.actual_usd,
                 result=stored,
                 updated_at=func.now(),
             )
+            .returning(JobRow.id)
+        )
+        async with self._db.session() as session:
+            written = (await session.execute(stmt)).scalar_one_or_none()
+            await session.commit()
+        return written is not None
+
+    async def _renew_once(self, job_id: UUID, attempts: int) -> None:
+        stmt = (
+            update(JobRow)
+            .where(
+                JobRow.id == job_id,
+                JobRow.status == "dispatched",
+                JobRow.attempts == attempts,
+            )
+            .values(claimed_at=func.now())
         )
         async with self._db.session() as session:
             await session.execute(stmt)
             await session.commit()
 
+    async def _renew_lease(self, job_id: UUID, attempts: int) -> None:
+        """Keep the claim fresh while the executor runs, so the reaper only reclaims jobs
+        whose worker has stopped. A failed renewal is logged and the job carries on.
+        """
+        interval = self._visibility_timeout.total_seconds() / 3
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self._renew_once(job_id, attempts)
+            except Exception as exc:
+                log.warning(
+                    "job.lease_renewal_failed", job_id=str(job_id), error_type=describe_error(exc)
+                )
+
+    async def _finish(self, job_id: UUID, attempts: int, result: JobResult, run_id: UUID | None):
+        """Persist a result under the claim's fence; True if it was recorded and published."""
+        try:
+            recorded = await self._persist_result(result, attempts)
+        except Exception as exc:
+            # The row stays `dispatched`; the reaper re-queues it after the visibility timeout.
+            log.warning("job.persist_failed", job_id=str(job_id), error_type=describe_error(exc))
+            return False
+        if not recorded:
+            log.warning("job.result_discarded", job_id=str(job_id), reason="claim_superseded")
+            return False
+        await self._bus.publish(
+            _job_event(
+                "job.completed" if result.status == "succeeded" else "job.failed",
+                job_id,
+                run_id,
+                result,
+                result.status,
+            )
+        )
+        return True
+
     async def _process(self, job_id: UUID) -> JobResult | None:
-        stored = await self._claim(job_id)
-        if stored is None:
+        claimed = await self._claim(job_id)
+        if claimed is None:
             log.warning("job.entry_discarded", job_id=str(job_id), reason="not_claimable")
             return None
+        stored, attempts, run_id = claimed
         try:
             job = JobSpec.model_validate(stored)
         except ValidationError as exc:
@@ -221,7 +301,7 @@ class Worker:
             result = JobResult(
                 job_id=job_id, status="failed", output="", error_type=describe_error(exc)
             )
-            await self._persist_result(result)
+            await self._finish(job_id, attempts, result, run_id)
             return result
 
         await self._bus.publish(
@@ -233,6 +313,7 @@ class Worker:
             )
         )
 
+        lease = asyncio.create_task(self._renew_lease(job.id, attempts), name=f"lease-{job.id}")
         try:
             result = await self._executor.execute_job(job)
         except Exception as exc:  # an executor failure becomes a failed job, not a dead worker
@@ -240,22 +321,12 @@ class Worker:
             result = JobResult(
                 job_id=job.id, status="failed", output="", error_type=describe_error(exc)
             )
+        finally:
+            lease.cancel()
+            await asyncio.gather(lease, return_exceptions=True)
 
-        try:
-            await self._persist_result(result)
-        except Exception as exc:
-            # The row stays `dispatched`; the reaper re-queues it after the visibility timeout.
-            log.warning("job.persist_failed", job_id=str(job.id), error_type=describe_error(exc))
+        if not await self._finish(job.id, attempts, result, job.run_id):
             return result
-        await self._bus.publish(
-            _job_event(
-                "job.completed" if result.status == "succeeded" else "job.failed",
-                job.id,
-                job.run_id,
-                result,
-                result.status,
-            )
-        )
 
         if self._on_result is not None:
             try:

@@ -475,7 +475,7 @@ async def test_a_persist_failure_leaves_the_row_dispatched(redis, worker_bus, ga
     executor = FakeExecutor(lambda j: JobResult(job_id=j.id, status="succeeded", output="ok"))
     worker = make_worker(redis, worker_bus, gateway, executor)
 
-    async def broken(result: JobResult) -> None:
+    async def broken(result: JobResult, attempts: int) -> bool:
         raise OSError("database went away")
 
     monkeypatch.setattr(worker, "_persist_result", broken)
@@ -649,3 +649,227 @@ async def test_requeue_does_not_grow_the_list_with_ids_it_already_holds(redis, w
     await worker.requeue_from_db(gateway)
 
     assert await redis.lrange(QUEUE_KEY, 0, -1) == [str(job.id).encode()]
+
+
+# -- Results are fenced to the claim that produced them --------------------------------------
+
+
+class GatedExecutor:
+    """Blocks inside execute_job until released, so a test can interleave other workers."""
+
+    def __init__(self, output: str) -> None:
+        self.output = output
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def execute_job(self, job: JobSpec) -> JobResult:
+        self.calls += 1
+        self.started.set()
+        await self.release.wait()
+        return JobResult(job_id=job.id, status="succeeded", output=self.output)
+
+
+async def _types_for(gateway, run_id) -> list[str]:
+    return [e.type for _, e in await events_after(gateway, after_seq=None, run_id=run_id)]
+
+
+async def test_a_late_result_from_a_superseded_claim_is_discarded(
+    redis, worker_bus, gateway, log_entries
+):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    first_exec, second_exec = GatedExecutor("first"), GatedExecutor("second")
+    finished: list[str] = []
+
+    async def finisher(spec: JobSpec, result: JobResult) -> None:
+        finished.append(result.output)
+
+    first = make_worker(redis, worker_bus, gateway, first_exec, on_result=finisher)
+    second = make_worker(redis, worker_bus, gateway, second_exec, on_result=finisher)
+
+    running_first = asyncio.create_task(first.run_once(timeout=1.0))
+    await asyncio.wait_for(first_exec.started.wait(), 10)
+    # The reaper gives up on the first claim and a second worker claims the job.
+    await execute(gateway, "UPDATE jobs SET status='queued' WHERE id=:id", id=job.id)
+    assert await second.requeue_from_db(gateway) == 1
+    second_exec.release.set()
+    await second.run_once(timeout=1.0)
+
+    first_exec.release.set()
+    late = await asyncio.wait_for(running_first, 10)
+
+    assert late is not None  # the execution ran, but its result was not recorded
+    row = await _row(gateway, job.id)
+    assert row.status == "succeeded" and row.result["output"] == "second" and row.attempts == 2
+    assert finished == ["second"]
+    assert (await _types_for(gateway, job.run_id)).count("job.completed") == 1
+    assert any(e["event"] == "job.result_discarded" for e in log_entries)
+
+
+async def test_an_abandoned_job_stays_failed_when_a_stale_execution_finishes(
+    redis, worker_bus, gateway
+):
+    job = JobSpec(purpose="test.unit", prompt="hi", run_id=uuid4())
+    await enqueue(redis, gateway, job)
+    executor = GatedExecutor("late")
+    finished: list[str] = []
+
+    async def finisher(spec: JobSpec, result: JobResult) -> None:
+        finished.append(result.output)
+
+    worker = make_worker(redis, worker_bus, gateway, executor, on_result=finisher)
+    running = asyncio.create_task(worker.run_once(timeout=1.0))
+    await asyncio.wait_for(executor.started.wait(), 10)
+    await _age_claim(gateway, job.id, attempts=3)
+    await worker.requeue_from_db(gateway)  # the last attempt is used up: abandoned
+    assert (await _row(gateway, job.id)).status == "failed"
+
+    executor.release.set()
+    await asyncio.wait_for(running, 10)
+
+    row = await _row(gateway, job.id)
+    assert row.status == "failed" and row.result["error_type"] == "abandoned"
+    assert finished == []
+    types = await _types_for(gateway, job.run_id)
+    assert "job.completed" not in types and types.count("job.failed") == 1
+
+
+async def test_a_running_job_is_not_reclaimed_while_its_worker_renews_the_lease(
+    redis, worker_bus, gateway
+):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    executor = GatedExecutor("done")
+    worker = make_worker(
+        redis, worker_bus, gateway, executor, visibility_timeout=timedelta(seconds=0.6)
+    )
+    running = asyncio.create_task(worker.run_once(timeout=1.0))
+    await asyncio.wait_for(executor.started.wait(), 10)
+    first_claim = (await _row(gateway, job.id)).claimed_at
+
+    async def renewed_twice() -> bool:
+        return (await _row(gateway, job.id)).claimed_at > first_claim + timedelta(seconds=0.35)
+
+    await wait_until(renewed_twice)
+    assert await worker.requeue_from_db(gateway) == 0  # claimed longer ago than the timeout
+
+    executor.release.set()
+    await asyncio.wait_for(running, 10)
+    row = await _row(gateway, job.id)
+    assert row.status == "succeeded" and row.attempts == 1
+
+
+def _lease_tasks() -> list[asyncio.Task]:
+    return [t for t in asyncio.all_tasks() if t.get_name().startswith("lease-")]
+
+
+async def test_the_lease_task_is_gone_after_completion(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    executor = GatedExecutor("done")
+    worker = make_worker(redis, worker_bus, gateway, executor)
+    running = asyncio.create_task(worker.run_once(timeout=1.0))
+    await asyncio.wait_for(executor.started.wait(), 10)
+    assert len(_lease_tasks()) == 1
+
+    executor.release.set()
+    await asyncio.wait_for(running, 10)
+
+    assert _lease_tasks() == []
+
+
+async def test_the_lease_task_is_gone_after_cancellation(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    executor = GatedExecutor("never")
+    worker = make_worker(redis, worker_bus, gateway, executor)
+    running = asyncio.create_task(worker.run_once(timeout=1.0))
+    await asyncio.wait_for(executor.started.wait(), 10)
+
+    await stop(running)
+
+    assert _lease_tasks() == []
+    assert (await _row(gateway, job.id)).status == "dispatched"
+
+
+async def test_a_failing_lease_renewal_does_not_fail_the_job(
+    redis, worker_bus, gateway, monkeypatch, log_entries
+):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    executor = GatedExecutor("done")
+    worker = make_worker(
+        redis, worker_bus, gateway, executor, visibility_timeout=timedelta(seconds=0.15)
+    )
+
+    async def broken(job_id, attempts):
+        raise OSError(MARKER)
+
+    monkeypatch.setattr(worker, "_renew_once", broken)
+    running = asyncio.create_task(worker.run_once(timeout=1.0))
+    await asyncio.wait_for(executor.started.wait(), 10)
+    await wait_until(lambda: any(e["event"] == "job.lease_renewal_failed" for e in log_entries))
+
+    executor.release.set()
+    await asyncio.wait_for(running, 10)
+
+    assert (await _row(gateway, job.id)).status == "succeeded"
+    assert MARKER not in str(log_entries)
+
+
+# -- Small robustness items -------------------------------------------------------------------
+
+
+async def test_an_invalid_stored_spec_fails_the_job_with_an_event(redis, worker_bus, gateway):
+    job_id = uuid4()
+    await execute(
+        gateway,
+        "INSERT INTO jobs(id, purpose, spec, run_id) VALUES (:id, 'x', CAST(:spec AS jsonb), :run)",
+        id=job_id,
+        spec='{"nonsense": 1}',
+        run=(run := uuid4()),
+    )
+    await redis.rpush(QUEUE_KEY, str(job_id))
+    executor = FakeExecutor(_ok)
+    worker = make_worker(redis, worker_bus, gateway, executor)
+
+    result = await worker.run_once(timeout=1.0)
+
+    assert result is not None and result.error_type == "ValidationError"
+    assert executor.calls == []
+    assert (await _row(gateway, job_id)).status == "failed"
+    [(_, event)] = await events_after(gateway, after_seq=None, run_id=run)
+    assert event.type == "job.failed" and event.payload["error_type"] == "ValidationError"
+
+
+async def test_the_reaper_ignores_list_entries_that_are_not_valid_text(redis, worker_bus, gateway):
+    job = JobSpec(purpose="test.unit", prompt="hi")
+    await enqueue(redis, gateway, job)
+    await redis.flushall()
+    await redis.rpush(QUEUE_KEY, b"\xff\xfe", "not-a-uuid")
+    worker = make_worker(redis, worker_bus, gateway, FakeExecutor(_ok))
+
+    assert await worker.requeue_from_db(gateway) == 1
+
+    assert str(job.id).encode() in await redis.lrange(QUEUE_KEY, 0, -1)
+
+
+async def test_worker_and_reaper_work_with_a_client_that_decodes_responses(
+    redis_url, gateway, redis
+):
+    from redis.asyncio import Redis
+
+    text_redis = Redis.from_url(redis_url, decode_responses=True)
+    try:
+        bus = EventBus(text_redis, gateway)
+        job = JobSpec(purpose="test.unit", prompt="hi")
+        await enqueue(text_redis, gateway, job)
+        executor = FakeExecutor(_ok)
+        worker = make_worker(text_redis, bus, gateway, executor)
+
+        assert await worker.requeue_from_db(gateway) == 1
+        assert await text_redis.lrange(QUEUE_KEY, 0, -1) == [str(job.id)]  # not duplicated
+        assert (await worker.run_once(timeout=1.0)).job_id == job.id
+    finally:
+        await text_redis.aclose()

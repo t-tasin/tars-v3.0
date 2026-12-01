@@ -284,3 +284,53 @@ async def test_one_cron_agents_failure_does_not_block_a_sibling_agents_job(bus, 
     await jobs["cron_agent"].func()
 
     assert await _types(db) == ["test.cron_ran"]
+
+
+class PublishingAgent(BaseAgent):
+    name = "publisher"
+    subscribed_event_types = ["test.ping"]
+
+    async def handle(self, event: Event) -> list[Event]:
+        return [Event(type="test.out", source=self.name, payload={})]
+
+
+async def test_a_failure_publishing_one_agents_output_does_not_stop_the_next_agent(
+    redis, db, bus, monkeypatch
+):
+    follower = RecordingAgent()
+    dispatcher = Dispatcher([PublishingAgent(), follower], bus, db)
+    real_publish = bus.publish
+
+    async def refuse_outputs(event: Event) -> int:
+        if event.type == "test.out":
+            raise OSError("database went away")
+        return await real_publish(event)
+
+    monkeypatch.setattr(bus, "publish", refuse_outputs)
+
+    await dispatcher.dispatch_one(_ping())
+
+    assert len(follower.seen) == 1
+
+
+async def test_a_database_error_reading_the_starting_cursor_is_retried(redis, db, bus, monkeypatch):
+    agent = RecordingAgent()
+    dispatcher = Dispatcher([agent], bus, db, poll_interval_s=0.05, resubscribe_delay_s=0.01)
+    real = dispatcher._current_max_seq
+    attempts = 0
+
+    async def flaky() -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise OSError("database went away")
+        return await real()
+
+    monkeypatch.setattr(dispatcher, "_current_max_seq", flaky)
+
+    async with running(dispatcher, redis):
+        event = _ping()
+        await bus.publish(event)
+        await wait_until(lambda: len(agent.seen) == 1)
+
+    assert attempts == 3 and agent.seen == [event]
