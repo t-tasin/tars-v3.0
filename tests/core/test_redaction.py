@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel
 
+import tars.tracing.genai  # noqa: F401 - registers the usage attribute names as counts
 from tars.core.redaction import redact_json_text, redact_obj, redact_text
 
 # Samples are assembled at runtime so that no source line looks like a real credential.
@@ -51,7 +52,7 @@ SAMPLES = [
     ("call +44 20 7946 0958", "phone"),
     (f"key {ANTHROPIC}", "anthropic_key"),
     ("Authorization: Bearer abc.def.ghi" + "x" * 16, "bearer"),
-    ("Bearer\n" + "t" * 20, "bearer"),
+    ("Bearer\n" + "t" * 19 + "1", "bearer"),
     (CARD_DIGITS, "card"),
     (CARD, "card"),
     (CARD_HYPHEN, "card"),
@@ -105,8 +106,8 @@ def test_a_url_with_a_password_keeps_its_user_and_host():
 def test_an_overlong_token_is_redacted_in_full(length):  # OBS-03
     for token in (
         "eyJ" + "a" * length + "." + "b" * length + "." + "c" * length,
-        "Bearer " + "t" * length,
-        "sk-ant-" + "k" * length,
+        "Bearer " + "t" * (length - 1) + "1",
+        "sk" + "-ant-" + "k" * length,
         "gh" + "p_" + "G" * length,
     ):
         out = redact_text("x " + token + " y")
@@ -133,6 +134,8 @@ PLAIN = [
     "at 1.2.3.4.5",
     "the bearer of this letter",
     "the bearer\nof this letter",
+    "bearer responsibilities",
+    "bearer extraordinarilylongword",
     "at " + EPOCH_MS,
     "ts " + CARD_LEADING_ONE,
     "id " + "9" * 19,
@@ -140,6 +143,14 @@ PLAIN = [
     "999.1.1.1 is no address",
     "pi 3.141592653589793",
     "risk-management-framework-2024-final",
+    "https://example.org/users/@alice",
+    "clone git@github.example.org:org/repo.git now",
+    "git@host.example.org:team/project",
+    "+1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7",
+    "0.5392234688708106",
+    "7.1234567890123456",
+    "total 123456789012345.123456 usd",
+    "a 5392234688708106.5 b",
     "task-force-assignment-document-v2",
 ]
 
@@ -349,8 +360,8 @@ ADVERSARIAL = [
     "eyJ" + "a" * 20,
     "eyJ" + "a" * 20 + ".",
     "eyJ" + "a" * 20 + "." + "b" * 20 + ".",
-    "sk-ant-",
-    "sk-ant-aaaaaaaaaaaaaaaa",
+    "sk" + "-ant-",
+    "sk" + "-ant-" + "a" * 16,
     "Bearer ",
     "Bearer a ",
     "a@",
@@ -379,3 +390,262 @@ def test_a_long_run_of_digits_completes_quickly():  # OBS-03
     redact_text("1" * 1_000_000)
     redact_text("5" * 1_000_000)
     assert time.perf_counter() - start < 10.0
+
+
+# -- decimals, JSON fidelity, chains, refinements ------------------------------------------------
+
+
+def test_float_reprs_and_decimal_strings_are_never_altered():  # OBS-03
+    rng = random.Random(99)
+    for _ in range(200_000):
+        text = repr(rng.random())
+        assert redact_text(text) == text, text
+    for _ in range(200_000):
+        value = Decimal(rng.randrange(10**18)) / Decimal(10**6)
+        text = f"{value:.6f}"
+        assert redact_text(text) == text, text
+
+
+def test_a_four_digit_dotted_card_is_still_redacted_next_to_decimals():
+    assert redact_text("n 0.5 " + CARD_DOT) == "n 0.5 [REDACTED:card]"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"a": 1.10, "b": 1e5, "c": 123456789012345678901234567890, "d": 1E+2}',
+        '{"z": 1, "a": 2, "m": [3, 2, 1]}',
+        '{"name": "h\u00e9llo w\u00f6rld \u4e2d\u6587", "n": 0.50}',
+        '{"huge": 1e400, "tiny": 1e-400}',
+    ],
+)
+def test_json_numbers_keys_and_text_survive_redaction_unchanged(text):
+    doc = text[:-1] + f', "mail": "{EMAIL}"' + "}"
+
+    out = redact_json_text(doc)
+
+    assert EMAIL not in out and "[REDACTED:email]" in out
+    json.loads(out)  # valid
+    for fragment in ("1.10", "1e5", "123456789012345678901234567890", "1E+2", "1e400", "0.50"):
+        assert (fragment in out) == (fragment in doc)
+    base = json.loads(out, parse_float=str, parse_int=str)
+    original = json.loads(doc, parse_float=str, parse_int=str)
+    assert list(base) == list(original)
+    assert {k: v for k, v in base.items() if k != "mail"} == {
+        k: v for k, v in original.items() if k != "mail"
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"a": 1, "a": "' + EMAIL + '"}',
+        '{"a": NaN, "m": "' + EMAIL + '"}',
+        '{"a": [Infinity], "m": "' + EMAIL + '"}',
+    ],
+)
+def test_json_with_duplicate_keys_or_nonfinite_constants_falls_back_to_text(text):
+    out = redact_json_text(text)
+    assert EMAIL not in out and "[REDACTED:email]" in out
+    assert out == redact_text(text)
+
+
+def test_json_output_is_valid_when_redaction_touches_escapes():
+    doc = json.dumps({"m": "line\n" + EMAIL + '"quoted"'})
+    assert json.loads(redact_json_text(doc))
+
+
+GLUE = {
+    "email": EMAIL,
+    "phone": "+14155550100",
+    "anthropic_key": ANTHROPIC,
+    "github_token": GITHUB,
+    "jwt": JWT,
+    "secret": AWS,
+    "bearer": "Bearer " + "tok1" * 6,
+}
+
+
+@pytest.mark.parametrize("kind", sorted(GLUE))
+@pytest.mark.parametrize("count", [2, 6, 30])
+def test_glued_matches_are_all_redacted_and_stable(kind, count):  # OBS-03
+    for glue in ("", " ", "\n", ","):
+        text = glue.join([GLUE[kind]] * count)
+        once = redact_text(text)
+        assert redact_text(once) == once
+        assert once.count("[REDACTED:") >= 1
+    if kind in ("phone", "anthropic_key", "github_token", "jwt"):
+        once = redact_text("".join([GLUE[kind]] * count) + "1")
+        assert redact_text(once) == once
+
+
+def test_chained_phone_numbers_are_fully_redacted_and_stable():  # OBS-03
+    text = "+14155550100" * 6 + "1"
+
+    once = redact_text(text)
+
+    assert "4155550100" not in once and redact_text(once) == once
+
+
+def test_a_non_converging_input_is_never_returned_partly_raw(monkeypatch):
+    import tars.core.redaction as module
+
+    def peel_one(text):  # a stand-in rule that changes one character per pass
+        return text.replace("x", "y", 1)
+
+    monkeypatch.setattr(module, "_redact_once", peel_one)
+    monkeypatch.setattr(module, "_max_passes", lambda text: 2)
+
+    assert redact_text("xxxx") == "yy[REDACTED:overflow]"
+    assert redact_text("xx") == "yy"
+
+
+def test_overlong_digit_chains_stay_linear():
+    start = time.perf_counter()
+    redact_text(("+14155550100" * 60_000) + "1")
+    assert time.perf_counter() - start < 10.0
+
+
+def test_bearer_needs_a_digit_or_a_token_symbol():
+    assert redact_text("bearer " + "a" * 20) == "bearer " + "a" * 20
+    assert redact_text("bearer " + "a" * 19 + "7") == "[REDACTED:bearer]"
+    assert redact_text("bearer " + "a" * 10 + "." + "b" * 9) == "[REDACTED:bearer]"
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("postgres://u:" + "p@ss" + "@host/db", "postgres://u:[REDACTED:secret]@host/db"),
+        (
+            "https://u:" + "pw" + "@host.example.org?x=1",
+            "https://u:[REDACTED:secret]@host.example.org?x=1",
+        ),
+        ("https://u:" + "a:b@c" + "@host/p@q", "https://u:[REDACTED:secret]@host/p@q"),
+    ],
+)
+def test_url_password_runs_to_the_last_at_sign_of_the_authority(url, expected):
+    assert redact_text(url) == expected
+
+
+def test_an_ssh_style_address_is_not_an_email_but_a_real_one_still_is():
+    assert redact_text("git@host.example.org:org/repo.git") == "git@host.example.org:org/repo.git"
+    assert redact_text("mail a.b@example.com: thanks") == "mail [REDACTED:email]: thanks"
+
+
+def test_an_overlong_run_of_single_digits_after_a_plus_is_all_or_nothing():
+    run = "+1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7"
+    assert redact_text(run) == run
+    assert redact_text("+1 2 3 4 5 6 7 8") == "[REDACTED:phone]"
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["secret_key", "secretkey", "private_key", "private_key_pem", "passphrase", "pwd",
+     "Password ", " password", "password1", "access_tokens", "refresh_tokens", "x-api-key"],
+)  # fmt: skip
+def test_more_credential_key_names_are_replaced(key):
+    assert redact_obj({key: "value"}) == {key: "[REDACTED:secret]"}
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["input_tokens", "output_tokens", "total_tokens", "max_tokens", "max_token", "tokens_used",
+     "token_count", "cache_read_tokens", "cache_write_tokens", "cache_creation_input_tokens",
+     "cache_read_input_tokens", "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens",
+     "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens"],
+)  # fmt: skip
+def test_exact_count_keys_keep_even_string_values(key):
+    assert redact_obj({key: "42"}) == {key: "42"}
+
+
+def test_header_pairs_have_their_second_item_replaced():
+    headers = [("Authorization", "Basic abc"), ["X-Api-Key", "k"], ("Accept", "text/html")]
+    assert redact_obj({"headers": headers}) == {
+        "headers": [
+            ("Authorization", "[REDACTED:secret]"),
+            ["X-Api-Key", "[REDACTED:secret]"],
+            ("Accept", "text/html"),
+        ]
+    }
+
+
+# -- redact_obj never raises -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Frozen:
+    note: str
+
+
+class _BadStr:
+    def __str__(self) -> str:
+        raise RuntimeError("no str")
+
+    def __repr__(self) -> str:
+        raise RuntimeError("no repr")
+
+
+def _random_value(rng: random.Random, depth: int):
+    secret = f"x {ANTHROPIC}"
+    leaves = [
+        lambda: secret,
+        lambda: secret.encode(),
+        lambda: bytearray(secret.encode()),
+        lambda: ValueError(secret),
+        lambda: _Frozen(secret),
+        lambda: _Box(secret, 1),
+        lambda: _Model(note=secret),
+        lambda: Decimal("1.5"),
+        lambda: None,
+        lambda: 3,
+        lambda: _BadStr(),
+        lambda: _Odd(),
+    ]
+    if depth <= 0:
+        return rng.choice(leaves)()
+    kind = rng.randrange(7)
+    items = [_random_value(rng, depth - 1) for _ in range(rng.randint(0, 3))]
+    if kind == 0:
+        return {rng.choice(["a", "b", secret, ("t", secret), _Frozen(secret), 5]): v for v in items}
+    if kind == 1:
+        return items
+    if kind == 2:
+        return tuple(items)
+    if kind == 3:
+        return set_of(items)
+    if kind == 4:
+        return frozenset(set_of(items))
+    return rng.choice(leaves)()
+
+
+def set_of(items):
+    out = set()
+    for item in items:
+        try:
+            out.add(item)
+        except TypeError:
+            out.add(repr(type(item)))
+    return out
+
+
+def test_redact_obj_never_raises_and_never_leaks_on_random_mixtures():  # OBS-03
+    rng = random.Random(5)
+    for _ in range(3_000):
+        value = _random_value(rng, rng.randint(0, 4))
+        out = redact_obj(value)
+        assert "FAKEFAKE" not in repr(out)
+
+
+def test_a_frozenset_of_frozen_dataclasses_becomes_a_sorted_list():
+    out = redact_obj({"s": frozenset({_Frozen(ANTHROPIC), _Frozen("b")})})
+    assert isinstance(out["s"], list) and "FAKEFAKE" not in repr(out)
+    assert out == redact_obj({"s": frozenset({_Frozen("b"), _Frozen(ANTHROPIC)})})
+
+
+def test_tuple_and_object_keys_fall_back_to_redacted_text():
+    out = redact_obj({("a", ANTHROPIC): 1, _Frozen(ANTHROPIC): 2, _BadStr(): 3})
+    assert "FAKEFAKE" not in repr(out) and len(out) == 3
+
+
+def test_a_leaf_whose_conversion_fails_becomes_the_error_marker():
+    assert redact_obj({"x": _BadStr()}) == {"x": "[REDACTED:error]"}

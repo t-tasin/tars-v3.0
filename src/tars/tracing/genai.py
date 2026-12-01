@@ -15,9 +15,22 @@ from uuid import UUID
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer
 
 from tars.core.errors import describe_error
-from tars.core.redaction import redact_json_text, redact_obj, redact_text
+from tars.core.redaction import (
+    redact_json_text,
+    redact_obj,
+    redact_text,
+    register_count_keys,
+)
 
 Operation = Literal["chat", "embeddings", "rerank"]
+
+INPUT_TOKENS = "gen_ai.usage.input_tokens"
+OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
+CACHE_READ_TOKENS = "gen_ai.usage.cache_read.input_tokens"
+CACHE_WRITE_TOKENS = "gen_ai.usage.cache_creation.input_tokens"
+
+# These are counts, not credentials: keep redaction from treating them as secret-named keys.
+register_count_keys(INPUT_TOKENS, OUTPUT_TOKENS, CACHE_READ_TOKENS, CACHE_WRITE_TOKENS)
 
 
 @contextmanager
@@ -73,12 +86,12 @@ def set_usage(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
 ) -> None:
-    span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
-    span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
+    span.set_attribute(INPUT_TOKENS, input_tokens)
+    span.set_attribute(OUTPUT_TOKENS, output_tokens)
     if cache_read_tokens:
-        span.set_attribute("gen_ai.usage.cache_read.input_tokens", cache_read_tokens)
+        span.set_attribute(CACHE_READ_TOKENS, cache_read_tokens)
     if cache_write_tokens:
-        span.set_attribute("gen_ai.usage.cache_creation.input_tokens", cache_write_tokens)
+        span.set_attribute(CACHE_WRITE_TOKENS, cache_write_tokens)
 
 
 def _dump(value: Any) -> str:

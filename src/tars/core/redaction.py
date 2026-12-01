@@ -21,30 +21,32 @@ than a pattern so that a long run of `eyJ` cannot cost quadratic time.
 
 What each kind catches, and what it does not:
   email          ASCII addresses whose last domain label is alphabetic. Not quoted local
-                 parts or internationalised domains; a local part over 64 characters glued
-                 to a longer junk prefix is cut at 64.
-  phone          `+` country code with 8-15 digits in total (spaces, hyphens, dots,
-                 parentheses), and North American shapes `(ddd) ddd-dddd`, `ddd-ddd-dddd`,
-                 `ddd.ddd.dddd`, `ddd ddd dddd`, with an optional leading `1`. National
-                 formats without a `+` outside North America are NOT caught. Three groups
-                 of digits shaped like `ddd ddd dddd` in other text are false positives.
+                 parts or internationalised domains; not SSH remotes (`git@host:org/repo`).
+  phone          `+` plus 8-15 digits with at most one separator between digit groups (a
+                 longer run of digits is left whole, untouched), and North American shapes
+                 `(ddd) ddd-dddd`, `ddd-ddd-dddd`, `ddd.ddd.dddd`, `ddd ddd dddd` with an
+                 optional leading `1`. National formats without a `+` outside North America
+                 are NOT caught. Three digit groups shaped `ddd ddd dddd` are false positives.
   ipv4           dotted quads with parts 0-255, unless a version cue (`v`, `version`,
                  `build`, `release`) precedes it or another `.digit` follows. A bare
                  four-part version number with no cue is still a false positive.
   card           13-19 digits, first digit 2-6, passing Luhn, as one run or in 3-6 groups
-                 joined consistently by one space, hyphen or dot, not adjacent to a word
-                 character or hyphen. About 1 in 10 random digit runs starting 2-6 pass Luhn
-                 by chance, so long numeric ids starting 2-6 can be false positives; ids
-                 starting 1, 7, 8, 9 (epoch times among them) are never touched.
-  bearer         the word followed by whitespace and a token of 16+ characters.
+                 joined consistently by one space or hyphen, or dots in four-digit groups;
+                 not adjacent to a word character or hyphen, and not touching a decimal
+                 point. About 1 in 10 random long numeric ids starting 2-6 pass Luhn by
+                 chance and are false positives; ids starting 1, 7, 8, 9 are never touched.
+                 Cards glued directly to other digits are not found.
+  bearer         the word, whitespace, and a 16+ character token containing a digit or one
+                 of `._~+/=-`; an ordinary word after "bearer" is left alone.
   jwt            `eyJ` header, two further dot-separated segments.
   anthropic_key  `sk-ant-` plus 8+ key characters, anywhere (no left boundary).
   github_token   `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` plus 20+ characters, `github_pat_` plus
                  20+, anywhere.
   secret         `sk-` plus 20+ key characters (at a word start), AWS access key ids,
-                 `Authorization: Basic <base64>`, and the password of `scheme://user:pw@host`.
+                 `Authorization: Basic <base64>`, and the password of `scheme://user:pw@host`
+                 (up to the last `@` of the authority).
 Not caught: names, street addresses, any secret with no recognisable shape and no key name
-(`redact_obj` does replace the value of a mapping key named like a credential), and, in raw
+(`redact_obj` replaces the value of a mapping key named like a credential), and, in raw
 text, digit-based data glued to the letter of an escape sequence (`\\n415-555-0100`); text
 that is JSON is parsed first, so that case is handled there.
 """
@@ -53,6 +55,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
@@ -61,7 +64,6 @@ from typing import Any
 from pydantic import BaseModel
 
 _MAX_DEPTH = 64
-_MAX_PASSES = 4
 _SECRET = "[REDACTED:secret]"
 
 Span = tuple[int, int, str]  # start, end, kind ("" for a protected identifier)
@@ -69,17 +71,21 @@ Span = tuple[int, int, str]  # start, end, kind ("" for a protected identifier)
 # -- credential rules ----------------------------------------------------------------------
 
 _TOKEN = r"[A-Za-z0-9._~+/=-]"
-_BEARER = re.compile(rf"bearer\s+{_TOKEN}{{16,}}", re.IGNORECASE)
+# The token must contain a digit or a symbol, so the word "bearer" in prose is left alone.
+_BEARER = re.compile(rf"bearer\s+(?=[A-Za-z]*[0-9._~+/=-]){_TOKEN}{{16,}}", re.IGNORECASE)
 _ANTHROPIC_KEY = re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}")
 _GITHUB_TOKEN = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")
 _GENERIC_SK = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}")
-_AWS_KEY = re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])")
+_AWS_KEY = re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}")
 _BASIC = re.compile(
     r"authorization[ \t]*[:=][ \t]*(basic[ \t]+[A-Za-z0-9+/_-]{8,}={0,2})", re.IGNORECASE
 )
+# The password runs to the last "@" before the end of the authority (/, ?, # or space).
 _URL_PASSWORD = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s/:@]{1,256}:([^\s/@]{1,256})@(?=[^\s/@])"
+    r"[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s/:@?#]{1,256}:([^\s/?#]{1,512})@(?=[^\s/?#])"
 )
+# `git@host:org/repo.git` is an SSH remote, not an address.
+_SSH_TAIL = re.compile(r":[\w.~-]+(?:/[\w.~-]*)+|:[\w.-]*\.git\b")
 _EMAIL = re.compile(
     r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,7}"
     r"\.[A-Za-z]{2,24}(?![A-Za-z0-9-])"
@@ -95,23 +101,26 @@ _IDENTIFIER = re.compile(
 
 # -- digit-based rules ---------------------------------------------------------------------
 
-_CARD_RUN = re.compile(r"(?<![\w-])[2-6]\d{12,18}(?![\w-])")
+# A run touching a decimal point (`0.539...`, `...5.5`) is a number, not a card.
+_CARD_RUN = re.compile(r"(?<![\w-])(?<!\d\.)[2-6]\d{12,18}(?![\w-])(?!\.\d)")
 _CARD_GROUPED = {
     sep: re.compile(rf"(?<![\w-])(?=([2-6]\d{{2,5}}(?:{re.escape(sep)}\d{{1,6}}){{2,5}}))")
-    for sep in (" ", "-", ".")
+    for sep in (" ", "-")
 }
+# Dot-separated cards only in the four-digit layout.
+_CARD_GROUPED["."] = re.compile(r"(?<![\w-])(?<!\d\.)(?=([2-6]\d{3}(?:\.\d{4}){2,4}))")
 _WORD_OR_HYPHEN = re.compile(r"[\w-]")
 
 _OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _IPV4 = re.compile(rf"(?<![\d.])(?:{_OCTET}\.){{3}}{_OCTET}(?!\.?\d)")
 _VERSION_CUE = re.compile(r"(?:\bv|\bversion|\bbuild|\brelease)[ :=_-]{0,2}$", re.IGNORECASE)
 
-_PHONE = re.compile(
-    r"(?<![\w+-])(?:"
-    r"\+\d(?:[ .()-]{0,2}\d){7,14}"
-    r"|(?:1[ .-]?)?(?:\(\d{3}\)[ ]?\d{3}-\d{4}|\d{3}-\d{3}-\d{4}|\d{3}\.\d{3}\.\d{4}"
-    r"|\d{3} \d{3} \d{4})"
-    r")(?![\w-])"
+# International: a plus and digits with at most one separator between digit groups (and
+# optional parentheses); the whole run is one match, accepted only with 8-15 digits.
+_PHONE_INTL = re.compile(r"\+\d(?:\)?[ .-]?\(?\d)*\)?(?![\w-])")
+_PHONE_NA = re.compile(
+    r"(?<![\w+-])(?:1[ .-]?)?(?:\(\d{3}\)[ ]?\d{3}-\d{4}|\d{3}-\d{3}-\d{4}"
+    r"|\d{3}\.\d{3}\.\d{4}|\d{3} \d{3} \d{4})(?![\w-])"
 )
 
 
@@ -158,6 +167,12 @@ def _jwt(text: str) -> Iterator[Span]:
         pos = max(header_end, start + 3)
 
 
+def _url_password(text: str) -> Iterator[Span]:
+    if "://" in text:
+        for m in _URL_PASSWORD.finditer(text):
+            yield m.start(1), m.end(1), "secret"
+
+
 def _pattern(
     pattern: re.Pattern[str], kind: str, group: int = 0
 ) -> Callable[[str], Iterator[Span]]:
@@ -171,7 +186,8 @@ def _pattern(
 def _email(text: str) -> Iterator[Span]:
     if "@" in text:
         for m in _EMAIL.finditer(text):
-            yield m.start(), m.end(), "email"
+            if _SSH_TAIL.match(text, m.end()) is None:
+                yield m.start(), m.end(), "email"
 
 
 def _identifiers(text: str) -> Iterator[Span]:
@@ -210,7 +226,12 @@ def _ipv4(text: str) -> Iterator[Span]:
 
 
 def _phone(text: str) -> Iterator[Span]:
-    for m in _PHONE.finditer(text):
+    if "+" in text:
+        for m in _PHONE_INTL.finditer(text):
+            digits = sum(c.isdigit() for c in m.group(0))
+            if 8 <= digits <= 15:
+                yield m.start(), m.end(), "phone"
+    for m in _PHONE_NA.finditer(text):
         yield m.start(), m.end(), "phone"
 
 
@@ -223,7 +244,7 @@ _RULES: tuple[Callable[[str], Iterator[Span]], ...] = (
     _pattern(_GENERIC_SK, "secret"),
     _pattern(_AWS_KEY, "secret"),
     _pattern(_BASIC, "secret", group=1),
-    _pattern(_URL_PASSWORD, "secret", group=1),
+    _url_password,
     _email,
     _identifiers,
     _card,
@@ -232,19 +253,30 @@ _RULES: tuple[Callable[[str], Iterator[Span]], ...] = (
 )
 
 
+def _max_passes(text: str) -> int:
+    """Passes allowed for a text: each pass must redact at least one match (at least eight
+    characters), so a text needs fewer than len/8 passes; capped to bound the time."""
+    return min(4 + len(text) // 8, 64)
+
+
 def redact_text(text: str) -> str:
     """The text with credentials and personal data replaced by `[REDACTED:<kind>]`.
 
     Redaction can change what surrounds a later match (a version cue swallowed into a
     redacted key, say), so passes repeat until the text stops changing; the result is
-    therefore a fixed point, which is what makes redacting twice equal redacting once.
+    therefore a fixed point, which is what makes redacting twice equal redacting once. If
+    the pass limit is reached without converging, everything from the first position that
+    would still change is replaced by `[REDACTED:overflow]`: the result is never partly raw.
     """
-    for _ in range(_MAX_PASSES):
+    for _ in range(_max_passes(text)):
         redacted = _redact_once(text)
         if redacted == text:
-            break
+            return text
         text = redacted
-    return text
+    redacted = _redact_once(text)
+    if redacted == text:
+        return text
+    return text[: len(os.path.commonprefix([text, redacted]))] + "[REDACTED:overflow]"
 
 
 def _redact_once(text: str) -> str:
@@ -270,50 +302,144 @@ def _redact_once(text: str) -> str:
     return "".join(parts)
 
 
+class _Number:
+    """A JSON number kept as its original text, so it is written back verbatim."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Number) and other.text == self.text
+
+    def __hash__(self) -> int:
+        return hash(self.text)
+
+
+class _Unsafe(Exception):
+    """The document cannot be rewritten without changing its meaning."""
+
+
+def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _Unsafe
+        result[key] = value
+    return result
+
+
+def _refuse_constant(_name: str) -> Any:
+    raise _Unsafe
+
+
+def _serialise(obj: Any) -> str:
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=False)
+    if isinstance(obj, _Number):
+        return obj.text
+    if obj is True:
+        return "true"
+    if obj is False:
+        return "false"
+    if obj is None:
+        return "null"
+    if isinstance(obj, dict):
+        return "{" + ", ".join(f"{_serialise(k)}: {_serialise(v)}" for k, v in obj.items()) + "}"
+    if isinstance(obj, list):
+        return "[" + ", ".join(_serialise(item) for item in obj) + "]"
+    return json.dumps(obj)
+
+
 def redact_json_text(text: str) -> str:
     """Like `redact_text`, but text that is a JSON object or array stays valid JSON.
 
-    Such text is parsed, redacted structurally and serialised again (unchanged text is
-    returned as it was). Anything else, or text that does not parse, gets `redact_text`.
+    Such text is parsed, redacted structurally and written again; numbers keep their
+    original text, key order is kept, and unchanged text is returned as it was. If the
+    document has duplicate keys, `NaN`/`Infinity`, or does not parse, `redact_text` is
+    applied to the raw string instead.
     """
-    stripped = text.lstrip()
-    if stripped[:1] in ("{", "["):
+    if text.lstrip()[:1] in ("{", "["):
         try:
-            parsed = json.loads(text)
-        except (ValueError, RecursionError):
+            parsed = json.loads(
+                text,
+                parse_float=_Number,
+                parse_int=_Number,
+                parse_constant=_refuse_constant,
+                object_pairs_hook=_object_without_duplicates,
+            )
+        except (ValueError, RecursionError, _Unsafe):
             return redact_text(text)
         if isinstance(parsed, dict | list):
             redacted = _redact(parsed, 0)
-            if redacted == parsed:
-                return text
-            return json.dumps(redacted, ensure_ascii=False)
+            return text if redacted == parsed else _serialise(redacted)
     return redact_text(text)
 
 
 # -- structured values ---------------------------------------------------------------------
 
+
+def _normal(key: object) -> str:
+    """Lower case, without separators or whitespace and without trailing digits."""
+    return re.sub(r"[\s._-]", "", str(key).lower()).rstrip("0123456789")
+
+
 _SECRET_KEY_SUFFIXES = (
     "authorization",
     "password",
     "passwd",
+    "passphrase",
+    "pwd",
     "secret",
+    "secretkey",
     "token",
+    "tokens",
     "apikey",
     "accesskey",
-    "privatekey",
     "cookie",
     "setcookie",
     "credential",
     "credentials",
 )
-_COUNT_KEY_SUFFIXES = ("tokens", "tokencount", "tokensused", "maxtokens")
+# Keys that name a count of tokens, not a token. An exact list: `access_tokens` is a secret.
+_COUNT_KEYS = set(
+    _normal(name)
+    for name in (
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "max_tokens",
+        "max_token",
+        "tokens_used",
+        "token_count",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    )
+)
 
 
-def _is_secret_key(key: object) -> bool:
-    name = re.sub(r"[-_]", "", str(key).lower())
-    if name.endswith(_COUNT_KEY_SUFFIXES):
+def register_count_keys(*names: str) -> None:
+    """Declare more exact key names as token counts (not secrets); the tracing module
+    registers the usage attribute names it writes."""
+    _COUNT_KEYS.update(_normal(name) for name in names)
+
+
+def _is_secret_key(key: object, value: object) -> bool:
+    try:
+        name = _normal(key)
+    except Exception:
         return False
-    return name.endswith(_SECRET_KEY_SUFFIXES)
+    if name in _COUNT_KEYS:
+        return False
+    if "privatekey" in name:
+        return True
+    if not name.endswith(_SECRET_KEY_SUFFIXES):
+        return False
+    # A bare number under a plural (`tokens: 5`) is a count.
+    return not (name.endswith("tokens") and isinstance(value, bool | int | float | Decimal))
 
 
 def redact_obj(obj: Any) -> Any:
@@ -331,9 +457,15 @@ def redact_obj(obj: Any) -> Any:
 
 
 def _key(key: object, seen: set[object]) -> object:
-    new = redact_text(key) if isinstance(key, str) else _redact(key, _MAX_DEPTH - 1)
-    if isinstance(new, dict | list | set):
-        new = str(new)
+    try:
+        if isinstance(key, str):
+            new: Any = redact_text(key)
+        elif key is None or isinstance(key, bool | int | float | Decimal):
+            new = key
+        else:
+            new = redact_text(str(key))
+    except Exception:
+        new = "[REDACTED:error]"
     unique, n = new, 1
     while unique in seen:
         n += 1
@@ -343,9 +475,21 @@ def _key(key: object, seen: set[object]) -> object:
 
 
 def _redact(obj: Any, depth: int) -> Any:
+    """Never raises: a value that cannot be redacted becomes `[REDACTED:error]`."""
+    try:
+        return _redact_value(obj, depth)
+    except Exception:
+        return "[REDACTED:error]"
+
+
+def _is_secret_pair(obj: list | tuple) -> bool:
+    return len(obj) == 2 and isinstance(obj[0], str) and _is_secret_key(obj[0], obj[1])
+
+
+def _redact_value(obj: Any, depth: int) -> Any:
     if isinstance(obj, str):
         return redact_json_text(obj)
-    if obj is None or isinstance(obj, bool | int | float | Decimal):
+    if obj is None or isinstance(obj, bool | int | float | Decimal | _Number):
         return obj
     if isinstance(obj, bytes | bytearray):
         return redact_json_text(bytes(obj).decode("utf-8", errors="replace"))
@@ -354,21 +498,26 @@ def _redact(obj: Any, depth: int) -> Any:
     if isinstance(obj, Mapping):
         seen: set[object] = set()
         return {
-            _key(k, seen): _SECRET if _is_secret_key(k) else _redact(v, depth + 1)
+            _key(k, seen): _SECRET if _is_secret_key(k, v) else _redact(v, depth + 1)
             for k, v in obj.items()
         }
-    if isinstance(obj, list):
-        return [_redact(item, depth + 1) for item in obj]
-    if isinstance(obj, tuple):
-        return tuple(_redact(item, depth + 1) for item in obj)
+    if isinstance(obj, list | tuple):
+        if _is_secret_pair(obj):
+            return type(obj)((redact_text(obj[0]), _SECRET))
+        items = [_redact(item, depth + 1) for item in obj]
+        return items if isinstance(obj, list) else tuple(items)
     if isinstance(obj, set | frozenset):
-        return type(obj)(_redact(item, depth + 1) for item in obj)
+        items = [_redact(item, depth + 1) for item in obj]
+        try:
+            return type(obj)(items)
+        except TypeError:  # a redacted item (a dict, say) cannot be a set member
+            try:
+                return sorted(items, key=repr)
+            except Exception:
+                return items
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         fields = {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
         return _redact(fields, depth + 1)
     if isinstance(obj, BaseModel):
         return _redact(obj.model_dump(), depth + 1)
-    try:
-        return redact_text(str(obj))
-    except Exception:  # an object whose own __str__ fails
-        return "[REDACTED:unprintable]"
+    return redact_text(str(obj))
