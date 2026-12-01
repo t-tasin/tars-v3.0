@@ -575,7 +575,8 @@ def _redact(obj: Any, depth: int, card: bool = False) -> Any:
 
 # Field names whose bare numbers are checked against the card rule. A key matches when its
 # words (split at `_`, `-`, `.`, spaces and lower-to-upper changes), taken from the end, join
-# to one of these; so `payment.card` and `cardNumber` match, while `panel`, `company`,
+# to one of these (the last word may carry a plural `s` or trailing digits: `cards`,
+# `card1`, `card_number_2`); so `payment.card` and `cardNumber` match, while `panel`, `company`,
 # `card_type` and `discard_count` do not. Plurals (`cards`) are deliberately not listed.
 CARD_KEY_NAMES = frozenset(
     {
@@ -591,6 +592,11 @@ CARD_KEY_NAMES = frozenset(
         "paymentcard",
         "accountnumber",
         "acctnumber",
+        "cards",
+        "cardnumbers",
+        "ccn",
+        "cc",
+        "primaryaccountnumber",
     }
 )
 _KEY_WORD_BREAK = re.compile(r"[\s._-]+|(?<=[a-z0-9])(?=[A-Z])")
@@ -599,9 +605,19 @@ _KEY_WORD_BREAK = re.compile(r"[\s._-]+|(?<=[a-z0-9])(?=[A-Z])")
 def _is_card_key(key: object) -> bool:
     try:
         words = [w.lower() for w in _KEY_WORD_BREAK.split(str(key)) if w]
+        while words and words[-1].isdigit():
+            words.pop()  # `card_number_2`
+        if not words:
+            return False
+        last = words[-1].rstrip("0123456789")  # `card1`
+        endings = {last, last.removesuffix("s")}
+        return any(
+            "".join(words[i:-1]) + ending in CARD_KEY_NAMES
+            for i in range(len(words))
+            for ending in endings
+        )
     except Exception:
         return False
-    return any("".join(words[i:]) in CARD_KEY_NAMES for i in range(len(words)))
 
 
 def _mapping_value(key: object, value: Any, depth: int) -> Any:
@@ -621,6 +637,8 @@ def _is_header_list(obj: list | tuple) -> bool:
 def _redact_header(pair: list | tuple, depth: int) -> Any:
     if _is_secret_key(pair[0], pair[1]):
         return type(pair)((redact_text(pair[0]), _SECRET))
+    if _is_card_key(pair[0]):
+        return type(pair)((_redact(pair[0], depth + 1), _redact(pair[1], depth + 1, True)))
     return _redact(pair, depth)
 
 
@@ -645,7 +663,7 @@ def _redact_value(obj: Any, depth: int, card: bool) -> Any:
             items = [_redact(item, depth + 1, card) for item in obj]
         return items if isinstance(obj, list) else tuple(items)
     if isinstance(obj, set | frozenset):
-        items = [_redact(item, depth + 1) for item in obj]
+        items = [_redact(item, depth + 1, card) for item in obj]
         try:
             return type(obj)(items)
         except TypeError:  # a redacted item (a dict, say) cannot be a set member

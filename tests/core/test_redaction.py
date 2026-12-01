@@ -775,6 +775,14 @@ CARD_KEYS = (
     "creditCard",
     "account_number",
     "acctNumber",
+    "cards",
+    "card_numbers",
+    "ccn",
+    "cc",
+    "card1",
+    "card_number_2",
+    "primary_account_number",
+    "Cards",
 )
 OTHER_KEYS = (
     "id",
@@ -786,7 +794,11 @@ OTHER_KEYS = (
     "card_type",
     "cardholder_name",
     "discard_count",
-    "cards",
+    "account",
+    "access",
+    "success",
+    "process",
+    "cards_type",
 )
 
 
@@ -911,3 +923,39 @@ def test_ids_and_timestamps_are_never_altered_outside_card_keys(kind):  # OBS-03
         ):
             altered += 1
     assert altered == 0
+
+
+def test_the_card_flag_reaches_sets_tuples_and_lists_under_a_card_key():  # OBS-03
+    digits = _card_digits()
+    number = int(digits)
+    assert redact_obj({"card": {number}}) == {"card": {CARD_MARK}}
+    assert redact_obj({"card": frozenset({number})}) == {"card": frozenset({CARD_MARK})}
+    assert redact_obj({"card": (number,)}) == {"card": (CARD_MARK,)}
+    assert redact_obj({"card": [number, [number]]}) == {"card": [CARD_MARK, [CARD_MARK]]}
+    assert redact_obj({"other": {number}}) == {"other": {number}}
+
+
+def test_a_header_pair_led_by_a_card_key_has_its_second_item_checked():  # OBS-03
+    digits = _card_digits()
+    number = int(digits)
+    assert redact_obj([("card_number", number), ("order_id", number)]) == [
+        ("card_number", CARD_MARK),
+        ("order_id", number),
+    ]
+    assert redact_obj([["pan", number], ["id", number]]) == [["pan", CARD_MARK], ["id", number]]
+    text = f'[["card_number", {digits}], ["order_id", {digits}]]'
+    assert json.loads(redact_json_text(text)) == [
+        ["card_number", CARD_MARK],
+        ["order_id", int(digits)],
+    ]
+    nested = f'{{"headers": [["cc", {digits}.0], ["x", {digits}]]}}'
+    assert json.loads(redact_json_text(nested)) == {
+        "headers": [["cc", CARD_MARK], ["x", int(digits)]]
+    }
+
+
+def test_cc_numbers_are_checked_and_cc_text_follows_the_text_rules():  # OBS-03
+    number = int(_card_digits())
+    note = "someone at " + "jane" + "@" + "example.org as text"
+    assert redact_obj({"cc": number}) == {"cc": CARD_MARK}
+    assert redact_obj({"cc": note}) == {"cc": "someone at [REDACTED:email] as text"}
