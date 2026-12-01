@@ -26,6 +26,7 @@ __all__ = [
     "GatewayConfigError",
     "GatewayError",
     "GatewayInternalError",
+    "Forbidden",
     "GatewayUnavailable",
     "HardStopReached",
     "InvalidRequest",
@@ -218,6 +219,13 @@ class GatewayInternalError(GatewayError):
         super().__init__("internal_error")
 
 
+class Forbidden(GatewayError):
+    """The authenticated service may not do this. Says nothing about other services."""
+
+    def __init__(self) -> None:
+        super().__init__("forbidden")
+
+
 class Unauthenticated(GatewayError):
     """No valid service token was presented."""
 
@@ -254,6 +262,7 @@ HTTP_STATUS: dict[str, int] = {
     "ledger_unavailable": 503,
     "provider_error": 502,
     "unauthenticated": 401,
+    "forbidden": 403,
     "internal_error": 500,
 }
 
@@ -338,6 +347,8 @@ def _rebuild(code: str, d: dict[str, Any]) -> Exception:
             return ServerToolsNotAllowed()
         case "invalid_request":
             return InvalidRequest(str(d["reason"]))
+        case "forbidden":
+            return Forbidden()
         case "unauthenticated":
             return Unauthenticated()
         case "ledger_busy":

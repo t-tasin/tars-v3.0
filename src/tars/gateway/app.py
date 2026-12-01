@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 from tars.core.errors import describe_error
 from tars.core.logging import get_logger
 from tars.gateway import errors as gerr
+from tars.gateway.policy import ServicePolicy, check_tokens_have_policies
 from tars.gateway.schemas import EmbedRequest, GatewayRequest, PromptRequest, PromptResponse
 from tars.gateway.service import Gateway
 
@@ -66,28 +67,42 @@ async def _read[M: BaseModel](request: Request, model: type[M]) -> M:
         raise gerr.InvalidRequest("body") from None
 
 
-def create_app(gateway: Gateway, service_tokens: Mapping[str, str]) -> FastAPI:
-    """`service_tokens` maps a service name to the SHA-256 (hex) of its bearer token."""
-    digests = list(service_tokens.values())
-    if not all(isinstance(d, str) and _DIGEST.fullmatch(d) for d in digests):
+def create_app(
+    gateway: Gateway,
+    service_tokens: Mapping[str, str],
+    policies: Mapping[str, ServicePolicy],
+) -> FastAPI:
+    """`service_tokens` maps a service name to the SHA-256 (hex) of its bearer token, and
+    `policies` says what each service may do; a token whose service has no policy is refused
+    here, at construction."""
+    if not all(isinstance(d, str) and _DIGEST.fullmatch(d) for d in service_tokens.values()):
         raise gerr.GatewayConfigError("service tokens must be stored as lowercase SHA-256 hex")
+    try:
+        check_tokens_have_policies(service_tokens, policies)
+    except Exception as exc:
+        raise gerr.GatewayConfigError(str(exc)) from None
     app = FastAPI(title="tars gateway", docs_url=None, redoc_url=None, openapi_url=None)
 
-    def authenticate(request: Request) -> None:
+    def authenticate(request: Request) -> ServicePolicy:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token:
             raise gerr.Unauthenticated
         presented = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        matches = [hmac.compare_digest(presented, d) for d in digests]  # no early exit
-        if not any(matches):
+        # compare against every token, with no early exit
+        matches = [
+            name
+            for name, digest in service_tokens.items()
+            if hmac.compare_digest(presented, digest)
+        ]
+        if len(matches) != 1:
             raise gerr.Unauthenticated
+        return policies[matches[0]]
 
     async def serve(
-        request: Request, handler: Callable[[], Awaitable[dict[str, Any]]]
+        request: Request, handler: Callable[[ServicePolicy], Awaitable[dict[str, Any]]]
     ) -> JSONResponse:
         try:
-            authenticate(request)
-            return JSONResponse(await handler())
+            return JSONResponse(await handler(authenticate(request)))
         except Exception as exc:
             return _error_response(exc)
 
@@ -97,24 +112,34 @@ def create_app(gateway: Gateway, service_tokens: Mapping[str, str]) -> FastAPI:
 
     @app.post("/v1/calls")
     async def calls(request: Request) -> JSONResponse:
-        async def run() -> dict[str, Any]:
+        async def run(policy: ServicePolicy) -> dict[str, Any]:
             req = await _read(request, GatewayRequest)
-            return (await gateway.call(req)).model_dump(mode="json")
+            if (
+                not policy.permits_purpose(req.purpose)
+                or req.alias not in policy.aliases
+                or (req.allow_upper_tier and not policy.allow_upper_tier)
+            ):
+                raise gerr.Forbidden
+            return (await gateway.call(req, service=policy.name)).model_dump(mode="json")
 
         return await serve(request, run)
 
     @app.post("/v1/embeddings")
     async def embeddings(request: Request) -> JSONResponse:
-        async def run() -> dict[str, Any]:
+        async def run(policy: ServicePolicy) -> dict[str, Any]:
             req = await _read(request, EmbedRequest)
-            return (await gateway.embed(req)).model_dump(mode="json")
+            if not policy.permits_purpose(req.purpose) or req.alias not in policy.aliases:
+                raise gerr.Forbidden
+            return (await gateway.embed(req, service=policy.name)).model_dump(mode="json")
 
         return await serve(request, run)
 
     @app.post("/v1/prompts")
     async def prompts(request: Request) -> JSONResponse:
-        async def run() -> dict[str, Any]:
+        async def run(policy: ServicePolicy) -> dict[str, Any]:
             req = await _read(request, PromptRequest)
+            if not policy.may_register_prompts or not policy.permits_purpose(req.purpose):
+                raise gerr.Forbidden
             digest = await gateway.register_prompt(req.purpose, req.text)
             return PromptResponse(hash=digest).model_dump(mode="json")
 

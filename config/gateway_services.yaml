@@ -1,0 +1,34 @@
+# What each service may ask the gateway to do. Tokens are not kept here: their digests are
+# supplied by configuration when the gateway starts.
+version: "2026-12-01.1"
+services:
+  core:
+    purpose_prefixes: ["core."]
+    aliases: all
+    allow_upper_tier: false
+    may_register_prompts: true
+  autopilot:
+    purpose_prefixes: ["autopilot."]
+    aliases: all
+    allow_upper_tier: false
+    may_register_prompts: true
+  sandbox:
+    purpose_prefixes: ["sandbox.passthrough"]
+    aliases: [fix-cheap, fix-strong]
+    allow_upper_tier: false
+    may_register_prompts: false
+  trader:
+    purpose_prefixes: ["trader."]
+    aliases: all
+    allow_upper_tier: false
+    may_register_prompts: true
+  evals:
+    purpose_prefixes: ["eval."]
+    aliases: all
+    allow_upper_tier: false
+    may_register_prompts: false
+  experiments:
+    purpose_prefixes: ["experiment."]
+    aliases: all
+    allow_upper_tier: false
+    may_register_prompts: false

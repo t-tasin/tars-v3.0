@@ -10,6 +10,7 @@ import pytest
 from tars.gateway import errors as gerr
 from tars.gateway.app import MAX_BODY_BYTES, create_app
 from tars.gateway.client import GatewayClient
+from tars.gateway.policy import ServicePolicy
 from tars.gateway.schemas import EmbedRequest
 from tests.gateway.helpers import TRIAGE_SCHEMA, req, result
 
@@ -27,18 +28,27 @@ class Raising:
     def __init__(self, error: BaseException) -> None:
         self.error = error
 
-    async def call(self, req):
+    async def call(self, req, **kw):
         raise self.error
 
-    async def embed(self, req):
+    async def embed(self, req, **kw):
         raise self.error
 
     async def register_prompt(self, purpose, text):
         raise self.error
 
 
+POLICY = ServicePolicy(
+    "svc",
+    ("core.", "autopilot."),
+    frozenset({"fix-cheap", "fix-strong", "triage-local", "embed"}),
+    allow_upper_tier=False,
+    may_register_prompts=True,
+)
+
+
 def http_for(gateway) -> httpx.AsyncClient:
-    app = create_app(gateway, {"svc": digest(TOKEN)})
+    app = create_app(gateway, {"svc": digest(TOKEN)}, {"svc": POLICY})
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test")
 
 
@@ -228,7 +238,7 @@ async def test_a_body_over_the_limit_is_refused_unread(raw):
 async def test_tokens_are_kept_only_as_digests(gw):
     for bad in (TOKEN, digest(TOKEN).upper(), digest(TOKEN)[:-1]):
         with pytest.raises(gerr.GatewayConfigError):
-            create_app(gw, {"svc": bad})
+            create_app(gw, {"svc": bad}, {"svc": POLICY})
 
 
 async def test_the_client_reports_an_unreachable_gateway_as_a_retryable_typed_error():

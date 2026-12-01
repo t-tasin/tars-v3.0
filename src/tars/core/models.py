@@ -150,6 +150,7 @@ class LlmCallRow(Base):
     reservation_id: Mapped[UUID | None]
     escalated_from: Mapped[str | None] = mapped_column(Text)
     budget_line: Mapped[str | None] = mapped_column(Text)
+    service: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _created()
 
 

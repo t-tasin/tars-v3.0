@@ -56,6 +56,7 @@ from tars.gateway.config import (
     round_up_micro,
 )
 from tars.gateway.config import AliasUnknown as ConfigAliasUnknown
+from tars.gateway.policy import SERVICE_NAME
 from tars.gateway.providers.base import (
     Provider,
     ProviderRequest,
@@ -120,6 +121,7 @@ class _Ctx:
     prompt_hash: str | None = None
     escalated_from: UUID | None = None
     allow_upper_tier: bool = False
+    service: str | None = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +245,11 @@ class Gateway:
 
     # ------------------------------------------------------------------ checks
 
+    @staticmethod
+    def _check_service(service: str | None) -> None:
+        if service is not None and not SERVICE_NAME.fullmatch(service):
+            raise gerr.InvalidRequest("service")
+
     def _line_for(self, purpose: str) -> str:
         try:
             return self._ledger.budget.line_for_purpose(purpose)
@@ -278,11 +285,12 @@ class Gateway:
 
     # ------------------------------------------------------------------ call
 
-    async def call(self, req: GatewayRequest) -> GatewayResponse:
+    async def call(self, req: GatewayRequest, *, service: str | None = None) -> GatewayResponse:
         with (
             ensure_trace_id(),
             self._tracer.start_as_current_span("gateway call") as span,
         ):
+            self._check_service(service)
             target = self._resolve(req.alias)
             line = self._line_for(req.purpose)
             span.set_attribute("tars.purpose", req.purpose)  # only a validated purpose
@@ -306,6 +314,7 @@ class Gateway:
                 req.system_prompt_hash,
                 req.escalated_from,
                 req.allow_upper_tier,
+                service,
             )
 
             spent = Decimal(0)
@@ -641,6 +650,7 @@ class Gateway:
             reservation_id=reservation.id if reservation else None,
             escalated_from=str(c.escalated_from) if c.escalated_from else None,
             budget_line=c.line,
+            service=c.service,
         )
         for attempt in range(_RECORD_ATTEMPTS):
             try:
@@ -677,6 +687,7 @@ class Gateway:
             "tokens_out": usage.output_tokens if usage else 0,
             "usd": str(round_up_micro(usd)),
             "price_tier": tier,
+            "service": c.service,
         }
         if reservation is not None:
             payload["reservation_id"] = str(reservation.id)
@@ -695,11 +706,12 @@ class Gateway:
 
     # ------------------------------------------------------------------ embeddings
 
-    async def embed(self, req: EmbedRequest) -> EmbedResponse:
+    async def embed(self, req: EmbedRequest, *, service: str | None = None) -> EmbedResponse:
         with (
             ensure_trace_id(),
             self._tracer.start_as_current_span("gateway embed") as span,
         ):
+            self._check_service(service)
             target = self._resolve(req.alias)
             line = self._line_for(req.purpose)
             span.set_attribute("tars.purpose", req.purpose)
@@ -707,7 +719,14 @@ class Gateway:
                 raise gerr.InvalidRequest("paid_embeddings_not_supported")
             provider = self._providers[provider_key(target)]
             ctx = _Ctx(
-                target, provider, line, current_trace_id(), req.purpose, req.run_id, req.alias
+                target,
+                provider,
+                line,
+                current_trace_id(),
+                req.purpose,
+                req.run_id,
+                req.alias,
+                service=service,
             )
             try:
                 with start_model_span(

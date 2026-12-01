@@ -43,6 +43,7 @@ class LlmCallRecord:
     reservation_id: UUID | None = None
     escalated_from: str | None = None
     budget_line: str | None = None
+    service: str | None = None
     created_at: datetime | None = None
 
 

@@ -351,7 +351,7 @@ async def test_recorded_call_is_announced_with_identifiers_and_amounts_only(gw, 
     assert e.payload["call_id"] == str(r.call_id) and D(e.payload["usd"]) == D("0.0002")
     assert set(e.payload) == {
         "call_id", "purpose", "alias", "provider", "model", "status", "tokens_in", "tokens_out",
-        "usd", "price_tier", "reservation_id",
+        "usd", "price_tier", "reservation_id", "service",
     }  # fmt: skip
     assert "PRIVATE" not in repr(e.payload)
 
