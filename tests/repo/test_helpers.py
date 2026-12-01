@@ -1,7 +1,15 @@
 import subprocess
 from pathlib import Path
 
-from tests.repo import SRC, files_containing, grep_tracked, imports_any, module_of
+from tests.repo import (
+    SRC,
+    files_containing,
+    grep_tracked,
+    imports_any,
+    in_package,
+    module_of,
+    provider_sdk_offenders,
+)
 
 # Built at runtime so the repository-wide email guard does not see a literal address.
 BAD = "bob" + "@" + "corp.test"
@@ -82,3 +90,29 @@ def test_grep_tracked_ignores_untracked_file(tmp_path):
     root = _git_repo(tmp_path)
     (root / "u.txt").write_text(BAD)
     assert grep_tracked(EMAIL, root=root) == []
+
+
+def test_in_package_exact_package():
+    assert in_package("tars.gateway.providers", "tars.gateway.providers")
+
+
+def test_in_package_submodule():
+    assert in_package("tars.gateway.providers.base", "tars.gateway.providers")
+
+
+def test_in_package_rejects_sibling_with_shared_prefix():
+    assert not in_package("tars.gateway.providers_extra", "tars.gateway.providers")
+
+
+def test_in_package_rejects_parent_package():
+    assert not in_package("tars.gateway", "tars.gateway.providers")
+
+
+def test_guard_flags_sdk_import_in_sibling_named_module(tmp_path):
+    sibling = tmp_path / "tars" / "gateway" / "providers_extra.py"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_text("import anthropic\n")
+    inside = tmp_path / "tars" / "gateway" / "providers" / "ok.py"
+    inside.parent.mkdir(parents=True)
+    inside.write_text("import anthropic\n")
+    assert provider_sdk_offenders(tmp_path) == [sibling]

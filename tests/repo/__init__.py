@@ -24,12 +24,27 @@ def python_files(root: Path) -> list[Path]:
     return sorted(root.rglob("*.py"))
 
 
-def module_of(path: Path) -> str:
-    """Dotted module name of a file under src/."""
-    parts = path.relative_to(SRC).with_suffix("").parts
+def module_of(path: Path, root: Path = SRC) -> str:
+    """Dotted module name of a file under src/ (or under another source root)."""
+    parts = path.relative_to(root).with_suffix("").parts
     if parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts)
+
+
+def in_package(module: str, package: str) -> bool:
+    """True if module is the package itself or one of its submodules."""
+    return module == package or module.startswith(package + ".")
+
+
+def provider_sdk_offenders(root: Path = SRC) -> list[Path]:
+    """Files under root importing a provider SDK outside the gateway provider package."""
+    return [
+        p
+        for p in python_files(root)
+        if imports_any(p, PROVIDER_SDK_MODULES)
+        and not in_package(module_of(p, root), GATEWAY_PROVIDER_PACKAGE)
+    ]
 
 
 def imports_any(path: Path, modules: Iterable[str]) -> bool:
