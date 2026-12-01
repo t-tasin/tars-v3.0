@@ -22,6 +22,7 @@ dependencies = [
 
 [project.scripts]
 tars-admin = "tars.ops.admin:cli"
+tars-creditmon = "tars.creditmon.main:cli"
 
 [dependency-groups]
 dev = [
