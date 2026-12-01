@@ -72,3 +72,33 @@ def test_a_shim_without_a_real_tool_fails_clearly(shim_env):
     r = _run(env, "yarn", "install")
     assert r.returncode == 127
     assert "not installed" in r.stderr
+
+
+def test_invoked_as_dot_slash_from_inside_its_own_directory_it_does_not_loop(shim_env):
+    shims = Path(shim_env["PATH"].split(":")[0])
+    r = subprocess.run(
+        ["./prisma", "generate"],
+        cwd=shims,
+        capture_output=True,
+        text=True,
+        env={**os.environ, **shim_env},
+        timeout=20,
+    )
+    assert r.returncode == 0
+    assert r.stdout.strip() == "real prisma generate"
+
+
+def test_a_shim_reached_through_a_link_or_relative_path_entry_does_not_loop(shim_env, tmp_path):
+    shims = Path(shim_env["PATH"].split(":")[0])
+    (tmp_path / "alias1").symlink_to(shims)
+    (tmp_path / "alias2").symlink_to(shims)
+    env = {"PATH": f"{tmp_path / 'alias1'}:{tmp_path / 'alias2'}:.:{shim_env['PATH']}"}
+    r = subprocess.run(
+        ["prisma", "generate"],
+        cwd=shims,
+        capture_output=True,
+        text=True,
+        env={**os.environ, **env},
+        timeout=20,
+    )
+    assert r.returncode == 0 and r.stdout.strip() == "real prisma generate"

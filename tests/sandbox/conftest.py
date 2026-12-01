@@ -19,7 +19,10 @@ echo "$@" >> "$state/calls.log"
 case "$sub" in
   run)
     for a in "$@"; do
-      case "$a" in *:/work:rw) work="${a%:/work:rw}" ;; esac
+      case "$a" in
+        -d) exit 0 ;;
+        type=bind,src=*,dst=/work) work="${a#type=bind,src=}"; work="${work%,dst=/work}" ;;
+      esac
     done
     if [ -f "$state/fake_edit" ]; then cat "$state/fake_edit" >> "$work/README.txt"; fi
     # what hostile code in the container could do to the work directory
@@ -46,7 +49,13 @@ class FakeDocker:
         script = directory / "docker"
         script.write_text(FAKE_DOCKER)
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
-        self.settings = SandboxSettings(image="tars-sandbox:fake", docker_bin=str(script))
+        self.settings = SandboxSettings(
+            image="tars-sandbox:fake", docker_bin=str(script), allow_unpinned_image=True
+        )
+
+    def attempt_call(self) -> list[str]:
+        """The `docker run` of the attempt container (the forwarder's run is detached)."""
+        return next(c for c in self.calls() if c[0] == "run" and "-d" not in c)
 
     def calls(self) -> list[list[str]]:
         log = self.dir / "calls.log"

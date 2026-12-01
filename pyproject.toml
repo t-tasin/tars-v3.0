@@ -11,6 +11,7 @@ dependencies = [
     "opentelemetry-api>=1.45.2",
     "opentelemetry-exporter-otlp-proto-grpc>=1.45.2",
     "opentelemetry-sdk>=1.45.2",
+    "pathspec>=1.1.1",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
     "pyyaml>=6.0.4",

@@ -1,6 +1,44 @@
-"""Settings for the container that runs one agent attempt."""
+"""Settings for the container that runs one agent attempt.
 
-from pydantic import BaseModel, ConfigDict
+Every value ends up on a `docker run` command line, so each is checked when the object is
+built: a value that could weaken the container (a host network, a zero limit that means
+"unlimited", an extra mount option, an image name that parses as a flag) is refused there.
+"""
+
+import re
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+
+MAX_CPUS = 32.0
+MAX_PIDS = 8192
+MAX_WALL_CLOCK_S = 24 * 3600
+MAX_MEMORY_BYTES = 64 * 1024**3
+MAX_TMP_BYTES = 16 * 1024**3
+RESERVED_NETWORKS = frozenset({"host", "bridge", "none", "default"})
+UNITS = {"b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
+
+SIZE_RE = re.compile(r"^([1-9][0-9]{0,9})([bkmg])$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+LABEL_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,62}=[A-Za-z0-9_.-]{0,63}$")
+SUBNET_POOL_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.0\.0/16$")
+# name[:tag] or name@sha256:<digest>, with an optional registry (host[:port]) and path.
+IMAGE_RE = re.compile(
+    r"^[a-z0-9][a-z0-9._-]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+    r"(@sha256:[0-9a-f]{64})?$"
+)
+DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+SOCAT_DIGEST = (
+    "alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe"
+)
+
+
+def size_bytes(value: str) -> int:
+    m = SIZE_RE.match(value)
+    if not m:
+        raise ValueError("a size is digits and one unit letter (b, k, m or g), nothing else")
+    return int(m.group(1)) * UNITS[m.group(2)]
 
 
 class SandboxSettings(BaseModel):
@@ -17,7 +55,111 @@ class SandboxSettings(BaseModel):
     network: str = "tars_sandbox_internal"
     egress_host: str = "egress"
     egress_port: int = 8101
-    # The docker client to run; tests substitute a stand-in.
+    # Where the per-attempt forwarder sends traffic: the model gateway's address and port, and
+    # the existing bridge network on which the forwarder (alone) can reach it.
+    gateway_address: str = "gateway"
+    gateway_port: int = 8101
+    upstream_network: str = "tars_sandbox_upstream"
+    forwarder_image: str = SOCAT_DIGEST
+    # Each attempt gets a random /28 inside this /16 for its own internal network.
+    subnet_pool: str = "10.89.0.0/16"
+    # The docker client to run: an absolute path, or `docker` / `podman` found on PATH.
     docker_bin: str = "docker"
-    # Extra `key=value` labels put on the container, so a caller can find what it started.
+    # Extra `key=value` labels put on everything the runner creates, so it can be found again.
     labels: tuple[str, ...] = ()
+    # Only tests set this: an image without a digest can change under the same name.
+    allow_unpinned_image: bool = False
+
+    @field_validator("cpus")
+    @classmethod
+    def _cpus(cls, v: float) -> float:
+        if not 0 < v <= MAX_CPUS:
+            raise ValueError(f"cpus must be above 0 and at most {MAX_CPUS}")
+        return v
+
+    @field_validator("pids_limit")
+    @classmethod
+    def _pids(cls, v: int) -> int:
+        if not 1 <= v <= MAX_PIDS:
+            raise ValueError(f"pids_limit must be between 1 and {MAX_PIDS}")
+        return v
+
+    @field_validator("wall_clock_s")
+    @classmethod
+    def _wall(cls, v: int) -> int:
+        if not 1 <= v <= MAX_WALL_CLOCK_S:
+            raise ValueError(f"wall_clock_s must be between 1 and {MAX_WALL_CLOCK_S}")
+        return v
+
+    @field_validator("egress_port", "gateway_port")
+    @classmethod
+    def _port(cls, v: int) -> int:
+        if not 1 <= v <= 65535:
+            raise ValueError("a port is between 1 and 65535")
+        return v
+
+    @field_validator("memory")
+    @classmethod
+    def _memory(cls, v: str) -> str:
+        if size_bytes(v) > MAX_MEMORY_BYTES:
+            raise ValueError("memory is above the allowed maximum")
+        return v
+
+    @field_validator("tmp_size")
+    @classmethod
+    def _tmp(cls, v: str) -> str:
+        if size_bytes(v) > MAX_TMP_BYTES:
+            raise ValueError("tmp_size is above the allowed maximum")
+        return v
+
+    @field_validator("network", "upstream_network")
+    @classmethod
+    def _network(cls, v: str) -> str:
+        if not NAME_RE.match(v) or v.lower() in RESERVED_NETWORKS:
+            raise ValueError("a network name is a plain name and not host, bridge, none or default")
+        return v
+
+    @field_validator("egress_host", "gateway_address")
+    @classmethod
+    def _host(cls, v: str) -> str:
+        if not HOST_RE.match(v):
+            raise ValueError("a host is a plain name or an IPv4 address")
+        return v
+
+    @field_validator("forwarder_image")
+    @classmethod
+    def _forwarder_image(cls, v: str) -> str:
+        if not IMAGE_RE.match(v) or not DIGEST_RE.search(v):
+            raise ValueError("the forwarder image must be pinned by digest")
+        return v
+
+    @field_validator("subnet_pool")
+    @classmethod
+    def _pool(cls, v: str) -> str:
+        m = SUBNET_POOL_RE.match(v)
+        if not m or int(m.group(1)) > 255 or int(m.group(2)) > 255:
+            raise ValueError("the subnet pool is a /16 such as 10.89.0.0/16")
+        return v
+
+    @field_validator("docker_bin")
+    @classmethod
+    def _docker_bin(cls, v: str) -> str:
+        if v not in ("docker", "podman") and not (v.startswith("/") and "\0" not in v):
+            raise ValueError("docker_bin is an absolute path, docker or podman")
+        return v
+
+    @field_validator("labels")
+    @classmethod
+    def _labels(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        for label in v:
+            if not LABEL_RE.match(label):
+                raise ValueError("a label is key=value with plain characters")
+        return v
+
+    @model_validator(mode="after")
+    def _image(self) -> Self:
+        if self.image.startswith("-") or not IMAGE_RE.match(self.image):
+            raise ValueError("the image is not a plain image reference")
+        if not self.allow_unpinned_image and not DIGEST_RE.search(self.image):
+            raise ValueError("the image must be pinned by digest (name@sha256:...)")
+        return self

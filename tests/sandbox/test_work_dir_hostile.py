@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tars.sandbox import runner
+from tars.sandbox import runner, snapshot
 from tars.sandbox.runner import SandboxWorkDirError, run_attempt
 from tests.sandbox.conftest import FakeDocker
 
@@ -96,7 +96,7 @@ async def test_nested_repositories_are_skipped_and_reported(
     result = await run_attempt(
         fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
     )
-    assert "deep/inner" in result.skipped
+    assert "deep/inner" in {p.path for p in result.skipped}
     assert "secret" not in result.patch and "inner" not in result.patch
     assert "b/deep/keep.txt" in result.patch and "b/plain/p.txt" in result.patch
 
@@ -176,7 +176,7 @@ async def test_a_fifo_in_the_work_directory_does_not_hang_the_host(
         fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
     )
     assert "b/file.txt" in result.patch
-    assert "pipe" in result.skipped
+    assert "pipe" in {p.path for p in result.skipped}
 
 
 async def test_oversized_results_are_refused(
@@ -193,7 +193,7 @@ async def test_oversized_results_are_refused(
 async def test_too_many_files_are_refused(
     tmp_repo: Path, fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
 ):  # CORE-19
-    monkeypatch.setattr(runner, "MAX_FILES", 5)
+    monkeypatch.setattr(snapshot, "MAX_FILES", 5)
     fake_docker.sandbox_runs("for i in 1 2 3 4 5 6 7 8; do echo $i > f$i; done\n")
     with pytest.raises(SandboxWorkDirError):
         await run_attempt(
