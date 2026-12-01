@@ -477,7 +477,7 @@ def test_output_numbers_at_the_literal_limit_are_accepted():
     }
 
 
-def test_the_reviewed_long_integer_case_ends_quickly_on_both_sides():
+def test_the_long_integer_case_ends_quickly_on_both_sides():
     divisors = [{"multipleOf": LONG + i} for i in range(27)]
     schema = {"type": "object", "properties": {"a": {"items": {"not": {"anyOf": divisors}}}}}
     with pytest.raises(InvalidRequest):

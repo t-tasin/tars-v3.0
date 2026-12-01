@@ -155,8 +155,8 @@ def test_the_long_integer_case_is_refused_before_any_arithmetic():
         None,
         ["output has a number that is too long"],
     )
-    reviewed = items({"not": {"anyOf": [{"multipleOf": LONG_DIVISOR + i} for i in range(27)]}})
-    result = evaluate(reviewed, {"a": [int("7" * 4300)] * 477}, budget=VALIDATION_BUDGET)
+    long_divisors = items({"not": {"anyOf": [{"multipleOf": LONG_DIVISOR + i} for i in range(27)]}})
+    result = evaluate(long_divisors, {"a": [int("7" * 4300)] * 477}, budget=VALIDATION_BUDGET)
     assert result.failures[0].keyword == "value_not_json" and result.steps_used < 300
 
 

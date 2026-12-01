@@ -410,11 +410,11 @@ def test_a_number_that_is_not_finite_is_never_valid_and_never_raises(schema, num
 
 # ---- numbers beyond the literal limit, and other values that are not returnable JSON
 
-C1_DIVISOR = int("3" + "1" * 2149)
-C1_SCHEMA = {
+LONG_DIVISOR = int("3" + "1" * 2149)
+LONG_DIVISOR_SCHEMA = {
     "type": "object",
     "properties": {
-        "a": {"items": {"not": {"anyOf": [{"multipleOf": C1_DIVISOR + i} for i in range(27)]}}}
+        "a": {"items": {"not": {"anyOf": [{"multipleOf": LONG_DIVISOR + i} for i in range(27)]}}}
     },
 }
 
@@ -423,7 +423,7 @@ def test_integers_beyond_the_literal_limit_are_not_evaluated():
     """Long integers would make arithmetic cost grow with the square of their size; a value
     holding one is refused by the scan before any keyword runs."""
     instance = {"a": [int("7" * 4300)] * 477}
-    result = evaluate(C1_SCHEMA, instance, budget=300_000)
+    result = evaluate(LONG_DIVISOR_SCHEMA, instance, budget=300_000)
     assert result.failures == (Failure(NOT_JSON, ()),)
     assert result.steps_used < 200
 
@@ -471,7 +471,7 @@ def test_array_equality_is_charged_for_every_pair_it_queues():
     assert one >= 50 * 200
 
 
-def test_the_reviewed_array_equality_shape_stops_at_the_budget_in_steps():
+def test_the_long_array_equality_shape_stops_at_the_budget_in_steps():
     entries = [[*range(199), 10**6 + i] for i in range(50)]
     schema = {"items": {"not": {"enum": entries}}}
     result = evaluate(schema, [list(range(200))] * 2_000, budget=300_000)
@@ -535,9 +535,9 @@ def test_a_schema_integer_beyond_the_limit_passed_directly_does_bounded_work(sch
     assert not result.valid and result.steps_used < 200
 
 
-def test_the_reviewed_long_integer_schema_passed_directly_ends_in_few_steps():
+def test_the_long_integer_schema_passed_directly_ends_in_few_steps():
     instance = {"a": [int("7" * 39)] * 477}
-    result = evaluate(C1_SCHEMA, instance, budget=300_000)
+    result = evaluate(LONG_DIVISOR_SCHEMA, instance, budget=300_000)
     # every divisor is beyond the limit, so `multipleOf` fails each, `anyOf` fails, `not` holds
     assert result.valid and result.steps_used < 477 * 27 * 8
 
