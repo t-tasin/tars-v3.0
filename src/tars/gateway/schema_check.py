@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 import jsonschema
@@ -31,12 +32,16 @@ MAX_OUTPUT_DEPTH = 64
 MAX_ENUM_ENTRIES = 100
 MAX_DATA_BYTES = 1024  # one `enum` entry or one `const`, serialised
 MAX_REQUIRED_NAMES = 200
-# schema nodes x output values: about 6 microseconds each in the worst case measured, so
-# validation stays well under half a second.
-MAX_VALIDATION_WORK = 60_000
 OUTPUT_BYTES_PER_TOKEN = 16
 OUTPUT_BYTES_SLACK = 4096
-MAX_REPORTED_ERRORS = 10
+# Two bounds on the work of applying a schema to an output, both decided before validating:
+# weight x values (about 6 microseconds each, many small values) and weight x serialised
+# bytes (the library builds each failing branch's error with a copy of the instance, so a
+# large value costs memory and time per branch). Measured worst inputs at the limits are in
+# the report and in tests/gateway/test_validation_bounds.py.
+MAX_VALIDATION_WORK = 40_000
+MAX_VALIDATION_BYTE_WORK = 50_000_000
+MAX_REPORTED_ERRORS = 5
 
 # The only keywords a schema object may use, grouped by what their value is. Everything else
 # is refused by name: that covers regular expressions (`pattern`, `patternProperties`, which
@@ -255,9 +260,15 @@ def check_output(
             return None, ["output is not valid JSON"]
         if not isinstance(data, dict):
             return None, ["output must be a JSON object"]
-        if getattr(validator, "nodes", 1) * _count_values(data) > MAX_VALIDATION_WORK:
+        weight = getattr(validator, "nodes", 1)
+        size = len(text.encode("utf-8", errors="replace"))
+        if weight * _count_values(data) > MAX_VALIDATION_WORK:
             return None, ["output is too large for the schema"]
-        found = sorted(validator.iter_errors(data), key=lambda e: [str(p) for p in e.path])
+        if weight * size > MAX_VALIDATION_BYTE_WORK:
+            return None, ["output is too large for the schema"]
+        # Pull only as many errors as are reported, from the library's lazy iterator, and
+        # describe each by its path and keyword alone (never `.message` or `.context`).
+        found = list(islice(validator.iter_errors(data), MAX_REPORTED_ERRORS))
         if not found:
             # the value must be returnable: strict JSON (no NaN or infinity) in valid UTF-8
             try:
@@ -266,8 +277,7 @@ def check_output(
                 return None, ["output cannot be returned as JSON"]
             return data, []
         return None, [
-            f"{_safe_path(e.absolute_path)}: {e.validator} constraint failed"
-            for e in found[:MAX_REPORTED_ERRORS]
+            f"{_safe_path(e.absolute_path)}: {e.validator} constraint failed" for e in found
         ]
     except Exception:  # RecursionError, MemoryError, an unresolvable reference...
         return None, ["the schema could not be applied"]

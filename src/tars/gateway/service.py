@@ -385,7 +385,9 @@ class Gateway:
         failure: gerr.GatewayError | None = None
         try:
             if validator is not None:
-                output, errors = check_output(validator, result.text, preq.max_tokens)
+                output, errors = await asyncio.to_thread(
+                    check_output, validator, result.text, preq.max_tokens
+                )
             status = "ok" if not errors else ("schema_failed" if last else "schema_invalid")
         except Exception as exc:  # never raw: recorded by type, surfaced as the typed error
             log.error("gateway.output_check_failed", error=describe_error(exc))
