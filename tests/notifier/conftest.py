@@ -5,9 +5,11 @@ only, in this process, and the owner address and credentials are obviously fake.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 import ssl
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -54,6 +56,12 @@ class FakeSmtpServer:
     refuse_data: bool = False
     refuse_marker: str | None = None  # refuse (5xx) a message whose text contains this
     quit_reply: str | None = None  # answer QUIT with this instead of 221
+    stall: str | None = None  # "ehlo", "auth" or "data": stop answering at that point
+    stall_ehlo_index: int = 1  # which EHLO of a connection the "ehlo" stall applies to
+    gate: asyncio.Event = field(default_factory=asyncio.Event)
+    stalled: threading.Event = field(default_factory=threading.Event)
+    connection_lost: threading.Event = field(default_factory=threading.Event)
+    release: Callable[[], None] = lambda: None  # lets a stalled server go on
     received: list[Received] = field(default_factory=list)
     logins: list[tuple[str, str]] = field(default_factory=list)
 
@@ -79,10 +87,20 @@ class _Handler:
     async def handle_DATA(self, server, session, envelope):  # noqa: N802 (aiosmtpd hook name)
         parsed = BytesParser(policy=policy.default).parsebytes(envelope.original_content)
         marker = self._server.refuse_marker
+        if self._server.stall == "data":
+            await _stall(self._server)
         if self._server.refuse_data or (marker and marker in parsed.get_content()):
             return "554 Transaction failed"
         self._server.received.append(Received(envelope.mail_from, list(envelope.rcpt_tos), parsed))
         return "250 OK"
+
+
+async def _stall(state: FakeSmtpServer) -> None:
+    """Stop answering until released. The loss signal restarts here, so an upgrade of the
+    connection to TLS before this point does not count as the client hanging up."""
+    state.connection_lost.clear()
+    state.stalled.set()
+    await state.gate.wait()
 
 
 @dataclass(frozen=True)
@@ -150,6 +168,21 @@ def _start(kind: str, cert: Cert | None) -> Iterator[FakeSmtpServer]:
         )
 
     class _Smtp(SMTP):
+        async def smtp_EHLO(self, hostname):  # noqa: N802 (aiosmtpd hook name)
+            self._ehlos = getattr(self, "_ehlos", 0) + 1
+            if state.stall == "ehlo" and self._ehlos == state.stall_ehlo_index:
+                await _stall(state)
+            return await super().smtp_EHLO(hostname)
+
+        async def smtp_AUTH(self, arg):  # noqa: N802 (aiosmtpd hook name)
+            if state.stall == "auth":
+                await _stall(state)
+            return await super().smtp_AUTH(arg)
+
+        def connection_lost(self, exc):
+            state.connection_lost.set()
+            super().connection_lost(exc)
+
         async def smtp_QUIT(self, arg):  # noqa: N802 (aiosmtpd hook name)
             if state.quit_reply is None:
                 return await super().smtp_QUIT(arg)
@@ -174,6 +207,7 @@ def _start(kind: str, cert: Cert | None) -> Iterator[FakeSmtpServer]:
         options["auth_require_tls"] = False
     controller = _Controller(_Handler(state), hostname="127.0.0.1", port=port, **options)
     controller.start()
+    state.release = lambda: controller.loop.call_soon_threadsafe(state.gate.set)
     try:
         yield state
     finally:

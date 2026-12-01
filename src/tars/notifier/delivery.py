@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from typing import Any, Protocol
 from uuid import UUID
@@ -36,6 +36,14 @@ log = get_logger(__name__)
 # 0x5441_5253_4556_0001) and name-hashed transaction locks in the credit monitor; this key
 # differs from both.
 DELIVERY_LOCK = 0x5441_5253_4E4F_0001
+# A delivery lock held longer than this is reported (log, and one alert a day).
+LOCK_WARN_AFTER = timedelta(minutes=10)
+STUCK_ALERT_KIND = "notifier_delivery_stuck"
+STUCK_ALERT_EVERY = timedelta(hours=24)
+# Kept in `last_error` once a send ended with its outcome unknown (the message data was on the
+# wire and the server's answer never came). A second unknown outcome closes the row, so such a
+# message is resent at most once.
+UNKNOWN_OUTCOME_NOTE = "an earlier attempt may have been delivered"
 MAX_ATTEMPTS = 5
 BATCH_SIZE = 50
 SOURCE = "notifier"
@@ -202,15 +210,25 @@ async def _record_failure(
     db: Database, bus: EventBus, row: NotificationRow, attempts: int, exc: BaseException
 ) -> None:
     error = _error_text(exc)
+    unknown_now = isinstance(exc, SmtpDeliveryError) and exc.outcome_unknown
+    unknown_before = UNKNOWN_OUTCOME_NOTE in (row.last_error or "")
+    if unknown_now or unknown_before:
+        error = f"{error}; {UNKNOWN_OUTCOME_NOTE}"
     async with db.session() as session:
         status = (
             await session.execute(
                 text(
                     "UPDATE notifications SET last_error = :error,"
-                    " delivery_status = CASE WHEN attempts >= :max THEN 'failed' ELSE 'pending' END"
+                    " delivery_status = CASE WHEN attempts >= :max OR :twice"
+                    " THEN 'failed' ELSE 'pending' END"
                     " WHERE id = :id RETURNING delivery_status"
                 ),
-                {"error": error, "max": MAX_ATTEMPTS, "id": row.id},
+                {
+                    "error": error,
+                    "max": MAX_ATTEMPTS,
+                    "twice": unknown_now and unknown_before,
+                    "id": row.id,
+                },
             )
         ).scalar_one()
         await session.commit()
@@ -247,6 +265,7 @@ async def deliver_pending(
     bus: EventBus,
     *,
     line_order: Sequence[str] = (),
+    lock_warn_after: timedelta = LOCK_WARN_AFTER,
 ) -> int:
     """Send each pending notification and mark it sent. A failure counts an attempt, stores
     the redacted error, logs `notifier.send_failed` and emits `notification.failed`; the fifth
@@ -257,8 +276,59 @@ async def deliver_pending(
     async with _one_run_at_a_time(db) as held:
         if not held:
             log.info("notifier.delivery_busy")
+            await _report_if_stuck(db, bus, lock_warn_after)
             return 0
         return await _deliver(db, sender, to_addr, bus, line_order)
+
+
+_LOCK_HOLDER_SINCE = text(
+    "SELECT extract(epoch FROM now() - a.state_change) FROM pg_locks l"
+    " JOIN pg_stat_activity a ON a.pid = l.pid"
+    " WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1"
+    " AND l.classid = :hi AND l.objid = :lo"
+)
+_STUCK_ALERT_RECENT = text(
+    "SELECT 1 FROM events WHERE type = 'alert.raised' AND payload ->> 'kind' = :kind"
+    " AND created_at > now() - make_interval(secs => :secs) LIMIT 1"
+)
+
+
+async def _report_if_stuck(db: Database, bus: EventBus, warn_after: timedelta) -> None:
+    """Another run holds the delivery lock. When it has held it for longer than `warn_after`,
+    log it and raise one alert per day. The holder's session is read from `pg_stat_activity`,
+    which shows the notifier's own sessions to the notifier role; its last state change is
+    when it took the lock, since the lock's connection does nothing else. Never raises."""
+    try:
+        async with db.session() as session:
+            held_for = (
+                (
+                    await session.execute(
+                        _LOCK_HOLDER_SINCE,
+                        {"hi": DELIVERY_LOCK >> 32, "lo": DELIVERY_LOCK & 0xFFFFFFFF},
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if held_for is None or float(held_for) < warn_after.total_seconds():
+                return
+            recent = (
+                await session.execute(
+                    _STUCK_ALERT_RECENT,
+                    {"kind": STUCK_ALERT_KIND, "secs": STUCK_ALERT_EVERY.total_seconds()},
+                )
+            ).first()
+        log.warning("notifier.delivery_stuck", held_for_seconds=int(held_for))
+        if recent is None:
+            await bus.publish(
+                Event(
+                    type="alert.raised",
+                    source=SOURCE,
+                    payload={"kind": STUCK_ALERT_KIND, "held_for_seconds": str(int(held_for))},
+                )
+            )
+    except Exception as exc:  # reporting must never stop the loop
+        log.warning("notifier.delivery_stuck_check_failed", error=describe_error(exc))
 
 
 async def _deliver(

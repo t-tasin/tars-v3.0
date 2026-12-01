@@ -68,6 +68,20 @@ def test_the_owner_address_and_sender_are_hidden_in_repr():
     assert OWNER not in repr(cfg) and "tars@example.invalid" not in repr(cfg)
 
 
+def test_host_and_user_name_are_hidden_in_repr_too():
+    text = repr(settings(smtp_host="mail.example.invalid", smtp_username="fake-user-name"))
+    assert "mail.example.invalid" not in text and "fake-user-name" not in text
+
+
+def test_a_login_without_tls_names_the_variables_to_change():
+    with pytest.raises(SettingsError) as caught:
+        load_settings(_env_file=None, **{**ENV, "smtp_starttls": False})
+    message = str(caught.value)
+    for name in ("TARS_SMTP_STARTTLS", "TARS_SMTP_IMPLICIT_TLS", "TARS_SMTP_USERNAME"):
+        assert name in message
+    assert PASSWORD not in message and "127.0.0.1" not in message and OWNER not in message
+
+
 def test_settings_refuse_a_login_without_encryption_to_a_remote_host():
     for host in ("mail.example.invalid", "10.1.2.3"):
         with pytest.raises(ValidationError):
