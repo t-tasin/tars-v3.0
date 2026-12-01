@@ -11,6 +11,10 @@ import structlog
 import structlog.testing
 from alembic import command
 from alembic.config import Config
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import Tracer
 from redis.asyncio import Redis
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
@@ -220,3 +224,17 @@ def log_entries() -> Iterator[list[dict[str, Any]]]:
     structlog.configure(processors=[capture])
     yield capture.entries
     configure_logging(cache_loggers=False)
+
+
+@pytest.fixture
+def in_memory_exporter() -> InMemorySpanExporter:
+    """Where the test's tracer sends finished spans; no collector or server involved."""
+    return InMemorySpanExporter()
+
+
+@pytest.fixture
+def tracer(in_memory_exporter: InMemorySpanExporter) -> Iterator[Tracer]:
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(in_memory_exporter))
+    yield provider.get_tracer("tests")
+    provider.shutdown()

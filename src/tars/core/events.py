@@ -8,9 +8,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
-
-def _new_trace_id() -> str:
-    return uuid4().hex
+from tars.tracing import current_trace_id
 
 
 def _now() -> datetime:
@@ -24,5 +22,5 @@ class Event(BaseModel):
     source: str
     payload: dict[str, Any]
     run_id: UUID | None = None
-    trace_id: str = Field(default_factory=_new_trace_id, pattern=r"^[0-9a-f]{32}$")
+    trace_id: str = Field(default_factory=current_trace_id, pattern=r"^[0-9a-f]{32}$")
     created_at: datetime = Field(default_factory=_now)

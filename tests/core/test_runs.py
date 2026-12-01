@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from tars.core.bus import EventBus
+from tars.core.events import Event
 from tars.core.events_query import events_after
 from tars.core.models import RunRow, RunStageRow
 from tars.core.runs import RunNotActiveError, RunRecorder
@@ -13,8 +14,8 @@ from tests.db.helpers import execute
 
 
 @pytest.fixture
-def recorder(db, bus) -> RunRecorder:
-    return RunRecorder(db, bus)
+def recorder(db, bus, tracer) -> RunRecorder:
+    return RunRecorder(db, bus, tracer=tracer)
 
 
 async def _run(db, run_id) -> RunRow:
@@ -159,3 +160,52 @@ async def test_finish_run_twice_is_refused_and_emits_one_event(recorder, db):
 async def test_finish_unknown_run_is_refused(recorder):
     with pytest.raises(RunNotActiveError):
         await recorder.finish_run(uuid4(), "succeeded")
+
+
+def _stage_span(exporter, name):
+    [span] = [s for s in exporter.get_finished_spans() if s.name == f"stage {name}"]
+    return span
+
+
+async def test_stage_span_and_events_share_trace_id(recorder, in_memory_exporter, db):  # OBS-02
+    run = await recorder.start_run("demo", "test")
+
+    async with recorder.stage(run, "s1"):
+        await recorder._bus.publish(Event(type="demo.inside", source="t", run_id=run, payload={}))
+
+    span = _stage_span(in_memory_exporter, "s1")
+    expected = format(span.context.trace_id, "032x")
+    events = await events_after(db, after_seq=None, run_id=run)
+    by_type = {e.type: e for _, e in events}
+    assert by_type["run.stage_started"].trace_id == expected
+    assert by_type["demo.inside"].trace_id == expected
+    assert by_type["run.stage_finished"].trace_id == expected
+    assert (await _stages(db, run))[0].trace_id == expected
+    assert dict(span.attributes)["tars.run_id"] == str(run)
+
+
+async def test_a_failed_stage_marks_its_span_failed_without_the_message(
+    recorder, in_memory_exporter
+):  # OBS-02
+    run = await recorder.start_run("demo", "test")
+
+    with pytest.raises(ValueError):
+        async with recorder.stage(run, "boom"):
+            raise ValueError("sk-test-MARKER")
+
+    span = _stage_span(in_memory_exporter, "boom")
+    assert span.status.status_code.name == "ERROR"
+    assert span.status.description == "ValueError"
+    assert "MARKER" not in span.to_json()
+
+
+async def test_two_stages_get_distinct_trace_ids(recorder, db):  # OBS-02
+    run = await recorder.start_run("demo", "test")
+
+    async with recorder.stage(run, "a"):
+        pass
+    async with recorder.stage(run, "b"):
+        pass
+
+    first, second = await _stages(db, run)
+    assert first.trace_id != second.trace_id
