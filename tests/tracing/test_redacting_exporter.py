@@ -297,3 +297,61 @@ def test_usage_counts_survive_and_token_secrets_do_not(tracer, inner):
     assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 6
     assert attrs["access_tokens"] == attrs["password"] == "[REDACTED:secret]"
     assert attrs["refresh_tokens"] == "[REDACTED:secret]"
+
+
+def _scope_text(scope) -> str:
+    return repr((scope.name, scope.version, scope.schema_url, dict(scope.attributes or {})))
+
+
+def test_the_instrumentation_scope_is_redacted(inner):
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(RedactingSpanExporter(inner)))
+    tracer = provider.get_tracer(
+        f"lib-{SECRET}",
+        f"1.0-{ADDRESS}",
+        schema_url=f"https://example.com/{SECRET}",
+        attributes={"owner": ADDRESS, "plain": "kept", "n": 3},
+    )
+    with tracer.start_as_current_span("s"):
+        pass
+    provider.shutdown()
+
+    [out] = inner.get_finished_spans()
+    text = _scope_text(out.instrumentation_scope)
+    assert not any(needle in text for needle in NEEDLES)
+    assert out.instrumentation_scope.name == "lib-[REDACTED:anthropic_key]"
+    assert dict(out.instrumentation_scope.attributes)["plain"] == "kept"
+    assert dict(out.instrumentation_scope.attributes)["n"] == 3
+
+
+def test_the_placeholder_span_scope_carries_no_secret(inner, monkeypatch):
+    def failing(_obj):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(redacting, "redact_obj", failing)
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(RedactingSpanExporter(inner)))
+    tracer = provider.get_tracer(
+        f"lib-{SECRET}",
+        f"1.0-{ADDRESS}",
+        schema_url=f"https://example.com/{SECRET}",
+        attributes={"owner": ADDRESS},
+    )
+    with tracer.start_as_current_span("s"):
+        pass
+    provider.shutdown()
+
+    [out] = inner.get_finished_spans()
+    assert out.name == PLACEHOLDER
+    text = _scope_text(out.instrumentation_scope)
+    assert not any(needle in text for needle in NEEDLES)
+
+
+def test_a_span_without_a_scope_keeps_none(inner):
+    from opentelemetry.sdk.trace import ReadableSpan
+
+    from tars.tracing.redacting import _placeholder_span, _redact_span
+
+    span = ReadableSpan(name="s", instrumentation_scope=None)
+    assert _redact_span(span).instrumentation_scope is None
+    assert _placeholder_span(span).instrumentation_scope is None

@@ -67,6 +67,7 @@ from pydantic import BaseModel
 
 _MAX_DEPTH = 64
 _SECRET = "[REDACTED:secret]"
+_CARD_MARK = "[REDACTED:card]"
 
 Span = tuple[int, int, str]  # start, end, kind ("" for a protected identifier)
 
@@ -136,6 +137,30 @@ def _luhn_ok(digits: str) -> bool:
                 value -= 9
         total += value
     return total % 10 == 0
+
+
+def _is_card_number(digits: str) -> bool:
+    """The card rule for a bare run of digits: 13-19 digits, first 2-6, passing Luhn."""
+    return (
+        digits.isascii()
+        and digits.isdigit()
+        and 13 <= len(digits) <= 19
+        and "2" <= digits[0] <= "6"
+        and _luhn_ok(digits)
+    )
+
+
+def _integer_card(obj: Any) -> bool:
+    """True for an integer value (a Python int that is not a bool, or a JSON number written
+    as digits with an optional leading minus) whose digits satisfy the card rule."""
+    if isinstance(obj, _Number):
+        text = obj.text[1:] if obj.text.startswith("-") else obj.text
+        return _is_card_number(text)
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        if abs(obj).bit_length() > 64:  # too long to be a card, and str() could refuse it
+            return False
+        return _is_card_number(str(abs(obj)))
+    return False
 
 
 def _bounded_after(text: str, end: int) -> bool:
@@ -452,6 +477,18 @@ _COUNT_KEYS = frozenset(
 _COUNT_SUFFIXES = ("tokens", "tokencount", "tokensused", "maxtoken")
 
 
+def _is_count_number(key: object, value: object) -> bool:
+    """A number under a token-count key (`prompt_tokens`, `max_token`, ...): never altered,
+    on every path (the JSON path wraps numbers in `_Number`)."""
+    try:
+        name = _normal(key)
+    except Exception:
+        return False
+    return isinstance(value, bool | int | float | Decimal | _Number) and (
+        name in _COUNT_KEYS or name.endswith(_COUNT_SUFFIXES)
+    )
+
+
 def _is_secret_key(key: object, value: object) -> bool:
     try:
         name = _normal(key)
@@ -459,9 +496,8 @@ def _is_secret_key(key: object, value: object) -> bool:
         return False
     if name in _COUNT_KEYS:
         return False
-    # A number under a key like `prompt_tokens` or `max_token` is a count, on every path
-    # (the JSON path wraps numbers in `_Number`); a string there still follows the rules.
-    if name.endswith(_COUNT_SUFFIXES) and isinstance(value, bool | int | float | Decimal | _Number):
+    # A string under a count-like key still follows the rules.
+    if _is_count_number(key, value):
         return False
     if "privatekey" in name:
         return True
@@ -476,8 +512,9 @@ def redact_obj(obj: Any) -> Any:
     `*_token`, ...) is replaced whole, whatever its type; count-like keys such as
     `max_tokens` are left alone. Lists, tuples, sets, frozensets and mappings keep their
     type; bytes become redacted text; dataclasses and pydantic models become dicts; any
-    other object is converted with `str()` and redacted. `None`, bool, int, float and
-    `Decimal` pass through. Depth is capped.
+    other object is converted with `str()` and redacted. `None`, bool, float and
+    `Decimal` pass through, as do integers unless their digits pass the card rule (they
+    become `[REDACTED:card]`). Depth is capped.
     """
     return _redact(obj, 0)
 
@@ -508,6 +545,14 @@ def _redact(obj: Any, depth: int) -> Any:
         return "[REDACTED:error]"
 
 
+def _mapping_value(key: object, value: Any, depth: int) -> Any:
+    if _is_secret_key(key, value):
+        return _SECRET
+    if _is_count_number(key, value):
+        return value
+    return _redact(value, depth + 1)
+
+
 def _is_header_list(obj: list | tuple) -> bool:
     """A list OF pairs, every pair a two-item list or tuple led by a string."""
     return bool(obj) and all(
@@ -525,6 +570,8 @@ def _redact_header(pair: list | tuple, depth: int) -> Any:
 def _redact_value(obj: Any, depth: int) -> Any:
     if isinstance(obj, str):
         return redact_json_text(obj)
+    if _integer_card(obj):
+        return _CARD_MARK
     if obj is None or isinstance(obj, bool | int | float | Decimal | _Number):
         return obj
     if isinstance(obj, bytes | bytearray):
@@ -533,10 +580,7 @@ def _redact_value(obj: Any, depth: int) -> Any:
         return "[REDACTED:depth]"
     if isinstance(obj, Mapping):
         seen: set[object] = set()
-        return {
-            _key(k, seen): _SECRET if _is_secret_key(k, v) else _redact(v, depth + 1)
-            for k, v in obj.items()
-        }
+        return {_key(k, seen): _mapping_value(k, v, depth) for k, v in obj.items()}
     if isinstance(obj, list | tuple):
         if _is_header_list(obj):
             items = [_redact_header(item, depth + 1) for item in obj]

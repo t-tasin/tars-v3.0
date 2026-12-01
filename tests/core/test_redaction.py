@@ -739,3 +739,85 @@ def test_a_list_of_pairs_is_a_header_list_and_a_mixed_list_is_not():
 def test_a_url_with_an_empty_user_has_its_password_redacted():
     out = redact_text("redis://:" + "pw123456" + "@host:6379/0")
     assert out == "redis://:[REDACTED:secret]@host:6379/0"
+
+
+def _card_digits(prefix: str = "4", length: int = 16) -> str:
+    """A checksum-valid digit string built at runtime (never a literal in the source)."""
+    body = prefix + "7" * (length - len(prefix) - 1)
+    for check in "0123456789":
+        if _luhn_valid(body + check):
+            return body + check
+    raise AssertionError("unreachable")
+
+
+def _luhn_valid(digits: str) -> bool:
+    total = 0
+    for index, char in enumerate(reversed(digits)):
+        value = int(char) * (2 if index % 2 else 1)
+        total += value - 9 if value > 9 else value
+    return total % 10 == 0
+
+
+CARD_MARK = "[REDACTED:card]"
+
+
+def test_a_card_written_as_a_python_int_is_redacted():  # OBS-03
+    number = int(_card_digits())
+    assert redact_obj(number) == CARD_MARK
+    assert redact_obj({"card": number}) == {"card": CARD_MARK}
+    assert redact_obj({"a": [{"b": (number,)}]}) == {"a": [{"b": (CARD_MARK,)}]}
+    assert redact_obj(-number) == CARD_MARK
+
+
+def test_a_card_written_as_a_json_number_is_redacted_and_stays_valid_json():  # OBS-03
+    digits = _card_digits("5", 16)
+    for text in (
+        f'{{"card": {digits}}}',
+        f'[1, {{"deep": [{digits}]}}]',
+        f'{{"card": -{digits}, "n": 2}}',
+    ):
+        out = redact_json_text(text)
+        assert digits not in out
+        assert CARD_MARK in out
+    assert json.loads(redact_json_text(f'{{"card": {digits}, "n": 2}}')) == {
+        "card": CARD_MARK,
+        "n": 2,
+    }
+    assert json.loads(redact_obj(f'{{"card": {digits}}}')) == {"card": CARD_MARK}
+
+
+def test_numbers_that_are_not_cards_are_left_alone():  # OBS-03
+    valid_but_starts_with_one = int(_card_digits("1", 13))
+    assert len(str(valid_but_starts_with_one)) == 13
+    untouched = [
+        valid_but_starts_with_one,
+        12345,
+        0,
+        -7,
+        1.5,
+        float(_card_digits()),
+        Decimal(_card_digits()),
+        True,
+        False,
+        int(_card_digits("4", 12)),
+        int(_card_digits("4", 20)),
+    ]
+    for value in untouched:
+        assert redact_obj(value) == value
+        assert type(redact_obj(value)) is type(value)
+    text = json.dumps({"ts": valid_but_starts_with_one, "f": 1.5, "small": 12345})
+    assert redact_json_text(text) == text
+
+
+def test_a_json_float_or_exponent_that_looks_like_a_card_is_untouched():  # OBS-03
+    digits = _card_digits()
+    for text in (f'{{"x": {digits}.0}}', f'{{"x": {digits}e0}}', f'{{"x": 0.{digits}}}'):
+        assert redact_json_text(text) == text
+
+
+def test_a_number_under_a_token_count_key_is_never_altered():  # OBS-03
+    number = int(_card_digits())
+    assert redact_obj({"prompt_tokens": number}) == {"prompt_tokens": number}
+    assert redact_obj({"max_tokens": number}) == {"max_tokens": number}
+    text = f'{{"prompt_tokens": {number}, "other": {number}}}'
+    assert json.loads(redact_json_text(text)) == {"prompt_tokens": number, "other": CARD_MARK}

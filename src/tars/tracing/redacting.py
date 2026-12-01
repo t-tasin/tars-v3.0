@@ -1,9 +1,9 @@
 """A span exporter that redacts every span before the real exporter sees it.
 
 Whatever a span carries (name, attributes, event names and attributes, link attributes,
-status description, resource attributes), including data added by instrumentation this
-code base does not control, passes through redaction on its way out. Trace ids, span ids,
-trace flags, parent, kind and timestamps are copied unchanged.
+status description, resource attributes, instrumentation scope), including data added by
+instrumentation this code base does not control, passes through redaction on its way out.
+Trace ids, span ids, trace flags, parent, kind and timestamps are copied unchanged.
 
 The wrapper never raises into the SDK. If redacting one span fails, that span is exported
 with every text field replaced by a fixed placeholder and the failure is counted in
@@ -19,6 +19,7 @@ from typing import Any
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from opentelemetry.trace import Link, Status
 
 from tars.core.redaction import redact_json_text, redact_obj, redact_text
@@ -28,6 +29,40 @@ PLACEHOLDER = "[REDACTED:error]"
 
 def _attributes(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
     return redact_obj(dict(attributes or {}))
+
+
+def _redact_scope(scope: InstrumentationScope | None) -> InstrumentationScope | None:
+    """The scope with name, version, schema URL and attributes redacted; None stays None."""
+    if scope is None:
+        return None
+    return InstrumentationScope(
+        redact_text(scope.name),
+        None if scope.version is None else redact_text(scope.version),
+        None if scope.schema_url is None else redact_text(scope.schema_url),
+        _attributes(scope.attributes),
+    )
+
+
+def _placeholder_scope(scope: InstrumentationScope | None) -> InstrumentationScope | None:
+    """The scope for a span whose redaction failed: text redacted if that still works,
+    else replaced; attributes replaced by placeholders. Never raises."""
+    if scope is None:
+        return None
+
+    def text(value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return redact_text(value)
+        except Exception:
+            return PLACEHOLDER
+
+    return InstrumentationScope(
+        text(scope.name) or PLACEHOLDER,
+        text(scope.version),
+        text(scope.schema_url),
+        {str(i): PLACEHOLDER for i, _ in enumerate(scope.attributes or {})},
+    )
 
 
 class _RedactedSpan(ReadableSpan):
@@ -81,7 +116,7 @@ def _redact_span(span: ReadableSpan) -> ReadableSpan:
         status=Status(status.status_code, description),
         start_time=span.start_time,
         end_time=span.end_time,
-        instrumentation_scope=span.instrumentation_scope,
+        instrumentation_scope=_redact_scope(span.instrumentation_scope),
     )
 
 
@@ -108,7 +143,7 @@ def _placeholder_span(span: ReadableSpan) -> ReadableSpan:
         status=Status(status.status_code, None if status.description is None else PLACEHOLDER),
         start_time=span.start_time,
         end_time=span.end_time,
-        instrumentation_scope=span.instrumentation_scope,
+        instrumentation_scope=_placeholder_scope(span.instrumentation_scope),
     )
 
 
