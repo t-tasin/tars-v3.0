@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tars.sandbox import snapshot
+from tars.sandbox import snapshot, workdir
 from tars.sandbox.runner import SandboxWorkDirError, run_attempt
 from tars.sandbox.workdir import (
     SANDBOX_GID,
@@ -42,10 +42,10 @@ def checkout(private: Path) -> Path:
     (repo / "README.txt").write_text("hello\n")
     (repo / "README.txt").chmod(0o644)
     (repo / "run.sh").write_text("#!/bin/sh\n")
-    (repo / "run.sh").chmod(0o750)
-    (repo / "src").mkdir(mode=0o750)
+    (repo / "run.sh").chmod(0o755)
+    (repo / "src").mkdir(mode=0o755)
     (repo / "src" / "a.py").write_text("a\n")
-    (repo / "src" / "a.py").chmod(0o600)
+    (repo / "src" / "a.py").chmod(0o644)
     (repo / ".git").mkdir(mode=0o755)
     (repo / ".git" / "config").write_text("[core]\n")
     (repo / ".git" / "config").chmod(0o644)
@@ -55,14 +55,63 @@ def checkout(private: Path) -> Path:
 # ---- the helper ----
 
 
-def test_prepare_gives_others_read_and_write_and_keeps_the_rest(checkout: Path):
+def test_prepare_adds_write_for_others_where_they_can_already_read(checkout: Path):
     problems = prepare_work_dir(checkout)
     assert problems == []
     assert _mode(checkout) == 0o757
     assert _mode(checkout / "README.txt") == 0o646
-    assert _mode(checkout / "run.sh") == 0o757  # execute for others because the owner has it
+    assert _mode(checkout / "run.sh") == 0o757
     assert _mode(checkout / "src") == 0o757
-    assert _mode(checkout / "src" / "a.py") == 0o606  # no execute where the owner has none
+    assert _mode(checkout / "src" / "a.py") == 0o646  # no execute where the owner has none
+
+
+PRIVATE_FILES = [0o600, 0o400, 0o640, 0o200, 0o620]
+PRIVATE_DIRS = [0o700, 0o750, 0o751, 0o754]
+
+
+@pytest.mark.parametrize("mode", PRIVATE_FILES, ids=oct)
+def test_prepare_leaves_a_file_others_cannot_read_and_reports_it(checkout: Path, mode: int):
+    """A file closed to others (a `.env`, a key; group-readable counts as closed: others still
+    cannot read it) is never handed to the sandbox user."""
+    secret = checkout / ".env"
+    secret.write_text("TOKEN=x\n")
+    secret.chmod(mode)
+    problems = {p.path: p.reason for p in prepare_work_dir(checkout)}
+    assert _mode(secret) == mode
+    assert "others cannot read" in problems[".env"]
+    assert _mode(checkout / "README.txt") == 0o646  # the rest is still prepared
+
+
+@pytest.mark.parametrize("mode", PRIVATE_DIRS, ids=oct)
+def test_prepare_leaves_a_directory_others_cannot_enter_and_does_not_go_in(
+    checkout: Path, mode: int
+):
+    keys = checkout / "keys"
+    keys.mkdir()
+    (keys / "id").write_text("k")
+    (keys / "id").chmod(0o644)
+    keys.chmod(mode)
+    try:
+        problems = {p.path: p.reason for p in prepare_work_dir(checkout)}
+        assert _mode(keys) == mode
+        assert "others cannot read" in problems["keys"]
+        keys.chmod(0o700)
+        assert _mode(keys / "id") == 0o644  # not entered
+    finally:
+        keys.chmod(0o755)
+
+
+def test_the_check_says_private_entries_look_private(checkout: Path):
+    (checkout / ".env").write_text("TOKEN=x\n")
+    (checkout / ".env").chmod(0o600)
+    (checkout / "keys").mkdir(mode=0o700)
+    prepare_work_dir(checkout)
+    with pytest.raises(SandboxWorkDirError) as err:
+        check_work_dir(checkout)
+    text = str(err.value)
+    assert "'.env'" in text and "'keys'" in text
+    assert "look private" in text and "remove them" in text
+    assert "prepare_work_dir" not in text  # running the helper again would not change them
 
 
 def test_prepare_leaves_the_git_directory_as_it_is(checkout: Path):
@@ -138,16 +187,18 @@ def test_prepare_leaves_setid_files_and_special_files_and_reports_them(checkout:
 
 
 def test_prepare_reports_what_it_could_not_open(checkout: Path):
+    # open to others, closed to the owner: the host itself cannot open these
     (checkout / "closed").mkdir()
     (checkout / "closed" / "f").write_text("x")
-    (checkout / "closed").chmod(0o000)
+    (checkout / "closed").chmod(0o005)
     (checkout / "noread").write_text("x")
-    (checkout / "noread").chmod(0o200)
+    (checkout / "noread").chmod(0o004)
     try:
         problems = {p.path: p.reason for p in prepare_work_dir(checkout)}
     finally:
         (checkout / "closed").chmod(0o755)
-    assert "cannot" in problems["closed"] and "cannot" in problems["noread"]
+    assert problems["closed"].startswith("cannot open")
+    assert problems["noread"].startswith("cannot open")
 
 
 def test_prepare_is_bounded_like_the_snapshot(checkout: Path, monkeypatch: pytest.MonkeyPatch):
@@ -247,3 +298,123 @@ async def test_an_attempt_over_a_prepared_checkout_runs(checkout: Path, fake_doc
         fake_docker.settings, run_token=TOKEN, repo_dir=checkout, command=["true"]
     )
     assert "+changed" in result.patch
+
+
+# ---- what the mode bits show beyond read and write ----
+
+
+def test_check_refuses_a_sticky_directory_holding_entries_others_own(checkout: Path):
+    """In a sticky directory only the owner of an entry (or of the directory) may remove or
+    rename it, so uid 10001 could edit but never delete the caller's file there."""
+    shared = checkout / "shared"
+    shared.mkdir()
+    (shared / "f.txt").write_text("x")
+    prepare_work_dir(checkout)
+    shared.chmod(0o1777)
+    with pytest.raises(SandboxWorkDirError, match="sticky") as err:
+        check_work_dir(checkout)
+    assert "shared/f.txt (in a sticky directory)" in str(err.value)
+
+
+def test_check_accepts_an_empty_sticky_directory(checkout: Path):
+    prepare_work_dir(checkout)
+    (checkout / "drop").mkdir()
+    (checkout / "drop").chmod(0o1777)
+    check_work_dir(checkout)
+
+
+def test_check_judges_the_work_directory_itself(checkout: Path):
+    prepare_work_dir(checkout)
+    checkout.chmod(0o755)
+    with pytest.raises(SandboxWorkDirError, match="'\\.'"):
+        check_work_dir(checkout)
+
+
+# ---- the walk's guards, each on its own ----
+
+
+def test_an_entry_on_another_file_system_is_not_entered_or_changed(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A real mount inside the checkout needs root (or a disk image on macOS), so the walk is
+    told the checkout's own device is a different one: every entry then looks mounted."""
+    monkeypatch.setattr(workdir, "_device", lambda fd: -1)
+    problems = {p.path: p.reason for p in prepare_work_dir(checkout)}
+    assert "another file system" in problems["README.txt"]
+    assert _mode(checkout / "README.txt") == 0o644
+    with pytest.raises(SandboxWorkDirError, match="another file system"):
+        check_work_dir(checkout)
+
+
+def _swap_before_open(monkeypatch: pytest.MonkeyPatch, name: str, swap) -> None:
+    """Replace the entry `name` just before the walk opens it, as a racing process could."""
+    real_open = os.open
+    done = []
+
+    def racing_open(path, flags, mode=0o777, *, dir_fd=None):
+        if path == name and dir_fd is not None and not done:
+            done.append(True)
+            swap()
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", racing_open)
+
+
+def test_a_directory_swapped_before_it_is_opened_is_left_alone(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch
+):
+    other = checkout.parent / "other"
+    other.mkdir(mode=0o755)
+
+    def swap() -> None:
+        (checkout / "src").rename(checkout.parent / "src-old")
+        other.rename(checkout / "src")
+
+    _swap_before_open(monkeypatch, "src", swap)
+    problems = {p.path: p.reason for p in prepare_work_dir(checkout)}
+    assert "changed while being read" in problems["src"]
+    assert _mode(checkout / "src") == 0o755
+
+
+def test_a_file_swapped_before_it_is_opened_is_left_alone(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch
+):
+    other = checkout.parent / "other.txt"
+    other.write_text("not from the listing")
+    other.chmod(0o644)
+
+    def swap() -> None:
+        (checkout / "README.txt").rename(checkout.parent / "readme-old")
+        other.rename(checkout / "README.txt")
+
+    _swap_before_open(monkeypatch, "README.txt", swap)
+    problems = {p.path: p.reason for p in prepare_work_dir(checkout)}
+    assert "changed while being read" in problems["README.txt"]
+    assert _mode(checkout / "README.txt") == 0o644
+
+
+@pytest.mark.parametrize("which", ["prepare", "check"])
+def test_the_walk_has_a_deadline(checkout: Path, monkeypatch: pytest.MonkeyPatch, which: str):
+    prepare_work_dir(checkout)
+    monkeypatch.setattr(snapshot, "SNAPSHOT_TIMEOUT_S", 0.0)
+    with pytest.raises(SandboxWorkDirError, match="too much time"):
+        (prepare_work_dir if which == "prepare" else check_work_dir)(checkout)
+
+
+@pytest.mark.parametrize("which", ["prepare", "check"])
+def test_the_walk_has_a_depth_cap(checkout: Path, monkeypatch: pytest.MonkeyPatch, which: str):
+    (checkout / "a" / "b" / "c" / "d").mkdir(parents=True)
+    prepare_work_dir(checkout)
+    monkeypatch.setattr(snapshot, "MAX_DEPTH", 2)
+    with pytest.raises(SandboxWorkDirError, match="deeply"):
+        (prepare_work_dir if which == "prepare" else check_work_dir)(checkout)
+
+
+@pytest.mark.parametrize("which", ["prepare", "check"])
+def test_the_walk_has_a_directory_cap(checkout: Path, monkeypatch: pytest.MonkeyPatch, which: str):
+    for name in ("a", "b", "c"):
+        (checkout / name).mkdir()
+    prepare_work_dir(checkout)
+    monkeypatch.setattr(snapshot, "MAX_DIRS", 2)
+    with pytest.raises(SandboxWorkDirError, match="too many directories"):
+        (prepare_work_dir if which == "prepare" else check_work_dir)(checkout)

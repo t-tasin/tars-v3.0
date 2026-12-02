@@ -5,23 +5,31 @@ a bind mount keeps the host's owners and modes, so that user can create files in
 others may write to but cannot change a file the host user owns with mode 0644. (Docker Desktop
 and similar file sharing map owners loosely and hide this.)
 
-`prepare_work_dir` is for the caller, before an attempt: it opens up the modes inside a checkout
-for "others", which includes the sandbox user. That makes the files writable by every local
-user who can reach them, so it refuses unless the checkout's parent directory belongs to this
-user and nobody else may enter it (mode 0700).
+`prepare_work_dir` is for the caller, before an attempt. It only adds write for "others" (which
+includes the sandbox user) where others can already read: an entry its owner closed to others
+looks private (a `.env`, a key) and is left exactly as it is and reported. The files it opens
+become writable by every local user who can reach them, so it refuses unless the checkout's
+parent directory belongs to this user and nobody else may enter it (mode 0700).
 
 `check_work_dir` is what `run_attempt` calls first: it refuses a checkout in which the sandbox
-user, judged by owners and mode bits alone, could not change something.
+user, judged by owners and mode bits, could not read and change something. Passing it is
+necessary, not sufficient: see `writable_by_sandbox` for what is not judged.
 
 Both walk the tree the way the snapshot does: descriptor-relative, never through a link,
 never into the git directory or a name a file system could treat as one, and within the
 snapshot's caps on entries, directories, depth and time (read when called).
+
+Accepted limits. A file with more than one hard link is never prepared (another name for it
+may be outside the checkout), so the check always refuses it. The walk follows the
+descriptors it opened, so a process with the caller's own rights that renames a directory
+out of the tree, or moves something into it, while the walk runs can get modes changed on
+what it moved; such a process could change those modes itself.
 """
 
 import os
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,21 +51,41 @@ NAMED_IN_ERROR = 5
 PARENT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
 
 
-def writable_by_sandbox(uid: int, gid: int, mode: int, *, is_dir: bool) -> bool:
-    """Whether the sandbox user may change an entry, judged the way the kernel picks the class
-    of mode bits: the owner's bits if it owns the entry, else the group's bits if the entry's
-    group is SANDBOX_GID, else the others' bits. A file needs read and write (to be edited), a
-    directory read, write and search. Supplementary groups are not considered (the image gives
-    the user none), nor are ACLs or a remapped user namespace: this may refuse an entry that
-    would in fact have been writable, never the other way round."""
+def _sandbox_bits(uid: int, gid: int, mode: int) -> int:
+    """The class of mode bits the kernel applies to the sandbox user: the owner's bits if it
+    owns the entry, else the group's bits if the entry's group is SANDBOX_GID, else the
+    others' bits."""
     if uid == SANDBOX_UID:
-        bits = (mode >> 6) & 0o7
-    elif gid == SANDBOX_GID:
-        bits = (mode >> 3) & 0o7
-    else:
-        bits = mode & 0o7
+        return (mode >> 6) & 0o7
+    if gid == SANDBOX_GID:
+        return (mode >> 3) & 0o7
+    return mode & 0o7
+
+
+def readable_by_sandbox(uid: int, gid: int, mode: int, *, is_dir: bool) -> bool:
+    """Read for a file; read and search for a directory (see `_sandbox_bits`)."""
+    need = 0o5 if is_dir else 0o4
+    return _sandbox_bits(uid, gid, mode) & need == need
+
+
+def writable_by_sandbox(uid: int, gid: int, mode: int, *, is_dir: bool) -> bool:
+    """Whether the mode bits let the sandbox user change an entry: read and write for a file
+    (to edit it), read, write and search for a directory, in the class `_sandbox_bits` picks.
+
+    This judges owner, group and mode bits only. It does not see ACLs (a named-user entry can
+    deny uid 10001 what the others bits allow), immutable or append-only flags, read-only
+    mounts, security labels, supplementary groups, or a user namespace that maps uid 10001 to
+    someone else. Any of these can make the answer wrong in either direction, so a True here
+    is necessary for the attempt to change the entry, not sufficient."""
     need = 0o7 if is_dir else 0o6
-    return bits & need == need
+    return _sandbox_bits(uid, gid, mode) & need == need
+
+
+def _others_can_read(mode: int, is_dir: bool) -> bool:
+    """Others may read a file, or read and search a directory. Group bits do not count: a file
+    readable by its group but not by others is closed to others."""
+    need = 0o005 if is_dir else 0o004
+    return mode & need == need
 
 
 @dataclass(frozen=True)
@@ -66,6 +94,7 @@ class _Entry:
     name: str
     path: str  # relative to the checkout
     st: os.stat_result  # never through a link
+    parent: os.stat_result  # the directory that holds it
     fd: int | None  # for a directory that was entered: its descriptor, open during the visit
     problem: str  # why a directory was not entered or an entry was left alone, else ''
 
@@ -91,11 +120,19 @@ def _open_checkout(path: Path) -> tuple[int, int]:
     return parent, top
 
 
-def _entries(top: int) -> Iterator[_Entry]:
+PRIVATE = "private"  # the problem of a directory the walk was told not to enter
+
+
+def _device(fd: int) -> int:
+    return os.fstat(fd).st_dev
+
+
+def _entries(top: int, may_enter: Callable[[os.stat_result], bool]) -> Iterator[_Entry]:
     """Every entry below `top`, a directory before its contents. Links and special files are
     yielded, never followed or opened. A git-like name is neither yielded nor entered. An entry
-    on another file system (a mount point) is yielded with a problem and not entered."""
-    root = os.fstat(top)
+    on another file system (a mount point) is yielded with a problem and not entered, and so is
+    a directory `may_enter` refuses (problem PRIVATE)."""
+    root_dev = _device(top)
     deadline = time.monotonic() + limits.SNAPSHOT_TIMEOUT_S
     counts = {"entries": 0, "dirs": 0}
 
@@ -105,6 +142,7 @@ def _entries(top: int) -> Iterator[_Entry]:
         counts["dirs"] += 1
         if counts["dirs"] > limits.MAX_DIRS:
             raise SandboxWorkDirError("work directory holds too many directories")
+        here = os.fstat(dfd)
         with os.scandir(dfd) as it:
             while (item := next(it, None)) is not None:
                 counts["entries"] += 1
@@ -117,24 +155,30 @@ def _entries(top: int) -> Iterator[_Entry]:
                     continue
                 path = f"{rel}/{name}" if rel else name
                 st = item.stat(follow_symlinks=False)
-                if st.st_dev != root.st_dev and not stat.S_ISLNK(st.st_mode):
-                    yield _Entry(dfd, name, path, st, None, "on another file system")
+
+                def entry(st: os.stat_result, fd: int | None, problem: str) -> _Entry:
+                    return _Entry(dfd, name, path, st, here, fd, problem)  # noqa: B023
+
+                if st.st_dev != root_dev and not stat.S_ISLNK(st.st_mode):
+                    yield entry(st, None, "on another file system")
                     continue
                 if not stat.S_ISDIR(st.st_mode):
-                    yield _Entry(dfd, name, path, st, None, "")
+                    yield entry(st, None, "")
+                    continue
+                if not may_enter(st):
+                    yield entry(st, None, PRIVATE)
                     continue
                 try:
                     fd = os.open(name, DIR_FLAGS, dir_fd=dfd)
                 except OSError as e:
-                    why = f"cannot open ({os.strerror(e.errno or 0)})"
-                    yield _Entry(dfd, name, path, st, None, why)
+                    yield entry(st, None, f"cannot open ({os.strerror(e.errno or 0)})")
                     continue
                 try:
                     opened = os.fstat(fd)
                     if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
-                        yield _Entry(dfd, name, path, st, None, "changed while being read")
+                        yield entry(st, None, "changed while being read")
                         continue
-                    yield _Entry(dfd, name, path, opened, fd, "")
+                    yield entry(opened, fd, "")
                     yield from walk(fd, path, depth + 1)
                 finally:
                     os.close(fd)
@@ -142,9 +186,12 @@ def _entries(top: int) -> Iterator[_Entry]:
     yield from walk(top, "", 0)
 
 
+CLOSED_TO_OTHERS = "others cannot read it, so it looks private; not changed"
+
+
 def _opened_up(mode: int, is_dir: bool) -> int:
-    """Others get read and write, and search or execute on a directory or where the owner
-    has execute. Nothing else changes."""
+    """For an entry others can already read: others also get write, and search or execute on
+    a directory or where the owner has execute. Nothing else changes."""
     extra = 0o006 | (0o001 if is_dir or mode & stat.S_IXUSR else 0)
     return stat.S_IMODE(mode) | extra
 
@@ -155,6 +202,8 @@ def _chmod_file(entry: _Entry) -> str:
         return "has other hard links (one may be outside the checkout); not changed"
     if entry.st.st_mode & (stat.S_ISUID | stat.S_ISGID):
         return "set-user or set-group id; not changed"
+    if not _others_can_read(entry.st.st_mode, False):
+        return CLOSED_TO_OTHERS
     try:
         fd = os.open(entry.name, FILE_FLAGS | os.O_NOCTTY, dir_fd=entry.dfd)
     except OSError as e:
@@ -163,6 +212,8 @@ def _chmod_file(entry: _Entry) -> str:
         st = os.fstat(fd)
         if (st.st_dev, st.st_ino) != (entry.st.st_dev, entry.st.st_ino) or st.st_nlink > 1:
             return "changed while being read; not changed"
+        if not _others_can_read(st.st_mode, False):
+            return CLOSED_TO_OTHERS
         os.fchmod(fd, _opened_up(st.st_mode, False))
     except OSError as e:
         return f"cannot change mode ({os.strerror(e.errno or 0)})"
@@ -180,21 +231,30 @@ def _chmod_dir(fd: int) -> str:
 
 
 def prepare_work_dir(path: Path) -> list[SkippedPath]:
-    """Make an existing checkout writable by the sandbox user, without root.
+    """Make an existing checkout writable by the sandbox user, without root, where its owner
+    already lets others read.
 
     Refuses (`SandboxWorkDirError`, nothing changed) unless `path` is a plain absolute path to
     a real directory whose parent belongs to the current user and is closed to group and
     others (mode 0700): the files become writable by "others", and that parent is what keeps
-    other local users out. Then every directory gets o+rwx and every regular file o+rw (and
-    o+x where the owner has u+x); group and owner bits are left alone.
+    other local users out. Then every directory others can read and search gets o+w, and every
+    regular file others can read gets o+w (and o+x where the owner has u+x); nothing else
+    changes. A cap or the deadline hit partway raises after some modes were already changed.
 
-    Left as they are, never opened: the checkout's git directory and anything with a git-like
-    name (the attempt has no need to write them and the host never reads them back), links
-    (never followed, so nothing outside the checkout is reached through one), and directories
-    on another file system. Left as they are and reported: special files, set-id files, files
-    with more than one hard link (the other name may be outside the checkout), and what cannot
-    be opened or changed. The list returned holds what was reported (bounded like the
-    snapshot's skipped list); an empty list means everything was opened up.
+    Left as they are and reported: a file others cannot read, and a directory others cannot
+    read and search (it is not entered either). Readable by the group but not by others counts
+    as closed. These look private and are not handed to the code that runs in the sandbox; the
+    check before an attempt then refuses them, so the caller removes them from the work
+    directory or opens them deliberately. Also left and reported: special files, set-id files,
+    files with more than one hard link (the other name may be outside the checkout; such a
+    file is therefore always refused by the check), entries on another file system, and what
+    cannot be opened or changed.
+
+    Left as they are, never opened and not reported: the checkout's git directory and anything
+    with a git-like name (the attempt has no need to write them and the host never reads them
+    back), and links (never followed, so nothing outside the checkout is reached through one).
+    The list returned holds what was reported (bounded like the snapshot's skipped list); an
+    empty list means everything was prepared.
     """
     parent, top = _open_checkout(path)
     try:
@@ -214,12 +274,17 @@ def prepare_work_dir(path: Path) -> list[SkippedPath]:
             else:
                 dropped += 1
 
+        if not _others_can_read(os.fstat(top).st_mode, True):
+            report("", CLOSED_TO_OTHERS)
+            return problems
         if problem := _chmod_dir(top):
             report("", problem)
         try:
-            for entry in _entries(top):
+            for entry in _entries(top, lambda st: _others_can_read(st.st_mode, True)):
                 kind = entry.st.st_mode
-                if entry.problem:
+                if entry.problem == PRIVATE:
+                    report(entry.path, CLOSED_TO_OTHERS)
+                elif entry.problem:
                     report(entry.path, f"{entry.problem}; not changed")
                 elif entry.fd is not None:
                     if problem := _chmod_dir(entry.fd):
@@ -241,51 +306,95 @@ def prepare_work_dir(path: Path) -> list[SkippedPath]:
         os.close(parent)
 
 
+def _sticky_blocks(entry: _Entry) -> bool:
+    """In a sticky directory that uid 10001 does not own, it cannot remove or rename an entry
+    it does not own."""
+    return bool(
+        entry.parent.st_mode & stat.S_ISVTX
+        and entry.parent.st_uid != SANDBOX_UID
+        and entry.st.st_uid != SANDBOX_UID
+    )
+
+
 def check_work_dir(path: Path) -> None:
     """Refuse (`SandboxWorkDirError`) a work directory in which the sandbox user could not
-    change something: the directory itself, or an existing directory or regular file in it,
-    judged by `writable_by_sandbox`. A directory that cannot be looked into is refused too.
-    Links and special files are not judged (a link's own mode means nothing, and the attempt
-    may replace either if their directory is writable); nor is the git directory, which the
-    attempt does not need to write."""
+    read and change something, judged by owners and mode bits (`writable_by_sandbox`): the
+    directory itself, or an existing directory or regular file in it. Refused too: an entry in
+    a sticky directory that uid 10001 could edit but not remove or rename, a directory the
+    host cannot look into, an entry on another file system. An entry the sandbox user cannot
+    even read looks private and is named separately: it should be removed from the work
+    directory, or opened deliberately; `prepare_work_dir` leaves such entries alone.
+
+    Not judged: links and special files (a link's own mode means nothing, and the attempt may
+    replace either if their directory is writable), the git directory (the attempt does not
+    need to write it), and everything mode bits do not show (see `writable_by_sandbox`). A
+    passed check is necessary for the attempt to change the tree, not sufficient."""
     parent, top = _open_checkout(path)
     try:
         os.close(parent)
         root = os.fstat(top)
-        bad: list[str] = []
+        groups: dict[str, list[str]] = {"private": [], "unwritable": [], "other": []}
         count = 0
 
-        def refuse(where: str) -> None:
+        def refuse(group: str, where: str) -> None:
             nonlocal count
             count += 1
-            if len(bad) < NAMED_IN_ERROR:
-                bad.append(where)
+            if len(groups[group]) < NAMED_IN_ERROR:
+                groups[group].append(where)
 
-        if not writable_by_sandbox(root.st_uid, root.st_gid, root.st_mode, is_dir=True):
-            refuse(".")
+        def judge(where: str, st: os.stat_result, is_dir: bool) -> None:
+            if not readable_by_sandbox(st.st_uid, st.st_gid, st.st_mode, is_dir=is_dir):
+                refuse("private", where)
+            elif not writable_by_sandbox(st.st_uid, st.st_gid, st.st_mode, is_dir=is_dir):
+                refuse("unwritable", where)
+
+        judge(".", root, True)
+
+        def may_enter(st: os.stat_result) -> bool:
+            return readable_by_sandbox(st.st_uid, st.st_gid, st.st_mode, is_dir=True)
+
         try:
-            for entry in _entries(top):
+            for entry in _entries(top, may_enter):
                 kind = entry.st.st_mode
-                if entry.problem:
-                    refuse(f"{entry.path} ({entry.problem})")
+                if entry.problem == PRIVATE:
+                    refuse("private", entry.path)
+                elif entry.problem:
+                    refuse("other", f"{entry.path} ({entry.problem})")
                 elif stat.S_ISDIR(kind) or stat.S_ISREG(kind):
-                    is_dir = stat.S_ISDIR(kind)
-                    if not writable_by_sandbox(
-                        entry.st.st_uid, entry.st.st_gid, kind, is_dir=is_dir
-                    ):
-                        refuse(entry.path)
+                    judge(entry.path, entry.st, stat.S_ISDIR(kind))
+                    if _sticky_blocks(entry):
+                        refuse("other", f"{entry.path} (in a sticky directory)")
         except OSError as e:
             raise SandboxWorkDirError(
                 f"the work directory cannot be read ({os.strerror(e.errno or 0)})"
             ) from e
         if count:
-            names = ", ".join(repr(b) for b in bad)
-            more = f" and {count - len(bad)} more" if count > len(bad) else ""
-            raise SandboxWorkDirError(
-                f"the sandbox user (uid {SANDBOX_UID}) could not change {count} entries of the "
-                f"work directory, judged by owner and mode: {names}{more}. Run prepare_work_dir "
-                "on the checkout first (its parent must be mode 0700), or give the entries to "
-                f"uid {SANDBOX_UID}"
-            )
+            raise SandboxWorkDirError(_refusal(count, groups))
     finally:
         os.close(top)
+
+
+def _refusal(count: int, groups: dict[str, list[str]]) -> str:
+    def names(group: str) -> str:
+        return ", ".join(repr(x) for x in groups[group])
+
+    named = sum(len(g) for g in groups.values())
+    parts = [
+        f"the sandbox user (uid {SANDBOX_UID}) could not use {count} entries of the work "
+        "directory, judged by owner and mode bits"
+        + (f" ({count - named} not named)" if count > named else "")
+    ]
+    if groups["private"]:
+        parts.append(
+            f"these look private (the sandbox user cannot read them): {names('private')}; "
+            "remove them from the work directory, or open them to others deliberately"
+        )
+    if groups["unwritable"]:
+        parts.append(
+            f"these are readable but not writable: {names('unwritable')}; run "
+            f"prepare_work_dir on the checkout (its parent must be mode 0700) or give them "
+            f"to uid {SANDBOX_UID}"
+        )
+    if groups["other"]:
+        parts.append(f"these cannot be used as they are: {names('other')}")
+    return ". ".join(parts)
