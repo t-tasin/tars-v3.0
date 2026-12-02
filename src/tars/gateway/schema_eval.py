@@ -57,7 +57,8 @@ number equals nothing and satisfies no bound or `multipleOf`.
 Metering. Every charge is made before the work it pays for, and is an upper bound on that
 work's cost in units of the costliest step measured (see `schema_check.VALIDATION_BUDGET`):
 
-- the scan: two steps per array or object plus one per four entries in it; one more per
+- the scan: two steps per array or object, plus one per four entries of an array or one per
+  two entries of an object (its keys are checked as well as its values); one more per
   string that is not ASCII and one per 1,024 of its characters (the encoding check);
 - two steps per subschema applied to a value, plus one per keyword in it, plus one per type
   name after the first in a `type` list;
@@ -293,7 +294,8 @@ class _Evaluator:
         `value_not_json`: a number that is not finite (NaN, an infinity), an integer of more
         than `MAX_NUMBER_CHARS` digits, or a string (value or key) with a lone surrogate.
         `value_too_deep`: arrays and objects nested deeper than `max_depth`.
-        Charged before each container is read: two steps plus one per four entries; a string
+        Charged before each container is read: two steps plus one per four entries of an
+        array, or one per two entries of an object (whose keys are checked too); a string
         that is not ASCII costs one more step, plus one per 1,024 characters (the encoding
         check)."""
         stack: list[tuple[Any, int]] = [([value], 0)]  # a wrapper, so the root is an entry
@@ -301,13 +303,14 @@ class _Evaluator:
             container, depth = stack.pop()
             if max_depth is not None and depth > max_depth:
                 return TOO_DEEP
-            self.charge(2 + len(container) // 4)
             if isinstance(container, dict):
+                self.charge(2 + len(container) // 2)  # each key is also looked at
                 for key in container:
                     if not self._returnable_text(key):
                         return NOT_JSON
                 items = container.values()
             else:
+                self.charge(2 + len(container) // 4)
                 items = container
             for item in items:
                 if isinstance(item, float):

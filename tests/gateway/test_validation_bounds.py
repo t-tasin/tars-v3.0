@@ -330,19 +330,68 @@ def test_the_costliest_shapes_stop_at_the_budget_within_the_caps(name):
     assert elapsed < GENEROUS_SECONDS and peak < PEAK_BYTES
 
 
+def wide_object(value: str) -> str:
+    """One object with as many short keys as fit the byte cap."""
+    n = (CAP - 2) // (len(value) + 10)
+    return "{" + ",".join(f'"{i:06d}":{value}' for i in range(n)) + "}"
+
+
+# Shapes whose cost is mostly the scan, which is charged per container and per entry.
+SCANNED = {
+    "wide-object-of-integers": lambda: (True, wide_object("1")),
+    "wide-object-of-empty-arrays": lambda: (True, wide_object("[]")),
+    "integer-list": lambda: ({"type": "object"}, fill("0")),
+    "small-objects": lambda: ({"type": "object"}, fill('{"k":0}')),
+    "one-key-objects-in-lists": lambda: ({"type": "object"}, fill('[{"k":[]}]')),
+}
+
+# A fixed piece of plain Python work and its best time on the machine the cost per step was
+# measured on (13.8 to 14.7 ms over runs). A machine that runs it more than a quarter slower
+# scales the limit below by how much slower it is; within that, the limit is not scaled, so
+# that the noise of this measurement does not loosen it.
+REFERENCE_SECONDS = 14.0e-3
+
+
+def reference_work() -> int:
+    n = 0
+    for x in [0, "a", [], {}] * 50_000:
+        if isinstance(x, float):
+            n -= 1
+        elif isinstance(x, int):
+            n += 1
+        elif isinstance(x, str):
+            n += x.isascii()
+    return n
+
+
+def best_seconds(work, runs: int = 5) -> float:
+    best = 1e9
+    for _ in range(runs):
+        started = time.perf_counter()
+        work()
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
 def test_no_known_shape_costs_more_per_step_than_the_budget_assumes():
-    """The budget was derived from the cost of a step on the costliest shapes. Best of three,
-    with three times slack for a slower machine: a failure means a charge is too low for the
-    work it pays for (or the machine is far slower than the one the figure came from)."""
-    for name, make in {**WORST, **{k: HOSTILE[k] for k in ("anyof-1990-string",)}}.items():
+    """The budget was derived from the cost of a step on the costliest shapes. Best of five,
+    with 30% slack (scaled up on a much slower machine than the one the figure came from), so
+    a shape that costs 1.35 times the figure per step fails here: a failure means a charge is
+    too low for the work it pays for."""
+    slower = best_seconds(reference_work) / REFERENCE_SECONDS
+    slower = slower if slower > 1.25 else 1.0
+    limit = 1.3 * MEASURED_SECONDS_PER_STEP * slower
+    shapes = {**WORST, **SCANNED, "anyof-1990-string": HOSTILE["anyof-1990-string"]}
+    for name, make in shapes.items():
         schema, text = make()
         data = _parse(text)
-        best = 1e9
-        for _ in range(3):
-            started = time.perf_counter()
-            r = evaluate(schema, data, budget=VALIDATION_BUDGET, max_depth=MAX_OUTPUT_DEPTH)
-            best = min(best, time.perf_counter() - started)
-        assert best / r.steps_used < 3 * MEASURED_SECONDS_PER_STEP, name
+
+        def run(schema=schema, data=data):
+            return evaluate(schema, data, budget=VALIDATION_BUDGET, max_depth=MAX_OUTPUT_DEPTH)
+
+        steps = run().steps_used
+        best = best_seconds(run)
+        assert best / steps < limit, (name, best / steps)
 
 
 def test_the_budget_allows_a_large_ordinary_answer():
