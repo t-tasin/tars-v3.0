@@ -345,11 +345,24 @@ SCANNED = {
     "one-key-objects-in-lists": lambda: ({"type": "object"}, fill('[{"k":[]}]')),
 }
 
-# A fixed piece of plain Python work and its best time on the machine the cost per step was
-# measured on (13.8 to 14.7 ms over runs). A machine that runs it more than a quarter slower
-# scales the limit below by how much slower it is; within that, the limit is not scaled, so
-# that the noise of this measurement does not loosen it.
+# A fixed piece of plain Python work, timed next to each shape so that both see the same
+# machine at the same moment. On the machine the cost per step was measured on (Apple M1 Pro,
+# Python 3.12) it takes 14.0 ms, so the budget assumes a step costs at most
+# MEASURED_SECONDS_PER_STEP / REFERENCE_SECONDS = 25.0e-6 of one run of it.
+#
+# Times are the thread's processor time, so a wait for a core while other processes run is not
+# counted; a ratio of two times on one clock does not depend on how that clock counts (on
+# that machine, processor time reads about a third above wall time). Measured ratios, best of
+# five: the costliest shape (`integer-list`, the one the
+# figure came from) 23.6e-6 to 24.6e-6, whether the machine was idle or had 20 busy processes
+# on its 10 cores; with object keys charged a quarter step instead of half,
+# `wide-object-of-integers` rises to 32.6e-6 to 33.9e-6. The limit, 1.15 times the assumption
+# (28.75e-6), sits between the two. Charging a list of type names once instead of per name
+# raises `type-list-matching-last` only to 25.9e-6, inside the limit, so that charge is pinned
+# by its own test in test_schema_eval.py.
 REFERENCE_SECONDS = 14.0e-3
+ASSUMED_RATIO = MEASURED_SECONDS_PER_STEP / REFERENCE_SECONDS
+RATIO_LIMIT = 1.15 * ASSUMED_RATIO
 
 
 def reference_work() -> int:
@@ -364,23 +377,27 @@ def reference_work() -> int:
     return n
 
 
-def best_seconds(work, runs: int = 5) -> float:
-    best = 1e9
+def cpu_seconds(work) -> float:
+    """The processor time this thread spent on `work`: time the thread waited for a core
+    while other processes ran is not counted."""
+    started = time.thread_time()
+    work()
+    return time.thread_time() - started
+
+
+def interleaved_best(work, runs: int = 5) -> tuple[float, float]:
+    """Best times of `work` and of the reference, run in turn."""
+    best_work = best_reference = 1e9
     for _ in range(runs):
-        started = time.perf_counter()
-        work()
-        best = min(best, time.perf_counter() - started)
-    return best
+        best_reference = min(best_reference, cpu_seconds(reference_work))
+        best_work = min(best_work, cpu_seconds(work))
+    return best_work, best_reference
 
 
 def test_no_known_shape_costs_more_per_step_than_the_budget_assumes():
-    """The budget was derived from the cost of a step on the costliest shapes. Best of five,
-    with 30% slack (scaled up on a much slower machine than the one the figure came from), so
-    a shape that costs 1.35 times the figure per step fails here: a failure means a charge is
-    too low for the work it pays for."""
-    slower = best_seconds(reference_work) / REFERENCE_SECONDS
-    slower = slower if slower > 1.25 else 1.0
-    limit = 1.3 * MEASURED_SECONDS_PER_STEP * slower
+    """The budget was derived from the cost of a step on the costliest shape. Each shape's
+    cost per step, as a fraction of the reference run next to it, must stay within the limit
+    above: a failure means a charge is too low for the work it pays for."""
     shapes = {**WORST, **SCANNED, "anyof-1990-string": HOSTILE["anyof-1990-string"]}
     for name, make in shapes.items():
         schema, text = make()
@@ -390,8 +407,9 @@ def test_no_known_shape_costs_more_per_step_than_the_budget_assumes():
             return evaluate(schema, data, budget=VALIDATION_BUDGET, max_depth=MAX_OUTPUT_DEPTH)
 
         steps = run().steps_used
-        best = best_seconds(run)
-        assert best / steps < limit, (name, best / steps)
+        best, reference = interleaved_best(run)
+        ratio = best / steps / reference
+        assert ratio < RATIO_LIMIT, (name, ratio, RATIO_LIMIT)
 
 
 def test_the_budget_allows_a_large_ordinary_answer():
