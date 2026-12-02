@@ -10,6 +10,7 @@ import pytest
 
 from tars.sandbox import runner, snapshot
 from tars.sandbox.runner import SandboxWorkDirError, run_attempt
+from tars.sandbox.workdir import prepare_work_dir
 from tests.sandbox.conftest import FakeDocker
 
 TOKEN = "tars_rt_0123456789abcdef"
@@ -147,6 +148,8 @@ async def test_nothing_outside_is_touched_through_a_link(
         import subprocess
 
         subprocess.run(["sh", "-c", script], cwd=tmp_repo, check=True)  # noqa: ASYNC221
+        # the caller prepares the checkout as it now is; the link inside is not followed
+        prepare_work_dir(tmp_repo)
         fake_docker.sandbox_runs(LEGIT)
     else:
         fake_docker.sandbox_runs(script + "\n" + LEGIT)

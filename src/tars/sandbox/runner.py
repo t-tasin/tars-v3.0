@@ -23,6 +23,7 @@ from tars.sandbox.snapshot import (
     SkippedPath,
     snapshot,
 )
+from tars.sandbox.workdir import SANDBOX_UID, check_work_dir, prepare_work_dir
 
 __all__ = [
     "SandboxEnvironmentError",
@@ -31,11 +32,11 @@ __all__ = [
     "SkippedPath",
     "docker_forwarder_args",
     "docker_run_args",
+    "prepare_work_dir",
     "reap_orphans",
     "run_attempt",
 ]
 
-SANDBOX_UID = 10001
 MAX_LOG_BYTES = 1024 * 1024
 MAX_PATCH_BYTES = 64 * 1024 * 1024
 MIN_GIT = (2, 32)
@@ -431,6 +432,12 @@ async def run_attempt(
     modes, content, `.git`), so nobody may run git, a build or a script inside it afterwards:
     use the returned patch. `repo_dir` must be a real directory, not a link.
 
+    The container runs as uid 10001, and on Linux a bind mount keeps the host's owners and
+    modes, so before anything is created the work directory is checked (`check_work_dir`): if
+    that user could not change the directory or an existing entry in it, judged by owner and
+    mode bits, the attempt is refused with `SandboxWorkDirError`. `prepare_work_dir` makes a
+    checkout pass, without root; the runner never does it itself.
+
     Each attempt gets its own internal network and its own egress forwarder, both removed when
     it ends, so attempts cannot reach each other. The container is killed at the wall-clock limit.
 
@@ -447,6 +454,7 @@ async def run_attempt(
     s = s.checked()
     check_git_version()
     repo_dir = _checked_work_dir(repo_dir)
+    await asyncio.to_thread(check_work_dir, repo_dir)
     state = Path(tempfile.mkdtemp(prefix="tars-sandbox-"))
     try:
         git = _HostGit(state)

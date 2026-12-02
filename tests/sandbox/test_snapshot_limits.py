@@ -10,6 +10,7 @@ import pytest
 from tars.sandbox import snapshot
 from tars.sandbox.runner import SandboxWorkDirError, run_attempt
 from tars.sandbox.snapshot import IgnoreRules, is_git_like
+from tars.sandbox.workdir import prepare_work_dir
 from tests.sandbox.conftest import FakeDocker
 from tests.sandbox.test_snapshot import TOKEN, _files, _git, _run, _skipped
 
@@ -174,6 +175,7 @@ async def test_a_lookalike_never_reaches_the_patch_and_keeps_tracked_siblings(
     (tmp_repo / "src" / "app.py").write_text("one\n")
     _git(tmp_repo, "add", "-A")
     _git(tmp_repo, "commit", "-qm", "src")
+    prepare_work_dir(tmp_repo)
     fake_docker.sandbox_runs(
         # single quotes: the shell must not expand the `$` in a stream-style name
         f"mkdir './{name}' './{name}/hooks'; echo evil > './{name}/hooks/post'\n"
@@ -200,6 +202,7 @@ async def test_an_entry_named_like_git_does_not_drop_tracked_siblings(
     (tmp_repo / "src" / "lib.py").write_text("lib\n")
     _git(tmp_repo, "add", "-A")
     _git(tmp_repo, "commit", "-qm", "src")
+    prepare_work_dir(tmp_repo)
     result = await _run(fake_docker, tmp_repo, "echo x > src/.GIT; echo two >> src/app.py\n")
     assert _files(result) == {"src/app.py"}
     assert "deleted file" not in result.patch

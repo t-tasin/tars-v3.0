@@ -4,6 +4,7 @@ development check (Docker Desktop, OrbStack); the acceptance run is on the sandb
 
 import asyncio
 import json
+import platform
 import secrets
 import tempfile
 import time
@@ -281,6 +282,24 @@ def test_attempt_changes_come_back_as_a_patch(attempt_settings, attempt, workspa
     assert "+changed" in result.patch and "b/added.txt" in result.patch
     assert ".home" not in result.patch
     assert "changed" in (workspace / "README.txt").read_text()
+
+
+def test_a_file_the_host_cannot_read_is_reported_not_dropped(
+    attempt_settings, attempt, workspace
+):  # CORE-19
+    """A file the attempt writes with umask 077 belongs to the sandbox user. Where the host
+    sees real owners (Linux) it cannot read it: it must be in `skipped`, never silently gone.
+    File sharing that maps owners (Docker Desktop, OrbStack) lets the host read it instead."""
+    result = attempt(
+        attempt_settings, ["sh", "-ec", "umask 077; echo hidden > private.txt; echo ok > open.txt"]
+    )
+    assert result.exit_code == 0, result.logs
+    assert "b/open.txt" in result.patch
+    skipped = {p.path: p.reason for p in result.skipped}
+    assert ("b/private.txt" in result.patch) != ("private.txt" in skipped)
+    if platform.system() == "Linux":
+        assert skipped["private.txt"].startswith("cannot open"), skipped
+        assert "hidden" not in result.patch
 
 
 # ---- attempts, the forwarder and leftovers ----

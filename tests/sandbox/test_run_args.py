@@ -12,6 +12,7 @@ from tars.sandbox.runner import (
     run_attempt,
 )
 from tars.sandbox.settings import SandboxSettings
+from tars.sandbox.workdir import prepare_work_dir
 from tests.sandbox.conftest import FakeDocker
 
 TOKEN = "tars_rt_0123456789abcdef"
@@ -210,6 +211,7 @@ async def test_patch_includes_files_the_attempt_created(
     tmp_repo: Path, fake_docker: FakeDocker
 ):  # CORE-19
     (tmp_repo / "before.txt").write_text("present before the attempt\n")
+    prepare_work_dir(tmp_repo)
     fake_docker.sandbox_runs("echo brand new > new.txt; rm before.txt")
     result = await run_attempt(
         fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]

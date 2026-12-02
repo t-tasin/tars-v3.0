@@ -21,6 +21,7 @@ import pytest
 
 from tars.sandbox.runner import SandboxResult, run_attempt
 from tars.sandbox.settings import SandboxSettings
+from tars.sandbox.workdir import prepare_work_dir
 
 REPO = Path(__file__).resolve().parents[2]
 IMAGE_DIR = REPO / "deploy" / "images" / "sandbox"
@@ -190,7 +191,8 @@ def targets(escape_id: str, fake_gateway_image: str) -> Iterator[Targets]:
 
 
 def make_repo(parent: Path) -> Path:
-    """A git repository with a plain remote URL, writable by the sandbox user."""
+    """A git repository with a plain remote URL, made writable by the sandbox user the way a
+    caller does it. `parent` must be private to this user (a temporary directory is)."""
     repo = parent / "repo"
     repo.mkdir()
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
@@ -200,7 +202,7 @@ def make_repo(parent: Path) -> Path:
     ):
         subprocess.run(["git", *args], cwd=repo, check=True, env=env)
     (repo / "README.txt").write_text("hello\n")
-    repo.chmod(0o777)
+    assert prepare_work_dir(repo) == []
     return repo
 
 

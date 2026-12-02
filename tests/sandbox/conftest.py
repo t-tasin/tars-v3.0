@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from tars.sandbox.settings import SandboxSettings
+from tars.sandbox.workdir import prepare_work_dir
 
 # A stand-in for the docker client. `run` records its arguments, optionally appends a line to
 # the file `fake_edit` in the mounted work directory, then either exits with the status in
@@ -110,7 +111,8 @@ def fake_docker(tmp_path: Path) -> FakeDocker:
 
 @pytest.fixture
 def tmp_repo(tmp_path: Path) -> Iterator[Path]:
-    """A small git repository with one committed file."""
+    """A small git repository with one committed file, prepared for the sandbox user (pytest's
+    `tmp_path` is mode 0700, as `prepare_work_dir` requires of the parent)."""
     repo = tmp_path / "repo"
     repo.mkdir()
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
@@ -123,4 +125,5 @@ def tmp_repo(tmp_path: Path) -> Iterator[Path]:
     (repo / "README.txt").write_text("hello\n")
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env=env)
     subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, env=env)
+    assert prepare_work_dir(repo) == []
     yield repo

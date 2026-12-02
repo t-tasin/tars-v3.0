@@ -15,6 +15,7 @@ from tars.sandbox.runner import (
     run_attempt,
 )
 from tars.sandbox.snapshot import IgnoreRules, parse_index
+from tars.sandbox.workdir import prepare_work_dir
 from tests.sandbox.conftest import FakeDocker
 
 TOKEN = "tars_rt_0123456789abcdef"
@@ -105,6 +106,7 @@ def _repo_with_ignore(repo: Path, rules: str, tracked_ignored: dict[str, str] | 
         (repo / name).write_text(text)
     _git(repo, "add", "-f", "-A")
     _git(repo, "commit", "-qm", "ignore rules")
+    prepare_work_dir(repo)
 
 
 async def test_files_ignored_by_the_baseline_stay_out_of_the_patch(
@@ -113,6 +115,7 @@ async def test_files_ignored_by_the_baseline_stay_out_of_the_patch(
     _repo_with_ignore(tmp_repo, "node_modules/\n*.log\n")
     (tmp_repo / "node_modules").mkdir()
     (tmp_repo / "node_modules" / "old.js").write_text("old")
+    prepare_work_dir(tmp_repo)
     result = await _run(
         fake_docker,
         tmp_repo,
@@ -154,6 +157,7 @@ async def test_nested_ignore_files_apply_to_their_own_directory(
     (tmp_repo / "sub" / ".gitignore").write_text("*.tmp\n!keep.tmp\n")
     _git(tmp_repo, "add", "-A")
     _git(tmp_repo, "commit", "-qm", "sub rules")
+    prepare_work_dir(tmp_repo)
     result = await _run(
         fake_docker,
         tmp_repo,
