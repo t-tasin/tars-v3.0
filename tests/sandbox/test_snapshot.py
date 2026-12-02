@@ -335,6 +335,17 @@ def test_no_git_directory_or_no_index_means_nothing_is_tracked(tmp_path: Path):
     assert snapshot.read_tracked_paths(fresh) == set()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens a file whatever its mode")
+def test_an_index_that_cannot_be_opened_is_refused(tmp_repo: Path):
+    index = tmp_repo / ".git" / "index"
+    index.chmod(0)
+    try:
+        with pytest.raises(SandboxWorkDirError, match="index cannot be opened"):
+            snapshot.read_tracked_paths(tmp_repo)
+    finally:
+        index.chmod(0o644)
+
+
 def test_a_linked_worktree_is_refused_not_read_as_nothing_tracked(tmp_repo: Path):
     """Its `.git` is a file naming a git directory elsewhere. Read as "nothing tracked", a
     tracked file that the baseline rules ignore would drop out of the patch."""

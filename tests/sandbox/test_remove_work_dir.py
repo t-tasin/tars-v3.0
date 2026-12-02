@@ -334,8 +334,9 @@ async def test_a_mount_point_inside_the_work_directory_is_refused_first(
         f"90 22 8:1 /other {point} rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
     )
     monkeypatch.setattr(workdir, "MOUNTINFO", str(listing))
-    with pytest.raises(SandboxWorkDirError, match="mount point"):
+    with pytest.raises(SandboxWorkDirError, match="mount point") as err:
         await remove_work_dir(fake_docker.settings, tree)
+    assert repr(inside) in str(err.value)
     assert fake_docker.calls() == []
     assert (tree / "top.txt").exists()  # noqa: ASYNC240
 

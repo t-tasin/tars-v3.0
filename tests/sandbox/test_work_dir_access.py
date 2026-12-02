@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from tars.sandbox import snapshot, workdir
-from tars.sandbox.runner import SandboxWorkDirError, run_attempt
+from tars.sandbox.runner import SandboxWorkDirError, SkippedPath, run_attempt
 from tars.sandbox.workdir import (
     SANDBOX_GID,
     SANDBOX_UID,
@@ -321,6 +321,42 @@ def test_check_accepts_an_empty_sticky_directory(checkout: Path):
     (checkout / "drop").mkdir()
     (checkout / "drop").chmod(0o1777)
     check_work_dir(checkout)
+
+
+def _stat(uid: int, mode: int) -> os.stat_result:
+    return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+
+@pytest.mark.parametrize(
+    ("directory_owner", "entry_owner", "sticky", "blocks"),
+    [
+        (1000, 1000, True, True),
+        (SANDBOX_UID, 1000, True, False),  # the directory's owner may remove any entry
+        (1000, SANDBOX_UID, True, False),  # an entry's owner may remove it
+        (1000, 1000, False, False),
+    ],
+)
+def test_the_sticky_rule_exempts_what_uid_10001_owns(
+    directory_owner: int, entry_owner: int, sticky: bool, blocks: bool
+):
+    """Owners other than the caller need root to make, so the rule is shown on stat values."""
+    entry = workdir._Entry(
+        dfd=-1,
+        name="f",
+        path="d/f",
+        st=_stat(entry_owner, stat.S_IFREG | 0o666),
+        parent=_stat(directory_owner, stat.S_IFDIR | (0o1777 if sticky else 0o777)),
+        fd=None,
+        problem="",
+    )
+    assert workdir._sticky_blocks(entry) is blocks
+
+
+def test_prepare_leaves_a_private_work_directory_alone_and_says_so(checkout: Path):
+    checkout.chmod(0o700)
+    before = {p: _mode(p) for p in [checkout, *checkout.rglob("*")]}
+    assert prepare_work_dir(checkout) == [SkippedPath("", workdir.CLOSED_TO_OTHERS)]
+    assert {p: _mode(p) for p in [checkout, *checkout.rglob("*")]} == before
 
 
 def test_check_judges_the_work_directory_itself(checkout: Path):
