@@ -213,7 +213,8 @@ class Gateway:
         or an extra key could carry a tool or a provider-side feature."""
         out: list[dict[str, Any]] = []
         for message in messages:
-            if set(message) != {"role", "content"}:
+            # compared without reading the keys, which may be many
+            if len(message) != 2 or "role" not in message or "content" not in message:
                 raise gerr.InvalidRequest("message_shape")
             role, content = message["role"], message["content"]
             if role not in ("user", "assistant") or not isinstance(content, str):

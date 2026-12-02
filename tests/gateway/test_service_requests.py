@@ -61,6 +61,27 @@ async def test_messages_are_plain_text_from_user_or_assistant(gw, fake, message)
     assert fake.requests == []
 
 
+class CountingDict(dict):
+    """A dict that counts how often its keys are iterated."""
+
+    iterations = 0
+
+    def __iter__(self):
+        CountingDict.iterations += 1
+        return super().__iter__()
+
+
+def test_a_message_with_extra_keys_is_refused_without_reading_them():
+    from tars.gateway.service import Gateway
+
+    message = CountingDict({"role": "user", "content": "hi", **{f"k{i}": 0 for i in range(10)}})
+    CountingDict.iterations = 0
+    with pytest.raises(InvalidRequest) as e:
+        Gateway._check_messages([message])
+    assert e.value.reason == "message_shape" and CountingDict.iterations == 0
+    assert Gateway._check_messages([CountingDict(role="user", content="hi")]) == [user("hi")]
+
+
 @pytest.mark.parametrize("extra", ["tool_choice", "extra_body", "extra_headers", "base_url"])
 def test_unknown_request_fields_are_refused(extra):
     with pytest.raises(ValidationError):
