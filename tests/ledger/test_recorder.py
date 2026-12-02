@@ -1,4 +1,6 @@
-from datetime import UTC, datetime
+import os
+import time
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -168,7 +170,7 @@ async def test_a_call_id_is_generated_when_none_is_given(db_as):
     [
         {"trace_id": "short-trace"},  # the column pads it to 32 characters
         {"tokens_per_second": float("nan")},
-        {"created_at": datetime(2031, 3, 1, 12, 0, 0)},  # no time zone: not compared
+        {"created_at": datetime(2031, 3, 1, 12, 0, 0)},  # no time zone: local time
         {"created_at": datetime(2031, 3, 1, 12, 0, 0, tzinfo=UTC)},
     ],
     ids=["padded-trace", "nan-speed", "naive-time", "aware-time"],
@@ -193,3 +195,83 @@ async def test_a_different_creation_time_is_still_a_conflict(db_as):
             record(**{**row.__dict__, "created_at": datetime(2031, 3, 1, 12, 0, 1, tzinfo=UTC)}),
             call_id=call_id,
         )
+
+
+# A creation time without a time zone is stored by the database driver as the process's local
+# time (it converts with `astimezone`), so it is compared as that instant.
+NAIVE_TIMES = {
+    "ordinary": datetime(2031, 3, 1, 12, 0, 0),
+    "new-york-spring-gap": datetime(2031, 3, 9, 2, 30),
+    "new-york-autumn-fold": datetime(2031, 11, 2, 1, 30),
+    "adelaide-autumn-fold": datetime(2031, 4, 6, 2, 30),
+    "adelaide-spring-gap": datetime(2031, 10, 5, 2, 30),
+}
+
+
+@pytest.fixture
+def process_zone():
+    """Set the process's local time zone for one test, and restore it after."""
+    before = os.environ.get("TZ")
+
+    def set_zone(name: str) -> None:
+        os.environ["TZ"] = name
+        time.tzset()
+
+    yield set_zone
+    if before is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = before
+    time.tzset()
+
+
+@pytest.mark.parametrize("at", NAIVE_TIMES)
+@pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Australia/Adelaide"])
+async def test_a_creation_time_without_a_zone_is_compared_as_the_instant_stored(
+    db_as, process_zone, zone, at
+):
+    process_zone(zone)
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    row = record(created_at=NAIVE_TIMES[at])
+    await record_call(gateway, row, call_id=call_id)
+    stored = await execute(gateway, "SELECT created_at FROM llm_calls WHERE id = :i", i=call_id)
+    assert stored == [(NAIVE_TIMES[at].astimezone(UTC),)]  # what the driver wrote
+    assert await record_call(gateway, row, call_id=call_id) == call_id  # the same call
+    later = record(**{**row.__dict__, "created_at": NAIVE_TIMES[at] + timedelta(seconds=1)})
+    with pytest.raises(CallIdConflict):
+        await record_call(gateway, later, call_id=call_id)
+    assert await execute(gateway, "SELECT count(*) FROM llm_calls") == [(1,)]
+
+
+async def test_the_two_readings_of_a_repeated_local_hour_are_two_instants(db_as, process_zone):
+    process_zone("America/New_York")
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    first = datetime(2031, 11, 2, 1, 30)  # the clocks go back at 2:00, so 1:30 happens twice
+    row = record(created_at=first)
+    await record_call(gateway, row, call_id=call_id)
+    second = record(**{**row.__dict__, "created_at": first.replace(fold=1)})
+    with pytest.raises(CallIdConflict):
+        await record_call(gateway, second, call_id=call_id)
+
+
+async def test_a_time_without_a_zone_matches_the_same_instant_given_with_one(db_as, process_zone):
+    process_zone("Australia/Adelaide")
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    naive = datetime(2031, 3, 1, 12, 0, 0)
+    row = record(created_at=naive)
+    await record_call(gateway, row, call_id=call_id)
+    aware = record(**{**row.__dict__, "created_at": naive.astimezone(UTC)})
+    assert await record_call(gateway, aware, call_id=call_id) == call_id
+
+
+@pytest.mark.parametrize("at", [datetime.max, datetime.min], ids=["max", "min"])
+async def test_the_drivers_infinity_markers_are_the_same_call_again(db_as, process_zone, at):
+    process_zone("Australia/Adelaide")
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    row = record(created_at=at)
+    await record_call(gateway, row, call_id=call_id)
+    assert await record_call(gateway, row, call_id=call_id) == call_id
