@@ -240,6 +240,13 @@ def refusal(r: httpx.Response) -> tuple[int, str, str]:
     return r.status_code, r.json()["error"]["code"], r.json()["error"]["detail"]["reason"]
 
 
+async def test_an_oversized_schema_is_refused_with_its_own_reason(raw, fake):
+    body = {**BODY, "output_schema": {"type": "object", "description": "x" * 70_000}}
+    r = await raw.post("/v1/calls", json=body, headers=auth())
+    assert refusal(r) == (400, "invalid_request", "schema_too_large")
+    assert fake.requests == []
+
+
 @pytest.mark.parametrize(
     ("field", "count", "reason"),
     [("messages", 2_001, "too_many_messages"), ("tools", 257, "too_many_tools")],
