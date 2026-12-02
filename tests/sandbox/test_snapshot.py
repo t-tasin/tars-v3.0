@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import os
 import subprocess
+import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -355,6 +357,154 @@ def test_a_split_index_is_found_by_an_empty_entry_name_alone():
     assert b"link" not in data
     with pytest.raises(SandboxWorkDirError, match="split index"):
         parse_index(data)
+
+
+def _entry_header(name_length: int) -> bytes:
+    """The fixed part of an index entry for a regular file; git saturates the length at 0xFFF."""
+    return (
+        b"\0" * 24
+        + (0o100644).to_bytes(4, "big")
+        + b"\0" * 12
+        + b"\1" * 20
+        + min(name_length, 0xFFF).to_bytes(2, "big")
+    )
+
+
+def _v2_index(names: list[bytes]) -> bytes:
+    body = b"DIRC" + (2).to_bytes(4, "big") + len(names).to_bytes(4, "big")
+    for name in names:
+        entry = _entry_header(len(name)) + name
+        body += entry + b"\0" * (8 - (len(entry) % 8))
+    return _signed(body)
+
+
+def _v4_growing_index(count: int) -> bytes:
+    """A version 4 index whose entry i keeps the whole previous name and adds one byte, so
+    the file grows by 65 bytes an entry while the names it describes grow by i bytes."""
+    body = b"DIRC" + (4).to_bytes(4, "big") + count.to_bytes(4, "big")
+    for i in range(1, count + 1):
+        body += _entry_header(i) + b"\0" + b"a" + b"\0"
+    return _signed(body)
+
+
+def _peak_bytes(call) -> int:
+    """The most memory Python allocated while `call` ran, whether it returned or raised."""
+    tracemalloc.start()
+    try:
+        call()
+    except SandboxWorkDirError:
+        pass
+    finally:
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+    return peak
+
+
+def test_a_name_up_to_the_limit_is_read_and_a_longer_one_refused():
+    """The limit fits every path a snapshot can hold: MAX_DEPTH directories and a file, each
+    name at most 255 bytes, with the slashes between them. git itself writes paths longer than
+    4096 bytes when asked to, so the limit is not PATH_MAX."""
+    limit = snapshot.MAX_INDEX_NAME_BYTES
+    component = b"d" * 255
+    deepest = b"/".join([component] * (snapshot.MAX_DEPTH + 1))
+    assert len(deepest) <= limit
+    assert parse_index(_v2_index([deepest])) == {os.fsdecode(deepest)}
+    long_path = b"/".join([b"d" * 200] * 25) + b"/f.txt"  # about 5000 bytes
+    assert parse_index(_v2_index([long_path])) == {os.fsdecode(long_path)}
+    with pytest.raises(SandboxWorkDirError, match=f"longer than {limit} bytes"):
+        parse_index(_v2_index([b"x" * (limit + 1)]))
+
+
+def test_a_huge_name_is_refused_without_being_copied():
+    data = _v2_index([b"x" * (1 << 20)])
+    assert _peak_bytes(lambda: parse_index(data)) < 64 * 1024
+    with pytest.raises(SandboxWorkDirError, match="longer than"):
+        parse_index(data)
+
+
+def test_a_name_nested_deeper_than_the_snapshot_can_go_is_refused():
+    depth = snapshot.MAX_DEPTH
+    assert parse_index(_v2_index([b"a/" * depth + b"f"])) == {"a/" * depth + "f"}
+    with pytest.raises(SandboxWorkDirError, match=f"deeper than {depth} directories"):
+        parse_index(_v2_index([b"a/" * (depth + 1) + b"f"]))
+
+
+def test_a_deep_slash_only_name_costs_no_more_than_its_own_size():
+    """A name like `a/a/a/.../f` of 60 KB once made its parent directories cost hundreds of
+    megabytes: it is now refused before anything is built from it."""
+    data = _v2_index([b"a/" * 30_000 + b"f"])
+    assert _peak_bytes(lambda: IgnoreRules().set_tracked(parse_index(data))) < 64 * 1024
+
+
+def test_the_parent_directories_of_tracked_paths_cost_linear_memory():
+    path = "/".join(["d" * 250] * snapshot.MAX_DEPTH) + "/f"
+    rules = IgnoreRules()
+    assert _peak_bytes(lambda: rules.set_tracked({path})) < 4 * len(path) + 64 * 1024
+    assert not rules.ignored(path.rsplit("/", 1)[0], True)
+    assert not rules.ignored("d" * 250, True)
+
+
+def test_more_tracked_directories_than_a_snapshot_can_hold_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(snapshot, "MAX_DIRS", 3)
+    IgnoreRules().set_tracked({"a/x", "b/x", "c/x"})
+    with pytest.raises(SandboxWorkDirError, match="more than 3 directories"):
+        IgnoreRules().set_tracked({"a/x", "b/x", "c/x", "d/x"})
+
+
+def test_an_index_with_more_entries_than_the_entry_cap_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(snapshot, "MAX_ENTRIES", 2)
+    assert parse_index(_v2_index([b"a", b"b"])) == {"a", "b"}
+    with pytest.raises(SandboxWorkDirError, match="more than 2 entries"):
+        parse_index(_v2_index([b"a", b"b", b"c"]))
+
+
+def test_names_that_add_up_past_the_cap_are_refused_while_memory_stays_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Version 4 shares each name's start with the previous one, so a small file can describe
+    names far larger than itself: 2000 entries (130 KB) describe 2 MB of names."""
+    monkeypatch.setattr(snapshot, "MAX_INDEX_NAMES_BYTES", 64 * 1024)
+    data = _v4_growing_index(2000)
+    with pytest.raises(SandboxWorkDirError, match=f"add up to more than {64 * 1024} bytes"):
+        parse_index(data)
+    assert _peak_bytes(lambda: parse_index(data)) < 4 * 64 * 1024
+    assert len(parse_index(_v4_growing_index(300))) == 300  # 45 KB of names: under the cap
+
+
+class _CountedBytes(bytes):
+    """Bytes that count how many single bytes are read from them by index."""
+
+    reads = 0
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            type(self).reads += 1
+        return super().__getitem__(key)
+
+
+def test_an_endless_prefix_length_is_refused_after_a_few_bytes():
+    """The prefix length of a version 4 entry is a variable-length number; read naively, each
+    continuation byte widens it, and 0.4 MB of them took half a minute."""
+    body = b"DIRC" + (4).to_bytes(4, "big") + (1).to_bytes(4, "big")
+    body += _entry_header(1) + b"\x80" * 100_000 + b"\0" + b"a\0"
+    data = _CountedBytes(_signed(body))
+    _CountedBytes.reads = 0
+    with pytest.raises(SandboxWorkDirError, match="prefix length"):
+        parse_index(data)
+    assert _CountedBytes.reads < 64
+
+
+def test_reading_the_index_stops_at_the_deadline(tmp_repo: Path):
+    data = (tmp_repo / ".git" / "index").read_bytes()
+    assert parse_index(data, deadline=time.monotonic() + 60)
+    with pytest.raises(SandboxWorkDirError, match="index.*took too much time"):
+        parse_index(data, deadline=time.monotonic() - 1)
+    with pytest.raises(SandboxWorkDirError, match="index.*took too much time"):
+        snapshot.read_tracked_paths(tmp_repo, deadline=time.monotonic() - 1)
 
 
 async def test_an_attempt_over_a_damaged_index_is_refused_before_it_starts(

@@ -28,6 +28,10 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_IGNORE_FILE_BYTES = 1024 * 1024
 MAX_INDEX_BYTES = 64 * 1024 * 1024
+# One tracked path from the index: MAX_DEPTH directories and a file, each name at most 255
+# bytes, and the slashes between them; every path a snapshot can hold fits.
+MAX_INDEX_NAME_BYTES = (MAX_DEPTH + 1) * 256
+MAX_INDEX_NAMES_BYTES = 64 * 1024 * 1024  # all tracked paths together, as decoded
 MAX_SKIPPED = 1000  # skipped paths kept in the result; the rest are only counted
 SNAPSHOT_TIMEOUT_S = 120.0  # wall clock for one whole snapshot
 
@@ -70,18 +74,47 @@ class IgnoreRules:
     def __init__(self) -> None:
         self.rules: dict[str, pathspec.GitIgnoreSpec] = {}
         self.tracked: set[str] = set()
-        self.tracked_dirs: set[str] = set()
+        self.tracked_dirs: dict[str, dict] = {}
 
     def learn(self, directory: str, data: bytes) -> None:
         text = data.decode("utf-8", errors="replace")
         self.rules[directory] = pathspec.GitIgnoreSpec.from_lines(text.splitlines())
 
     def set_tracked(self, paths: set[str]) -> None:
+        """Keep the tracked paths and every directory above them.
+
+        The directories are kept as a tree of names, one node per directory, so the cost is
+        linear in the total length of the paths however deep they go. More directories than a
+        snapshot may hold (MAX_DIRS, read when called) raises `SandboxWorkDirError`."""
+        tree: dict[str, dict] = {}
+        count = 0
+        for path in paths:
+            node = tree
+            for name in path.split("/")[:-1]:
+                child = node.get(name)
+                if child is None:
+                    count += 1
+                    if count > MAX_DIRS:
+                        raise SandboxWorkDirError(
+                            f"the repository's index tracks files in more than {MAX_DIRS} "
+                            "directories, more than a snapshot may hold"
+                        )
+                    child = node[name] = {}
+                node = child
         self.tracked = paths
-        self.tracked_dirs = {p.rsplit("/", i)[0] for p in paths for i in range(1, p.count("/") + 1)}
+        self.tracked_dirs = tree
+
+    def is_tracked_dir(self, path: str) -> bool:
+        """Whether the baseline index tracked a file somewhere inside this directory."""
+        node = self.tracked_dirs
+        for name in path.split("/") if path else ():
+            node = node.get(name)
+            if node is None:
+                return False
+        return bool(path)
 
     def ignored(self, path: str, is_dir: bool) -> bool:
-        if path in self.tracked or (is_dir and path in self.tracked_dirs):
+        if path in self.tracked or (is_dir and self.is_tracked_dir(path)):
             return False
         parts = path.split("/")
         for depth in range(len(parts) - 1, -1, -1):
@@ -126,11 +159,16 @@ def write_object(objects: Path, kind: bytes, data: bytes) -> bytes:
     return digest.digest()
 
 
-def _varint(data: bytes, pos: int) -> tuple[int, int]:
+def _varint(data: bytes, pos: int, limit: int) -> tuple[int, int]:
+    """git's variable-length number at `pos`, and where it ends. A number that is already over
+    `limit` before its last byte is refused there, so a run of continuation bytes costs a few
+    reads, not one widening of a huge integer per byte."""
     c = data[pos]
     pos += 1
     value = c & 127
     while c & 128:
+        if value > limit:
+            raise _BadIndex("an entry's prefix length is out of range")
         c = data[pos]
         pos += 1
         value = ((value + 1) << 7) | (c & 127)
@@ -157,14 +195,25 @@ def _extensions(data: bytes, pos: int) -> list[bytes]:
     return signatures
 
 
-def _entries_of(data: bytes) -> tuple[set[str], bool, int]:
-    """The tracked paths, whether an entry had an empty name, and where the entries end."""
+def _entries_of(data: bytes, deadline: float) -> tuple[set[str], bool, int]:
+    """The tracked paths, whether an entry had an empty name, and where the entries end.
+
+    The work is bounded before it is done: the number of entries (MAX_ENTRIES), the length of
+    one name (MAX_INDEX_NAME_BYTES, so no name is scanned for or copied past it), its depth
+    (MAX_DEPTH directories), the length of all names together after version 4 has rebuilt
+    them from their shared starts (MAX_INDEX_NAMES_BYTES), and the wall clock (`deadline`).
+    The limits are read when called."""
     version = int.from_bytes(data[4:8], "big")
     if version not in (2, 3, 4):
         raise _BadIndex(f"version {version} is not one this reader knows")
     count = int.from_bytes(data[8:12], "big")
-    pos, previous, paths, empty = 12, b"", set(), False
+    if count > MAX_ENTRIES:
+        raise _BadIndex(f"it lists more than {MAX_ENTRIES} entries")
+    name_cap, total_cap = MAX_INDEX_NAME_BYTES, MAX_INDEX_NAMES_BYTES
+    pos, previous, paths, empty, total = 12, b"", set(), False, 0
     for _ in range(count):
+        if time.monotonic() >= deadline:
+            raise _BadIndex("reading it took too much time")
         start = pos
         if pos + 62 > len(data) - 20:
             raise _BadIndex("an entry is cut short")
@@ -173,17 +222,25 @@ def _entries_of(data: bytes) -> tuple[set[str], bool, int]:
         pos += 62
         if version >= 3 and flags & 0x4000:
             pos += 2
+        kept = 0
         if version == 4:
-            strip, pos = _varint(data, pos)
+            strip, pos = _varint(data, pos, name_cap)
             if strip > len(previous):
                 raise _BadIndex("an entry strips more of the previous name than it has")
-            end = data.index(b"\0", pos)
-            name = previous[: len(previous) - strip] + data[pos:end]
+            kept = len(previous) - strip
+        end = data.find(b"\0", pos, pos + name_cap - kept + 1)
+        if end < 0:
+            raise _BadIndex(f"an entry's name is longer than {name_cap} bytes")
+        total += kept + end - pos
+        if total > total_cap:
+            raise _BadIndex(f"its names add up to more than {total_cap} bytes")
+        name = previous[:kept] + data[pos:end]
+        if version == 4:
             previous, pos = name, end + 1
         else:
-            end = data.index(b"\0", pos)
-            name = data[pos:end]
             pos = start + ((pos - start + len(name) + 8) & ~7)
+        if name.count(b"/") > MAX_DEPTH:
+            raise _BadIndex(f"an entry's name is nested deeper than {MAX_DEPTH} directories")
         if flags & 0xFFF != min(len(name), 0xFFF):
             # git records the name's length in the flags; a mismatch means the entries are
             # laid out differently (another object hash) or the file is damaged
@@ -196,7 +253,7 @@ def _entries_of(data: bytes) -> tuple[set[str], bool, int]:
     return paths, empty, pos
 
 
-def parse_index(data: bytes) -> set[str]:
+def parse_index(data: bytes, *, deadline: float | None = None) -> set[str]:
     """Paths tracked by a git index file: versions 2 to 4, SHA-1 object ids.
 
     Anything else raises `SandboxWorkDirError`, because reading no tracked paths from an index
@@ -209,15 +266,21 @@ def parse_index(data: bytes) -> set[str]:
     A split index raises too: it keeps most entries in a shared index file and lists only
     replacements here, some with empty names, so reading this file alone would lose tracked
     paths. It is found by its `link` extension or by an empty entry name, and is refused
-    rather than resolved, so no second file is parsed."""
+    rather than resolved, so no second file is parsed.
+
+    The work is bounded (see `_entries_of`); `deadline` is a `time.monotonic()` value and
+    defaults to SNAPSHOT_TIMEOUT_S from now. Each breach raises `SandboxWorkDirError` too, so a
+    real repository with paths longer or deeper than a snapshot can hold is refused."""
+    if deadline is None:
+        deadline = time.monotonic() + SNAPSHOT_TIMEOUT_S
     try:
         if len(data) < 32 or data[:4] != b"DIRC":
             raise _BadIndex("it does not start like a git index")
         trailer = data[-20:]
-        digest = hashlib.sha1(data[:-20]).digest()  # noqa: S324 - git's index checksum
+        digest = hashlib.sha1(memoryview(data)[:-20]).digest()  # noqa: S324 - git's index checksum
         if trailer != digest and trailer != b"\0" * 20:
             raise _BadIndex("its checksum does not match (damaged, or not a SHA-1 repository)")
-        paths, empty, pos = _entries_of(data)
+        paths, empty, pos = _entries_of(data, deadline)
         signatures = _extensions(data, pos)
     except (ValueError, IndexError, _BadIndex) as e:
         reason = str(e) if isinstance(e, _BadIndex) else "it is cut short or damaged"
@@ -274,7 +337,7 @@ def _read_index(git: int) -> bytes | None:
         os.close(fd)
 
 
-def read_tracked_paths(root: Path) -> set[str]:
+def read_tracked_paths(root: Path, *, deadline: float | None = None) -> set[str]:
     """Paths the caller's index tracks, read as data from `.git/index` (never through a link).
 
     No `.git` directory, or no index file in it (a repository with nothing added yet), means
@@ -296,7 +359,7 @@ def read_tracked_paths(root: Path) -> set[str]:
             os.close(git)
     finally:
         os.close(top)
-    return set() if data is None else parse_index(data)
+    return set() if data is None else parse_index(data, deadline=deadline)
 
 
 def snapshot(
@@ -390,7 +453,7 @@ def snapshot(
             raise SandboxWorkDirError("work directory holds too many directories")
         if learn:
             learn_ignore_file(dfd, rel)
-        tracked_here = rel in ignore.tracked_dirs
+        tracked_here = ignore.is_tracked_dir(rel)
         skipped_before = (len(skipped), counts["skips"])
         tree: list[tuple[bytes, bytes, bytes]] = []  # (sort key, mode, name+sha)
         try:
@@ -474,7 +537,7 @@ def snapshot(
         raise SandboxWorkDirError("work directory cannot be opened without following a link") from e
     try:
         if learn:
-            ignore.set_tracked(read_tracked_paths(root))
+            ignore.set_tracked(read_tracked_paths(root, deadline=deadline))
         result = walk(top, "", 0)
     finally:
         os.close(top)
