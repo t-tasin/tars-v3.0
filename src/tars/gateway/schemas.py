@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -15,6 +16,7 @@ from pydantic import (
     model_validator,
 )
 
+from tars.core.models import Usd
 from tars.gateway.config import Usage
 from tars.gateway.errors import InvalidRequest
 from tars.gateway.schema_check import check_schema_data
@@ -34,7 +36,31 @@ def _decimal(value: object) -> object:
     return value
 
 
-Money = Annotated[Decimal, BeforeValidator(_decimal), Field(ge=0, allow_inf_nan=False)]
+# The ledger keeps money as NUMERIC(14,6): eight digits before the point, six after.
+AMOUNT_FRACTION_DIGITS = Usd.scale
+AMOUNT_INTEGER_DIGITS = Usd.precision - Usd.scale
+
+
+def _fits_the_ledger(value: Decimal) -> Decimal:
+    """Refuse an amount, as written, with more digits before or after the point than the
+    ledger's money column holds, so that exact arithmetic on it and on any amount the ledger
+    returns can never round (an exponent counts as the digits it stands for: `1E-999` has 999
+    places, `1E+8` nine digits). Not finite and negative amounts are refused before this."""
+    _, digits, exponent = value.as_tuple()
+    assert isinstance(exponent, int)
+    fraction = max(0, -exponent)
+    integer = max(0, len(digits) + exponent)
+    if fraction > AMOUNT_FRACTION_DIGITS or integer > AMOUNT_INTEGER_DIGITS:
+        raise InvalidRequest("invalid_amount")
+    return value
+
+
+Money = Annotated[
+    Decimal,
+    BeforeValidator(_decimal),
+    Field(ge=0, allow_inf_nan=False),
+    AfterValidator(_fits_the_ledger),
+]
 
 
 class _Strict(BaseModel):

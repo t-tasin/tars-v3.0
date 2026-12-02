@@ -257,6 +257,25 @@ async def test_a_body_with_many_unknown_fields_is_one_refusal(raw, fake):
     assert refusal(r) == (400, "invalid_request", "body") and fake.requests == []
 
 
+@pytest.mark.parametrize(
+    ("amount", "reason"),
+    [
+        ("0.0000001", "invalid_amount"),
+        ("100000000", "invalid_amount"),
+        ("0." + "1" * 61, "invalid_amount"),
+        ("1E-999", "invalid_amount"),
+        ("1e999", "body"),
+        ("NaN", "body"),
+        ("Infinity", "body"),
+        ("-1", "body"),
+    ],
+)
+async def test_a_max_cost_that_cannot_be_held_exactly_is_a_400(raw, fake, amount, reason):
+    r = await raw.post("/v1/calls", json={**BODY, "max_cost_usd": amount}, headers=auth())
+    assert refusal(r) == (400, "invalid_request", reason)
+    assert fake.requests == []
+
+
 async def test_tokens_are_kept_only_as_digests(gw):
     for bad in (TOKEN, digest(TOKEN).upper(), digest(TOKEN)[:-1]):
         with pytest.raises(gerr.GatewayConfigError):

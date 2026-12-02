@@ -1,6 +1,7 @@
 """What the gateway refuses before it spends anything, and what it will and will not send."""
 
 import json
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -14,7 +15,15 @@ from tars.gateway.errors import (
 )
 from tars.gateway.providers.base import ProviderRequest, input_byte_bound
 from tests.gateway.conftest import LOCAL_URL
-from tests.gateway.helpers import all_calls, req, reservations, result, target, user
+from tests.gateway.helpers import (
+    TRIAGE_SCHEMA,
+    all_calls,
+    req,
+    reservations,
+    result,
+    target,
+    user,
+)
 
 
 def table(*targets) -> AliasTable:
@@ -92,6 +101,49 @@ def test_unknown_request_fields_are_refused(extra):
 def test_max_cost_must_be_an_exact_non_negative_decimal(bad):
     with pytest.raises(ValidationError):
         req(max_cost_usd=bad)
+
+
+# The ledger keeps money as NUMERIC(14,6): eight digits before the point and six after.
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "0.0000001",
+        "0.5000000",
+        "100000000",
+        "0." + "1" * 61,
+        "1" * 61,
+        "1E-999",
+        "1E+8",
+        "0E-1000",
+    ],
+    ids=[
+        "seven-places",
+        "trailing-zero-places",
+        "nine-digits",
+        "sixty-one-places",
+        "sixty-one-digits",
+        "small-exponent",
+        "large-exponent",
+        "zero-with-exponent",
+    ],
+)
+def test_a_max_cost_the_ledger_cannot_hold_exactly_is_refused(bad):
+    with pytest.raises(InvalidRequest) as e:
+        req(max_cost_usd=bad)
+    assert e.value.reason == "invalid_amount"
+
+
+@pytest.mark.parametrize("good", ["99999999.999999", "0.000001", "0", "1E+2", "5E-1"])
+def test_a_max_cost_within_the_ledgers_digits_is_read(good):
+    assert req(max_cost_usd=good).max_cost_usd == Decimal(good)
+
+
+async def test_the_largest_max_cost_is_carried_through_a_retry(gw, fake):
+    """The ceiling of a retry is the maximum less what the first attempt cost, worked out
+    exactly; with the ledger's largest amount that cannot round."""
+    fake.script = [result("not json"), result('{"category":"bug"}')]
+    out = await gw.call(req(output_schema=TRIAGE_SCHEMA, max_cost_usd="99999999.999999"))
+    assert out.output == {"category": "bug"} and len(fake.requests) == 2
 
 
 async def test_batch_is_refused_because_no_provider_here_prices_it(gw, fake):
