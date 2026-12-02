@@ -1,18 +1,22 @@
 """Reconciliation of the ledger against the provider's daily figures."""
 
+import asyncio
 import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 
+from tars.creditmon.alerts import exclusive
 from tars.creditmon.reconcile import _ratio, reconcile_window
+from tars.creditmon.usage_source import NEVER_REFRESHED
 from tars.ledger.spend import cycle_spend
 from tests.creditmon.conftest import (
     HAIKU,
     SONNET,
     WS,
     D,
+    FakeSource,
     alert_kinds,
     alerts,
     end_of,
@@ -225,6 +229,84 @@ async def test_the_provider_dropping_a_figure_to_nothing_is_a_revision(
     await reconcile_window(db, fake_source, now + timedelta(hours=6), bus, tars_workspace_id=WS)
     row = await reconciliation(db, D, HAIKU)
     assert row[1] == 0 and row[5] == 1 and await last_alert_kind(db) == "reconciliation_gap"
+
+
+class HeldSource:
+    """A provider read that has finished but whose run is held before it writes: the report
+    is fixed when `daily_costs` is called, and the call returns only once `release` is set."""
+
+    def __init__(self, report: FakeSource) -> None:
+        self._report = report
+        self.fetched = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def daily_costs(self, start: date, end_exclusive: date):
+        report = await self._report.daily_costs(start, end_exclusive)
+        self.fetched.set()
+        await self.release.wait()
+        return report
+
+
+OTHER = "wrkspc_TEST_other"
+
+
+async def test_an_older_report_written_after_a_newer_one_does_not_replace_it(db, seeded, bus):
+    """Two monitors read the same window: the first reads the provider, the second reads a
+    newer report and stores it, then the first stores what it read. The newer figure stays,
+    so the governing spend is not lowered by the older one."""
+    older = FakeSource()
+    older.report(workspace_id=OTHER, provider_usd="1.00", data_refreshed_at=end_of(D))
+    newer = FakeSource()
+    newer.report(
+        workspace_id=OTHER, provider_usd="5.00", data_refreshed_at=end_of(D) + timedelta(hours=6)
+    )
+    now = settled_now(D)
+    held = HeldSource(older)
+    first = asyncio.create_task(reconcile_window(db, held, now, bus, tars_workspace_id=WS))
+    await held.fetched.wait()
+    await reconcile_window(db, newer, now, bus, tars_workspace_id=WS)
+    assert (await cycle_spend(db, FIRST_START)).effective_usd == Decimal("5.00")
+
+    held.release.set()
+    await first
+
+    row = await reconciliation(db, D, HAIKU, OTHER)
+    assert row[1] == Decimal("5.00") and row[5] == 0
+    assert row[7] == end_of(D) + timedelta(hours=6)
+    assert (await cycle_spend(db, FIRST_START)).effective_usd == Decimal("5.00")
+    assert await alert_kinds(db) == ["spend_outside_tars_workspace"]
+
+
+async def test_a_report_with_no_refresh_time_keeps_a_figure_from_a_dated_report(db, seeded, bus):
+    """Which way the comparison errs when the marker is missing: the stored figure stays."""
+    dated = FakeSource()
+    dated.report(workspace_id=OTHER, provider_usd="5.00", data_refreshed_at=end_of(D))
+    undated = FakeSource()
+    undated.report(workspace_id=OTHER, provider_usd="1.00", data_refreshed_at=NEVER_REFRESHED)
+    now = settled_now(D)
+    await reconcile_window(db, dated, now, bus, tars_workspace_id=WS)
+    await reconcile_window(db, undated, now + timedelta(hours=6), bus, tars_workspace_id=WS)
+    row = await reconciliation(db, D, HAIKU, OTHER)
+    assert row[1] == Decimal("5.00") and row[5] == 0 and row[7] == end_of(D)
+
+
+async def test_rows_are_read_and_written_under_one_lock_between_monitors(db, migrator, bus):
+    """A run that has read the provider waits for another monitor's write to finish before it
+    reads the stored rows, so the comparison with them and its own write cannot interleave."""
+    source = FakeSource()
+    source.report(workspace_id=OTHER, provider_usd="2.00")
+    async with exclusive(db, "usage-reconciliation-write"):
+        run = asyncio.create_task(
+            reconcile_window(db, source, settled_now(D), bus, tars_workspace_id=WS)
+        )
+        async with asyncio.timeout(10):
+            while not await execute(
+                migrator, "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+            ):
+                assert not run.done()
+        assert await count(db, "usage_reconciliations") == 0
+    await run
+    assert (await reconciliation(db, D, HAIKU, OTHER))[1] == Decimal("2.00")
 
 
 async def test_ledger_changes_are_tracked_without_counting_as_revisions(

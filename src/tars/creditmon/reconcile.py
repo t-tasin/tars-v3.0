@@ -76,6 +76,16 @@ def _ratio(ledger: Decimal, provider: Decimal) -> Decimal:
     return abs(provider - ledger) / provider
 
 
+_WRITE_LOCK = "usage-reconciliation-write"
+
+
+def _stored_from_a_newer_report(row: UsageReconciliationRow, refreshed: datetime) -> bool:
+    """Whether the row was stored from a report the provider refreshed later than this one.
+    A row with no refresh time is never newer; a report with none (`NEVER_REFRESHED`) is
+    older than any row that has one, so it keeps that row's figure."""
+    return row.data_refreshed_at is not None and row.data_refreshed_at > refreshed
+
+
 async def reconcile_window(
     db: Database,
     source: UsageSource,
@@ -118,7 +128,10 @@ async def reconcile_window(
         provider.setdefault((n.day, n.model, n.workspace_id), _ZERO)
 
     pending: list[_Pending] = []
-    async with db.session() as session:
+    # Another monitor may have read a newer report while this one was reading. The rows are
+    # read and written under one lock, and a row stored from a newer report is left as it is,
+    # so an older report can never replace a newer figure, whichever run writes last.
+    async with exclusive(db, _WRITE_LOCK), db.session() as session:
         ledger = {
             (day, model): Decimal(usd)
             for day, model, usd in await session.execute(
@@ -146,6 +159,9 @@ async def reconcile_window(
             ratio = _ratio(ledger_usd, provider_usd)
             settled = refreshed >= _end_of(day) and now >= _end_of(day) + settle_after
             row = existing.get(key)
+            if row is not None and _stored_from_a_newer_report(row, refreshed):
+                rows.append(row)
+                continue
             if row is None:
                 row = UsageReconciliationRow(
                     day=day,
