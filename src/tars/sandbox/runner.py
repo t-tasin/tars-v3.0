@@ -19,12 +19,18 @@ from pathlib import Path
 
 from tars.sandbox.settings import SandboxSettings
 from tars.sandbox.snapshot import (
+    MAX_SKIPPED,
     IgnoreRules,
     SandboxWorkDirError,
     SkippedPath,
     snapshot,
 )
-from tars.sandbox.workdir import SANDBOX_UID, check_work_dir, prepare_work_dir
+from tars.sandbox.workdir import (
+    SANDBOX_UID,
+    check_checkout_path,
+    check_work_dir,
+    prepare_work_dir,
+)
 
 __all__ = [
     "SandboxEnvironmentError",
@@ -36,6 +42,7 @@ __all__ = [
     "docker_run_args",
     "prepare_work_dir",
     "reap_orphans",
+    "remove_work_dir",
     "run_attempt",
 ]
 
@@ -70,6 +77,19 @@ SUBNET_ATTEMPTS = 8
 READY_POLLS = 40
 # How long to wait for the container client to exit after the container was killed.
 KILL_WAIT_S = 30
+# Bounds on the container that empties a work directory after an attempt.
+CLEANUP_TIMEOUT_S = 300
+CLEANUP_GRACE_S = 30  # the client is killed this long after the container's own timeout
+CLEANUP_PIDS = 64
+CLEANUP_MEMORY = "256m"
+CLEANUP_CPUS = "1"
+# Inside the clean-up container, as uid 10001: make what it owns removable, then delete
+# everything it can, deepest first. Neither tool follows links it meets while recursing, and
+# the root is read-only, so a link inside could only point at the container's own files.
+# Failures are expected (entries the host user owns) and are left for the host.
+CLEANUP_SCRIPT = (
+    "chmod -R u+rwX /work 2>/dev/null; find /work -mindepth 1 -depth -delete 2>/dev/null; exit 0"
+)
 # The most output read from a `docker ... ls`; a listing that is longer is not acted on.
 MAX_LISTING_BYTES = 4 * 1024 * 1024
 
@@ -621,6 +641,104 @@ async def _run_container(
         ]
         if failed:
             raise SandboxEnvironmentError("could not be removed: " + "; ".join(failed))
+
+
+def docker_cleanup_args(s: SandboxSettings, *, name: str, work_dir: Path) -> list[str]:
+    """The arguments after `docker` for the container that empties a work directory: the
+    attempt image, as uid 10001, no network, no capabilities, a read-only root, bounded
+    processes, memory, CPU, open files and time (its own `timeout` as a second line)."""
+    s = s.checked()
+    if not NAME_RE.match(name):
+        raise ValueError("the container name is not a plain name")
+    source = _checked_mount_source(work_dir)
+    return [
+        "run",
+        "--name", name,
+        "--pull=never",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--read-only",
+        "--user", f"{SANDBOX_UID}:{SANDBOX_UID}",
+        "--pids-limit", str(CLEANUP_PIDS),
+        "--memory", CLEANUP_MEMORY,
+        "--memory-swap", CLEANUP_MEMORY,
+        "--cpus", CLEANUP_CPUS,
+        "--ulimit", f"nofile={NOFILE_LIMIT}:{NOFILE_LIMIT}",
+        "--log-driver", "json-file",
+        "--log-opt", f"max-size={LOG_MAX_SIZE}",
+        "--log-opt", "max-file=1",
+        "--mount", f"type=bind,src={source},dst=/work",
+        "--workdir", "/work",
+        *_labels(s, "cleanup", int(time.time())),
+        "--", s.image,
+        "timeout", f"--kill-after={WALL_CLOCK_GRACE_S}", "--", str(CLEANUP_TIMEOUT_S),
+        "sh", "-c", CLEANUP_SCRIPT,
+    ]  # fmt: skip
+
+
+def _remove_tree(work_dir: Path) -> list[SkippedPath]:
+    """Remove the tree on the host, never following a link: `shutil.rmtree` works by
+    descriptor on this platform (it refuses to run where it cannot). Returns what could not be
+    removed, bounded like the snapshot's skipped list."""
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise SandboxEnvironmentError("this platform cannot remove a tree without following links")
+    problems: list[SkippedPath] = []
+    dropped = 0
+
+    def failed(_func: object, path: str | os.PathLike[str], exc: BaseException) -> None:
+        nonlocal dropped
+        where = os.path.relpath(os.fspath(path), work_dir)
+        reason = os.strerror(exc.errno or 0) if isinstance(exc, OSError) else type(exc).__name__
+        if len(problems) < MAX_SKIPPED:
+            problems.append(SkippedPath(where, f"cannot remove ({reason})"))
+        else:
+            dropped += 1
+
+    shutil.rmtree(work_dir, onexc=failed)
+    if dropped:
+        problems.append(SkippedPath("", f"{dropped} further paths are not listed"))
+    return problems
+
+
+async def remove_work_dir(s: SandboxSettings, work_dir: Path) -> list[SkippedPath]:
+    """Remove a work directory after an attempt, including what the attempt created as uid
+    10001 (on Linux the caller cannot empty a directory that user made with mode 0755).
+
+    `work_dir` must pass the same path rules as `prepare_work_dir` (a plain absolute path to a
+    real directory, not a link); the engine must pass `check_engine`. A throwaway container
+    runs as uid 10001 with no network, a read-only root, no capabilities and bounded resources
+    and time (`docker_cleanup_args`); it makes what it owns removable and deletes what it can.
+    It is removed by name afterwards on every path, a timeout included; if it cannot be
+    removed, `SandboxEnvironmentError`. Then the host removes what is left without following
+    a link (`_remove_tree`).
+
+    Returns what could not be removed, and a note if the container did not finish or failed;
+    an empty list means the work directory is gone. Not handled: a mount point the caller
+    placed inside the tree after the attempt (the host removal would descend into it; the
+    check before an attempt refuses one)."""
+    s = s.checked()
+    check_checkout_path(work_dir)
+    _checked_mount_source(work_dir)
+    await check_engine(s)
+    name = f"tars-cln-{secrets.token_hex(6)}"
+    notes: list[SkippedPath] = []
+    try:
+        code, out, _ = await _docker_raw(
+            s,
+            *docker_cleanup_args(s, name=name, work_dir=work_dir),
+            limit_s=CLEANUP_TIMEOUT_S + CLEANUP_GRACE_S,
+        )
+    finally:
+        failed = await _remove(s, f"clean-up container {name}", "rm", "-f", name)
+        if failed:
+            raise SandboxEnvironmentError("could not be removed: " + failed)
+    if code == 124:
+        notes.append(SkippedPath("", "the clean-up container did not finish in time"))
+    elif code != 0:
+        text = out.decode(errors="replace").strip()[:200]
+        notes.append(SkippedPath("", f"the clean-up container failed (exit {code}): {text}"))
+    return [*await asyncio.to_thread(_remove_tree, work_dir), *notes]
 
 
 async def reap_orphans(

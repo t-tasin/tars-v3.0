@@ -42,7 +42,13 @@ from tars.sandbox.snapshot import (
     is_git_like,
 )
 
-__all__ = ["SANDBOX_GID", "SANDBOX_UID", "check_work_dir", "prepare_work_dir"]
+__all__ = [
+    "SANDBOX_GID",
+    "SANDBOX_UID",
+    "check_checkout_path",
+    "check_work_dir",
+    "prepare_work_dir",
+]
 
 SANDBOX_UID = 10001
 SANDBOX_GID = 10001
@@ -125,6 +131,14 @@ PRIVATE = "private"  # the problem of a directory the walk was told not to enter
 
 def _device(fd: int) -> int:
     return os.fstat(fd).st_dev
+
+
+def check_checkout_path(path: Path) -> None:
+    """Raise `SandboxWorkDirError` unless `path` is a plain absolute path (no `..`) to a real
+    directory that is not itself a link; the rule every helper here applies."""
+    parent, top = _open_checkout(path)
+    os.close(top)
+    os.close(parent)
 
 
 def _entries(top: int, may_enter: Callable[[os.stat_result], bool]) -> Iterator[_Entry]:

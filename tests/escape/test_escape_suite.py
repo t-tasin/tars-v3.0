@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tars.sandbox.runner import reap_orphans, run_attempt
+from tars.sandbox.runner import reap_orphans, remove_work_dir, run_attempt
 from tars.sandbox.settings import SOCAT_DIGEST, SandboxSettings
 from tests.escape.conftest import (
     LABEL,
@@ -301,6 +301,33 @@ def test_a_file_the_host_cannot_read_is_reported_not_dropped(
     if platform.system() == "Linux":
         assert skipped["private.txt"].startswith("cannot open"), skipped
         assert "hidden" not in result.patch
+
+
+def test_remove_work_dir_removes_what_an_attempt_created(
+    attempt_settings, attempt, workspace
+):  # CORE-19
+    """On Linux the caller cannot empty a directory uid 10001 made with mode 0755 (shown first,
+    as the control); `remove_work_dir` removes the whole work directory anyway."""
+    result = attempt(
+        attempt_settings,
+        [
+            "sh", "-ec",
+            "mkdir -p deep/er/est; echo x > deep/er/est/f; mkdir -m 0700 closed;"
+            " echo s > closed/s; (umask 077; mkdir -p hidden/inner; echo h > hidden/inner/h);"
+            " echo c >> README.txt",
+        ],
+    )  # fmt: skip
+    assert result.exit_code == 0, result.logs
+    if platform.system() == "Linux":
+        with pytest.raises(PermissionError):
+            (workspace / "deep" / "er" / "est" / "f").unlink()
+    problems = asyncio.run(remove_work_dir(attempt_settings, workspace))
+    assert problems == []
+    assert not workspace.exists()
+    leftovers = docker(
+        "ps", "-a", "-q", "--filter", f"label={LABEL}", "--filter", "label=tars.sandbox=cleanup"
+    )
+    assert leftovers.stdout.strip() == ""
 
 
 # ---- attempts, the forwarder and leftovers ----
