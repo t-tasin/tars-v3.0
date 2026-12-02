@@ -137,14 +137,29 @@ def _varint(data: bytes, pos: int) -> tuple[int, int]:
     return value, pos
 
 
+def _has_link_extension(data: bytes, pos: int) -> bool:
+    """Whether the extensions after the entries (from `pos` to the trailing checksum) include
+    `link`, the mark of a split index."""
+    end = len(data) - 20
+    while pos + 8 <= end:
+        if data[pos : pos + 4] == b"link":
+            return True
+        pos += 8 + int.from_bytes(data[pos + 4 : pos + 8], "big")
+    return False
+
+
 def parse_index(data: bytes) -> set[str]:
-    """Paths tracked by a git index file (versions 2 to 4). Anything unreadable gives none."""
+    """Paths tracked by a git index file (versions 2 to 4). Anything unreadable gives none.
+
+    A split index raises `SandboxWorkDirError`: it keeps most entries in a shared index file
+    and lists only replacements here, some with empty names, so reading this file alone would
+    lose tracked paths. It is refused rather than resolved, so no second file is parsed."""
     try:
         if data[:4] != b"DIRC":
             return set()
         version = int.from_bytes(data[4:8], "big")
         count = int.from_bytes(data[8:12], "big")
-        pos, previous, paths = 12, b"", set()
+        pos, previous, paths, empty = 12, b"", set(), False
         for _ in range(count):
             start = pos
             mode = int.from_bytes(data[pos + 24 : pos + 28], "big")
@@ -161,8 +176,14 @@ def parse_index(data: bytes) -> set[str]:
                 end = data.index(b"\0", pos)
                 name = data[pos:end]
                 pos = start + ((pos - start + len(name) + 8) & ~7)
+            empty = empty or not name
             if mode >> 12 != 0o16:
                 paths.add(os.fsdecode(name))
+        if empty or _has_link_extension(data, pos):
+            raise SandboxWorkDirError(
+                "the repository uses a split index, which is not supported; run "
+                "`git update-index --no-split-index` in the checkout first"
+            )
         return paths
     except (ValueError, IndexError):
         return set()

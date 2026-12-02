@@ -205,6 +205,35 @@ def test_the_index_reader_matches_git(tmp_repo: Path, version: int):
     assert len(expected) >= 4
 
 
+def _split_index_repo(repo: Path) -> None:
+    """A tracked file that the baseline `.gitignore` matches, then a split index in which the
+    main index holds only replacement entries and points at a shared index file."""
+    _repo_with_ignore(repo, "*.log\n", {"tracked.log": "one\n", "other.txt": "o\n"})
+    _git(repo, "update-index", "--split-index")
+    (repo / "other.txt").write_text("o2\n")
+    _git(repo, "add", "other.txt")
+    assert any(p.name.startswith("sharedindex.") for p in (repo / ".git").iterdir())
+    prepare_work_dir(repo)
+
+
+def test_a_split_index_is_refused_not_misread(tmp_repo: Path):  # CORE-19
+    _split_index_repo(tmp_repo)
+    with pytest.raises(SandboxWorkDirError, match="split index"):
+        parse_index((tmp_repo / ".git" / "index").read_bytes())
+
+
+async def test_an_attempt_over_a_split_index_is_refused_before_it_starts(
+    tmp_repo: Path, fake_docker: FakeDocker
+):  # CORE-19
+    """Read naively, a split index lists replacement entries with empty names instead of the
+    tracked paths, so a tracked file that the baseline rules ignore would vanish from the
+    patch. The runner refuses instead of guessing."""
+    _split_index_repo(tmp_repo)
+    with pytest.raises(SandboxWorkDirError, match="split index"):
+        await _run(fake_docker, tmp_repo, "echo two >> tracked.log\n")
+    assert not any(c[0] == "run" for c in fake_docker.calls())
+
+
 def test_a_damaged_index_gives_no_tracked_paths():
     assert parse_index(b"not an index") == set()
     assert parse_index(b"DIRC" + b"\0\0\0\2" + b"\0\0\0\5" + b"short") == set()
