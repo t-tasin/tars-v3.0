@@ -1,6 +1,6 @@
 import os
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -275,3 +275,32 @@ async def test_the_drivers_infinity_markers_are_the_same_call_again(db_as, proce
     row = record(created_at=at)
     await record_call(gateway, row, call_id=call_id)
     assert await record_call(gateway, row, call_id=call_id) == call_id
+
+
+EAST, WEST = timezone(timedelta(hours=5)), timezone(timedelta(hours=-5))
+
+# Times with a zone at the two instants the driver writes as infinities: the last microsecond
+# of year 9999 and the first of year 1, in UTC.
+EDGE_INSTANTS = {
+    "last-utc": (datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC), "infinity"),
+    "last-west": (datetime(9999, 12, 31, 18, 59, 59, 999999, tzinfo=WEST), "infinity"),
+    "first-utc": (datetime(1, 1, 1, tzinfo=UTC), "-infinity"),
+    "first-east": (datetime(1, 1, 1, 5, tzinfo=EAST), "-infinity"),
+}
+
+
+@pytest.mark.parametrize("at", EDGE_INSTANTS)
+async def test_a_time_at_an_infinity_instant_is_the_same_call_again(db_as, at):
+    gateway = db_as("tars_gateway")
+    call_id = uuid4()
+    when, stored = EDGE_INSTANTS[at]
+    row = record(created_at=when)
+    await record_call(gateway, row, call_id=call_id)
+    assert await execute(
+        gateway, "SELECT created_at::text FROM llm_calls WHERE id = :i", i=call_id
+    ) == [(stored,)]
+    assert await record_call(gateway, row, call_id=call_id) == call_id
+    step = timedelta(microseconds=1 if stored == "-infinity" else -1)
+    near = record(**{**row.__dict__, "created_at": when + step})  # one microsecond inside
+    with pytest.raises(CallIdConflict):
+        await record_call(gateway, near, call_id=call_id)

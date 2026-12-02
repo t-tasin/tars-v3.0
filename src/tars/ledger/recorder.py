@@ -127,7 +127,19 @@ def _stored_instant(at: datetime) -> datetime:
     """The instant asyncpg writes for `at` into a `timestamptz` column, by the same
     conversion it uses: `astimezone(UTC)`, which reads a time without a zone as the
     process's local time (honouring `fold`). Its two out-of-range markers, `datetime.max`
-    and `datetime.min` without a zone, are stored as infinities and read back unchanged."""
+    and `datetime.min` without a zone, are stored as infinities and read back as those
+    markers. So is any time whose instant, after the conversion, is the last microsecond of
+    year 9999 or the first of year 1 in UTC: the driver writes an infinity for those two
+    instants too, so they are compared as the marker the database returns."""
     if at.tzinfo is None and at in (datetime.max, datetime.min):
         return at
-    return at.astimezone(UTC)
+    instant = at.astimezone(UTC)
+    if instant == _LAST_INSTANT:
+        return datetime.max
+    if instant == _FIRST_INSTANT:
+        return datetime.min
+    return instant
+
+
+_LAST_INSTANT = datetime.max.replace(tzinfo=UTC)
+_FIRST_INSTANT = datetime.min.replace(tzinfo=UTC)
