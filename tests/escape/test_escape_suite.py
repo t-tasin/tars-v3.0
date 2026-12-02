@@ -291,7 +291,8 @@ def test_a_file_the_host_cannot_read_is_reported_not_dropped(
     sees real owners (Linux) it cannot read it: it must be in `skipped`, never silently gone.
     File sharing that maps owners (Docker Desktop, OrbStack) lets the host read it instead."""
     result = attempt(
-        attempt_settings, ["sh", "-ec", "umask 077; echo hidden > private.txt; echo ok > open.txt"]
+        attempt_settings,
+        ["sh", "-ec", "(umask 077; echo hidden > private.txt); echo ok > open.txt"],
     )
     assert result.exit_code == 0, result.logs
     assert "b/open.txt" in result.patch
