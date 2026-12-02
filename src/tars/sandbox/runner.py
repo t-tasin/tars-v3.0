@@ -46,7 +46,10 @@ MIN_GIT = (2, 32)
 # resolver when that resolver is on a loopback address (CVE-2024-29018), so a name lookup
 # could carry data out. 25.0.5 is the first release of a current line with the fix.
 MIN_ENGINE = (25, 0, 5)
-ENGINE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(\S*)$")
+# Exactly three dot-separated ASCII numbers of at most four digits, no leading zero, no
+# suffix of any kind: pre-releases (`-rc1`, `-RC1`, `-dev`, ...), distribution builds
+# (`-0ubuntu1`) and `+` build metadata are all refused, so a patched backport is refused too.
+ENGINE_RE = re.compile(r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})", re.ASCII)
 # Every git invocation on the host is killed (with its process group) after this long.
 GIT_TIMEOUT_S = 60
 # The container's home is its own memory-backed directory, not a path in the work directory,
@@ -324,36 +327,49 @@ def check_git_version() -> tuple[int, ...]:
     return version
 
 
+def _engine_version(raw: bytes) -> tuple[int, int, int] | str:
+    """The Docker Engine version in `docker version --format '{{json .Server}}'` output, or a
+    short description of what was found instead. Never raises on malformed output."""
+    line = next((x for x in raw.decode(errors="replace").splitlines() if x[:1] == "{"), "")
+    try:
+        server = json.loads(line) if line else None
+    except ValueError:
+        return "no answer that can be read"
+    components = server.get("Components") if isinstance(server, dict) else None
+    if not isinstance(components, list):
+        return "no component list"
+    engine = next(
+        (c for c in components if isinstance(c, dict) and c.get("Name") == "Engine"), None
+    )
+    if engine is None:
+        return "no Docker Engine component"
+    version = engine.get("Version")
+    if not isinstance(version, str):
+        return "a Docker Engine without a version"
+    m = ENGINE_RE.fullmatch(version)
+    if m is None:
+        return f"Docker Engine {version[:40]!r}"
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
 async def check_engine(s: SandboxSettings) -> tuple[int, int, int]:
     """The Docker Engine version behind `s.docker_bin`; refuses (`SandboxEnvironmentError`)
-    anything that does not report a Docker Engine component of MIN_ENGINE or newer: an older
-    engine, a pre-release, podman (its client and its Docker-compatible API name no `Engine`
-    component), or an engine that cannot be asked. One floor for every line: a patched older
-    line or a distribution's backport is refused too."""
+    anything that does not report a Docker `Engine` component whose version is a plain
+    `MAJOR.MINOR.PATCH` (see ENGINE_RE) of MIN_ENGINE or newer: an older engine, any version
+    with a suffix, podman (its client and its Docker-compatible API name no `Engine`
+    component), malformed output, or an engine that cannot be asked. One floor for every
+    line: a patched older line or a distribution's backport is refused too."""
     floor = ".".join(map(str, MIN_ENGINE))
     code, out, _ = await _docker_raw(
         s, "version", "--format", "{{json .Server}}", limit_s=30, cap=65536
     )
-    found = "no answer"
-    if code == 0:
-        line = next((x for x in out.decode(errors="replace").splitlines() if x[:1] == "{"), "")
-        try:
-            server = json.loads(line) if line else None
-        except ValueError:
-            server = None
-        components = server.get("Components") if isinstance(server, dict) else None
-        engine = next(
-            (c for c in components or [] if isinstance(c, dict) and c.get("Name") == "Engine"),
-            None,
-        )
-        found = "no Docker Engine" if engine is None else f"Docker Engine {engine.get('Version')}"
-        m = ENGINE_RE.match(str(engine.get("Version", ""))) if engine else None
-        if m and not re.search(r"(alpha|beta|rc)", m.group(4)):
-            version = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            if version >= MIN_ENGINE:
-                return version
+    found = _engine_version(out) if code == 0 else "no answer"
+    if isinstance(found, tuple) and found >= MIN_ENGINE:
+        return found
+    if isinstance(found, tuple):
+        found = "Docker Engine " + ".".join(map(str, found))
     raise SandboxEnvironmentError(
-        f"Docker Engine {floor} or newer is required (found {found[:80]}): older engines "
+        f"Docker Engine {floor} or newer is required (found {found}): older engines "
         "forward DNS from internal networks, and other engines lack the network options used"
     )
 

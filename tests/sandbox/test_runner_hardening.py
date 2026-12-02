@@ -239,20 +239,46 @@ def _server(version: str, name: str = "Engine") -> str:
     return json.dumps({"Version": version, "Components": [{"Name": name, "Version": version}]})
 
 
-@pytest.mark.parametrize(
-    "reported",
-    [
-        _server("24.0.9"),  # forwards DNS from internal networks
-        _server("25.0.4"),
-        _server("23.0.11"),  # fixed on its own line, refused anyway: one floor, no exceptions
-        _server("26.0.0-rc2"),  # a release candidate of an affected line
-        _server("5.7.0", name="Podman Engine"),  # the Docker-compatible API of podman
-        "null",  # `podman version` without a remote server
-        "not json",
-        "",
-    ],
-    ids=["24.0.9", "25.0.4", "23.0.11", "26.0.0-rc2", "podman-api", "null", "garbage", "empty"],
-)
+def _raw(server: object) -> str:
+    return json.dumps(server)
+
+
+REFUSED_ENGINES = {
+    "24.0.9": _server("24.0.9"),  # forwards DNS from internal networks
+    "25.0.4": _server("25.0.4"),
+    "23.0.11": _server("23.0.11"),  # fixed on its own line, refused anyway: one floor
+    "3.0.0": _server("3.0.0"),
+    "26.0.0-rc2": _server("26.0.0-rc2"),  # a release candidate of an affected line
+    "25.0.5-RC1": _server("25.0.5-RC1"),  # any suffix after a hyphen, in any letter case
+    "26.0.0-dev": _server("26.0.0-dev"),
+    "26.0.0-preview": _server("26.0.0-preview"),
+    "26.0.0-tp1": _server("26.0.0-tp1"),
+    "distribution build": _server("26.1.3-0ubuntu1~24.04.1"),
+    "plus suffix": _server("25.0.5+dfsg"),
+    "fullwidth digits": _server("\uff12\uff15.0.5"),
+    "v prefix": _server("v25.0.5"),
+    "two parts": _server("25.0"),
+    "four parts": _server("25.0.5.1"),
+    "leading zero": _server("025.0.5"),
+    "huge major": _server("9" * 5000 + ".0.0"),
+    "five-digit part": _server("25.0.10000"),
+    "space": _server("25.0.5 "),
+    "podman api": _server("99.0.0", name="Podman Engine"),
+    "no components": _raw({"Version": "29.4.2"}),
+    "components true": _raw({"Components": True}),
+    "components number": _raw({"Components": 7}),
+    "components string": _raw({"Components": "Engine"}),
+    "component not a mapping": _raw({"Components": [["Engine", "29.4.2"]]}),
+    "version a number": _raw({"Components": [{"Name": "Engine", "Version": 29}]}),
+    "version missing": _raw({"Components": [{"Name": "Engine"}]}),
+    "server a list": _raw([]),
+    "null": "null",  # `podman version` without a remote server
+    "not json": "not json",
+    "empty": "",
+}
+
+
+@pytest.mark.parametrize("reported", REFUSED_ENGINES.values(), ids=REFUSED_ENGINES.keys())
 async def test_an_engine_that_is_old_or_not_docker_is_refused_before_anything_is_created(
     tmp_repo: Path, fake_docker: FakeDocker, reported: str
 ):  # CORE-17
@@ -264,7 +290,7 @@ async def test_an_engine_that_is_old_or_not_docker_is_refused_before_anything_is
     assert [c[0] for c in fake_docker.calls()] == ["version"]
 
 
-@pytest.mark.parametrize("version", ["25.0.5", "26.1.0", "29.4.2"])
+@pytest.mark.parametrize("version", ["25.0.5", "25.0.10", "26.1.0", "29.4.2", "100.0.0"])
 async def test_a_current_docker_engine_is_accepted(
     tmp_repo: Path, fake_docker: FakeDocker, version: str
 ):  # CORE-17
