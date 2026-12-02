@@ -423,6 +423,42 @@ def test_the_budget_allows_a_large_ordinary_answer():
     assert steps_for(schema, text) < VALIDATION_BUDGET * 0.8
 
 
+TYPED_ROW = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "integer"},
+        "name": {"type": "string"},
+        "ok": {"type": "boolean"},
+    },
+    "required": ["id", "name", "ok"],
+}
+PAIR_ROW = {
+    "type": "object",
+    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+    "required": ["a", "b"],
+}
+
+
+def rows_text(row: dict, count: int) -> str:
+    if row is TYPED_ROW:
+        return json.dumps({"rows": [{"id": k, "name": f"n{k}", "ok": True} for k in range(count)]})
+    return json.dumps({"rows": [{"a": 1, "b": 2}] * count})
+
+
+@pytest.mark.parametrize(
+    ("row", "largest"), [(TYPED_ROW, 11_880), (PAIR_ROW, 14_814)], ids=["typed", "pairs"]
+)
+def test_the_largest_list_of_records_the_budget_accepts(row, largest):
+    """The budget's reach on a plain answer: a list of small records, accepted up to this many
+    and refused from one more. Each record costs its keyword checks and its share of the scan,
+    in which an object is charged a step for every two keys."""
+    validator = build_validator(
+        {"type": "object", "properties": {"rows": {"type": "array", "items": row}}}
+    )
+    assert check_output(validator, rows_text(row, largest), MAX_TOKENS)[1] == []
+    assert check_output(validator, rows_text(row, largest + 1), MAX_TOKENS) == TOO_LARGE
+
+
 def test_the_budget_is_a_named_count_of_steps():
     assert isinstance(VALIDATION_BUDGET, int) and VALIDATION_BUDGET > 100_000
 

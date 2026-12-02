@@ -58,7 +58,8 @@ Metering. Every charge is made before the work it pays for, and is an upper boun
 work's cost in units of the costliest step measured (see `schema_check.VALIDATION_BUDGET`):
 
 - the scan: two steps per array or object, plus one per four entries of an array or one per
-  two entries of an object (its keys are checked as well as its values); one more per
+  two entries of an object (its keys are checked as well as its values; what this means
+  for the largest list of records accepted is set out at `VALIDATION_BUDGET`); one more per
   string that is not ASCII and one per 1,024 of its characters (the encoding check);
 - two steps per subschema applied to a value, plus one per keyword in it, plus one per type
   name after the first in a `type` list;

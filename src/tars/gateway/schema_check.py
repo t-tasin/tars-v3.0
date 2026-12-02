@@ -75,6 +75,15 @@ MAX_OUTPUT_BYTES = 512 * 1024
 # The evaluator's step budget for one output, and the cost per step it was derived from:
 # the costliest shapes measured take at most `MEASURED_SECONDS_PER_STEP`, so a whole budget
 # is at most about 0.1 s of evaluation.
+#
+# What it accepts: because the scan charges a step for every two keys of an object (see the
+# metering notes in schema_eval), a plain list of small records reaches the budget before
+# the size cap. A list of three-field records typed `integer`, `string` and `boolean`, all
+# required, is accepted up to 11,880 records (512 KB); a list of `{"a": 1, "b": 2}` records
+# typed `integer`, up to 14,814 (267 KB). Charged one step per four keys, like array
+# entries, the first would reach the size cap at 12,144 records and the second the budget at
+# 15,583: the key charge refuses answers between those sizes, because their keys are real
+# work. test_the_largest_list_of_records_the_budget_accepts pins both sizes.
 VALIDATION_BUDGET = 300_000
 MEASURED_SECONDS_PER_STEP = 0.35e-6
 MAX_REPORTED_ERRORS = 5
