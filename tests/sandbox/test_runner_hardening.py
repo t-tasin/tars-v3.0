@@ -1,6 +1,7 @@
 """Settings are checked where they are used, a container that cannot be removed fails the
 attempt, and the orphan sweep never acts on a listing it did not read in full."""
 
+import json
 from datetime import timedelta
 from pathlib import Path
 
@@ -229,3 +230,54 @@ async def test_a_large_but_complete_listing_is_read_in_full(fake_docker: FakeDoc
 async def test_a_line_that_is_not_an_id_and_a_timestamp_is_ignored(fake_docker: FakeDocker):
     fake_docker.listing("ps", "not-an-id\t1\nabcdef123456\t\nabcdef123457\t12x\n")
     assert await reap_orphans(fake_docker.settings, timedelta(hours=1), now=NOW) == []
+
+
+# ---- the container engine: Docker Engine 25.0.5 or newer, nothing else ----
+
+
+def _server(version: str, name: str = "Engine") -> str:
+    return json.dumps({"Version": version, "Components": [{"Name": name, "Version": version}]})
+
+
+@pytest.mark.parametrize(
+    "reported",
+    [
+        _server("24.0.9"),  # forwards DNS from internal networks
+        _server("25.0.4"),
+        _server("23.0.11"),  # fixed on its own line, refused anyway: one floor, no exceptions
+        _server("26.0.0-rc2"),  # a release candidate of an affected line
+        _server("5.7.0", name="Podman Engine"),  # the Docker-compatible API of podman
+        "null",  # `podman version` without a remote server
+        "not json",
+        "",
+    ],
+    ids=["24.0.9", "25.0.4", "23.0.11", "26.0.0-rc2", "podman-api", "null", "garbage", "empty"],
+)
+async def test_an_engine_that_is_old_or_not_docker_is_refused_before_anything_is_created(
+    tmp_repo: Path, fake_docker: FakeDocker, reported: str
+):  # CORE-17
+    fake_docker.reports_version(reported)
+    with pytest.raises(SandboxEnvironmentError, match="Docker Engine 25.0.5"):
+        await run_attempt(
+            fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
+        )
+    assert [c[0] for c in fake_docker.calls()] == ["version"]
+
+
+@pytest.mark.parametrize("version", ["25.0.5", "26.1.0", "29.4.2"])
+async def test_a_current_docker_engine_is_accepted(
+    tmp_repo: Path, fake_docker: FakeDocker, version: str
+):  # CORE-17
+    fake_docker.reports_version(_server(version))
+    result = await run_attempt(
+        fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
+    )
+    assert result.exit_code == 0
+
+
+async def test_an_engine_that_cannot_be_asked_is_refused(tmp_repo: Path, fake_docker: FakeDocker):
+    fake_docker.version_fails()
+    with pytest.raises(SandboxEnvironmentError, match="Docker Engine 25.0.5"):
+        await run_attempt(
+            fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
+        )

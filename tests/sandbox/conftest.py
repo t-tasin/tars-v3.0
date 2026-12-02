@@ -9,7 +9,8 @@ import pytest
 from tars.sandbox.settings import SandboxSettings
 from tars.sandbox.workdir import prepare_work_dir
 
-# A stand-in for the docker client. `run` records its arguments, optionally appends a line to
+# A stand-in for the docker client. `version` reports a Docker Engine (or what a test sets).
+# `run` records its arguments, optionally appends a line to
 # the file `fake_edit` in the mounted work directory, then either exits with the status in
 # `fake_exit` or (when `fake_hang` exists) stays alive until killed. `kill` and `rm` are
 # recorded so a test can see the runner end the container.
@@ -46,6 +47,13 @@ case "$sub" in
     exit 0
     ;;
   ps) cat "$state/list_ps" 2>/dev/null; exit 0 ;;
+  version)
+    if [ -f "$state/fake_version_fails" ]; then echo "Cannot connect to the daemon"; exit 1; fi
+    if [ -f "$state/fake_version" ]; then cat "$state/fake_version"; else
+      echo '{"Version":"29.4.2","Components":[{"Name":"Engine","Version":"29.4.2"}]}'
+    fi
+    exit 0
+    ;;
   network|volume)
     if [ "$2" = ls ]; then cat "$state/list_$sub" 2>/dev/null; fi
     exit 0
@@ -94,6 +102,14 @@ class FakeDocker:
     def ignore_kill(self) -> None:
         """`docker kill` succeeds but the container client keeps running."""
         (self.dir / "fake_ignore_kill").write_text("")
+
+    def reports_version(self, text: str) -> None:
+        """What `docker version --format '{{json .Server}}'` prints (default: Docker Engine
+        29.4.2)."""
+        (self.dir / "fake_version").write_text(text + "\n")
+
+    def version_fails(self) -> None:
+        (self.dir / "fake_version_fails").write_text("")
 
     def hang(self) -> None:
         (self.dir / "fake_hang").write_text("")

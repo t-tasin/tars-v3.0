@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -30,6 +31,7 @@ __all__ = [
     "SandboxResult",
     "SandboxWorkDirError",
     "SkippedPath",
+    "check_engine",
     "docker_forwarder_args",
     "docker_run_args",
     "prepare_work_dir",
@@ -40,6 +42,11 @@ __all__ = [
 MAX_LOG_BYTES = 1024 * 1024
 MAX_PATCH_BYTES = 64 * 1024 * 1024
 MIN_GIT = (2, 32)
+# Older Docker Engines forward DNS queries from an internal network through the host's own
+# resolver when that resolver is on a loopback address (CVE-2024-29018), so a name lookup
+# could carry data out. 25.0.5 is the first release of a current line with the fix.
+MIN_ENGINE = (25, 0, 5)
+ENGINE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(\S*)$")
 # Every git invocation on the host is killed (with its process group) after this long.
 GIT_TIMEOUT_S = 60
 # The container's home is its own memory-backed directory, not a path in the work directory,
@@ -317,6 +324,40 @@ def check_git_version() -> tuple[int, ...]:
     return version
 
 
+async def check_engine(s: SandboxSettings) -> tuple[int, int, int]:
+    """The Docker Engine version behind `s.docker_bin`; refuses (`SandboxEnvironmentError`)
+    anything that does not report a Docker Engine component of MIN_ENGINE or newer: an older
+    engine, a pre-release, podman (its client and its Docker-compatible API name no `Engine`
+    component), or an engine that cannot be asked. One floor for every line: a patched older
+    line or a distribution's backport is refused too."""
+    floor = ".".join(map(str, MIN_ENGINE))
+    code, out, _ = await _docker_raw(
+        s, "version", "--format", "{{json .Server}}", limit_s=30, cap=65536
+    )
+    found = "no answer"
+    if code == 0:
+        line = next((x for x in out.decode(errors="replace").splitlines() if x[:1] == "{"), "")
+        try:
+            server = json.loads(line) if line else None
+        except ValueError:
+            server = None
+        components = server.get("Components") if isinstance(server, dict) else None
+        engine = next(
+            (c for c in components or [] if isinstance(c, dict) and c.get("Name") == "Engine"),
+            None,
+        )
+        found = "no Docker Engine" if engine is None else f"Docker Engine {engine.get('Version')}"
+        m = ENGINE_RE.match(str(engine.get("Version", ""))) if engine else None
+        if m and not re.search(r"(alpha|beta|rc)", m.group(4)):
+            version = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if version >= MIN_ENGINE:
+                return version
+    raise SandboxEnvironmentError(
+        f"Docker Engine {floor} or newer is required (found {found[:80]}): older engines "
+        "forward DNS from internal networks, and other engines lack the network options used"
+    )
+
+
 class _HostGit:
     """Git on the host, over an object store the host owns, and never over the work directory.
 
@@ -438,8 +479,10 @@ async def run_attempt(
     mode bits, the attempt is refused with `SandboxWorkDirError`. `prepare_work_dir` makes a
     checkout pass, without root; the runner never does it itself.
 
-    Each attempt gets its own internal network and its own egress forwarder, both removed when
-    it ends, so attempts cannot reach each other. The container is killed at the wall-clock limit.
+    The engine must be Docker Engine 25.0.5 or newer (`check_engine`), asked before anything
+    is created. Each attempt gets its own internal network and its own egress forwarder, both
+    removed when it ends, so attempts cannot reach each other. The container is killed at the
+    wall-clock limit.
 
     The patch is the difference between two snapshots the host takes itself, before the
     container starts and after it exits (see `snapshot`), computed by git in a directory the host
@@ -455,6 +498,7 @@ async def run_attempt(
     check_git_version()
     repo_dir = _checked_work_dir(repo_dir)
     await asyncio.to_thread(check_work_dir, repo_dir)
+    await check_engine(s)
     state = Path(tempfile.mkdtemp(prefix="tars-sandbox-"))
     try:
         git = _HostGit(state)
