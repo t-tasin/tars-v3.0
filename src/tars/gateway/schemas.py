@@ -53,13 +53,20 @@ class GatewayRequest(_Strict):
     @classmethod
     def _schema_numbers_usable(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         """A schema number the gateway cannot evaluate in bounded time (not finite, or an
-        integer beyond the literal limit) is refused as the request is read. The parser
-        accepts `NaN` and `Infinity`; `build_validator` applies the same rule again for
-        in-process callers."""
+        integer beyond the literal limit) is refused as the request is read, as a validation
+        error. The parser accepts `NaN` and `Infinity`; `build_validator` applies the same
+        rule again for in-process callers.
+
+        The walk counts the schema's values and characters (`SchemaMeter`) and stops as soon
+        as the schema is known to be beyond the size cap; that refusal is raised as the
+        gateway's own `InvalidRequest("schema_too_large")`, the reason `build_validator`
+        would give the same schema, so an HTTP caller sees it unchanged."""
         if value is not None:
             try:
                 check_schema_data(value)
             except InvalidRequest as exc:
+                if exc.reason == "schema_too_large":
+                    raise
                 raise ValueError(exc.reason) from None
         return value
 

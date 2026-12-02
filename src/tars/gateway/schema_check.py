@@ -5,7 +5,11 @@ gateway fetch anything, run for long, or recurse without bound. This module
 
 - refuses, before anything is reserved, a schema that is too large, too deep or has too many
   nodes, uses any keyword outside a fixed allow-list (which leaves out regular expressions),
-  or refers to anything outside its own document;
+  or refers to anything outside its own document. The schema is caller data of any size (up
+  to the request body cap), so every check that walks it counts the values and characters
+  it is about to visit (`SchemaMeter`) and stops as soon as the schema is known to be beyond
+  `MAX_SCHEMA_BYTES`; list lengths are compared with their caps before a list is read, and
+  the schema is written out to measure it exactly only after that;
 - applies the schema with the gateway's own metered evaluator (`schema_eval`, Draft 2020-12
   semantics for the allowed keywords), whose work is counted as it is done and stops at a
   fixed budget, and which never formats the output or the schema;
@@ -90,17 +94,23 @@ def _keyword_reason(key: Any) -> str:
     return "schema_keyword_" + (text if len(text) <= 40 and set(text) <= _KEY_CHARS else "?")
 
 
+def _check_list_caps(node: dict[str, Any]) -> None:
+    """The length caps of the data lists, compared before any list is read."""
+    enum, required = node.get("enum"), node.get("required")
+    if isinstance(enum, list) and len(enum) > MAX_ENUM_ENTRIES:
+        raise InvalidRequest("schema_enum_too_large")
+    if isinstance(required, list) and len(required) > MAX_REQUIRED_NAMES:
+        raise InvalidRequest("schema_required_too_long")
+
+
 def _check_data_caps(key: str, value: Any) -> None:
-    """The size caps of the data keywords."""
+    """The size caps of the data keywords (their lengths were checked by `_check_list_caps`,
+    and their values are already counted, so each entry written out here is bounded)."""
     if key == "enum" and isinstance(value, list):
-        if len(value) > MAX_ENUM_ENTRIES:
-            raise InvalidRequest("schema_enum_too_large")
         for entry in value:
             _check_data_size(entry)
     elif key == "const":
         _check_data_size(value)
-    elif key == "required" and isinstance(value, list) and len(value) > MAX_REQUIRED_NAMES:
-        raise InvalidRequest("schema_required_too_long")
 
 
 def _check_data_size(value: Any) -> None:
@@ -110,36 +120,82 @@ def _check_data_size(value: Any) -> None:
 
 _INT_LIMIT = 10**MAX_NUMBER_CHARS
 
+# The most JSON values (objects, arrays, strings, numbers, true, false, null) an accepted
+# schema can hold. Written out, a value with `n` values inside it (itself included) takes at
+# least `2n - 1` bytes: a scalar at least one, and an array or object its two brackets, plus
+# its entries, plus a separator before every entry after the first. So a schema within
+# `MAX_SCHEMA_BYTES` holds at most `(MAX_SCHEMA_BYTES + 1) // 2` values, and this cap can only
+# refuse a schema that the byte cap would refuse too. It lets the checks stop as soon as a
+# schema is known to be too large, without writing it out first.
+MAX_SCHEMA_VALUES = (MAX_SCHEMA_BYTES + 1) // 2
 
-def check_schema_data(value: Any) -> None:
+
+class SchemaMeter:
+    """Counts what the schema checks are about to visit, and refuses as `schema_too_large`
+    as soon as the count shows the schema could not fit `MAX_SCHEMA_BYTES`: more values than
+    `MAX_SCHEMA_VALUES`, or more string characters (keys and values) than the byte cap,
+    since every character is at least one byte written out. Values are counted before they
+    are read: a container's entries are paid for, by its length, before any is visited."""
+
+    __slots__ = ("chars", "values")
+
+    def __init__(self) -> None:
+        self.values = 0
+        self.chars = 0
+
+    def count(self, n: int) -> None:
+        if self.values + n > MAX_SCHEMA_VALUES:
+            raise InvalidRequest("schema_too_large")
+        self.values += n
+
+    def text(self, s: str) -> None:
+        if self.chars + len(s) > MAX_SCHEMA_BYTES:
+            raise InvalidRequest("schema_too_large")
+        self.chars += len(s)
+
+
+def check_schema_data(value: Any, meter: SchemaMeter | None = None) -> None:
     """Every value in a keyword's data is JSON the evaluator can use in bounded time: no
     number that is not finite, no integer of more than `MAX_NUMBER_CHARS` digits, and nothing
-    that is not a JSON type. Walked by an explicit stack."""
+    that is not a JSON type. Walked by an explicit stack, counted by `meter` (a new one if
+    none is given, which counts `value` itself; a given meter has already counted it)."""
+    if meter is None:
+        meter = SchemaMeter()
+        meter.count(1)
     stack = [value]
     while stack:
         x = stack.pop()
-        if x is None or isinstance(x, bool | str):
+        if x is None or isinstance(x, bool):
             continue
-        if isinstance(x, int):
+        if isinstance(x, str):
+            meter.text(x)
+        elif isinstance(x, int):
             if not -_INT_LIMIT < x < _INT_LIMIT:
                 raise InvalidRequest("schema_number_too_long")
         elif isinstance(x, float):
             if not math.isfinite(x):
                 raise InvalidRequest("schema_number_not_finite")
         elif isinstance(x, list):
+            meter.count(len(x))
             stack.extend(x)
         elif isinstance(x, dict):
-            if not all(isinstance(k, str) for k in x):
-                raise InvalidRequest("schema_shape")
+            meter.count(len(x))
+            for k in x:
+                if not isinstance(k, str):
+                    raise InvalidRequest("schema_shape")
+                meter.text(k)
             stack.extend(x.values())
         else:
             raise InvalidRequest("schema_shape")
 
 
-def _walk(schema: Any) -> None:
+def _walk(schema: Any, meter: SchemaMeter) -> None:
     """Visit every subschema reachable through the allowed keywords, by an explicit stack,
     refusing any keyword not allowed and any value of the wrong shape, with the depth and
-    node caps applied as it goes. Data values (`enum`, `const`...) are not walked."""
+    node caps applied as it goes. Every value of the schema, subschema or data, is counted
+    by `meter` once, before it is read; the data keywords' values are checked by
+    `check_schema_data` after their lengths are compared with their caps."""
+    meter.count(1)
     stack: list[tuple[Any, int]] = [(schema, 1)]
     nodes = 0
     while stack:
@@ -153,9 +209,14 @@ def _walk(schema: Any) -> None:
             continue
         if not isinstance(node, dict):
             raise InvalidRequest("schema_shape")
+        meter.count(len(node))
+        for key in node:
+            if isinstance(key, str):  # any other key is refused below, by name
+                meter.text(key)
+        _check_list_caps(node)
         for key, value in node.items():
             if key in PLAIN_KEYWORDS:
-                check_schema_data(value)
+                check_schema_data(value, meter)
         check_keyword_shapes(node)
         for key, value in node.items():
             if key in SUBSCHEMA_KEYWORDS:
@@ -163,10 +224,15 @@ def _walk(schema: Any) -> None:
             elif key in SUBSCHEMA_LIST_KEYWORDS:
                 if not isinstance(value, list) or not value:
                     raise InvalidRequest("schema_shape")
+                meter.count(len(value))
                 stack.extend((sub, depth + 1) for sub in value)
             elif key in SUBSCHEMA_MAP_KEYWORDS:
                 if not isinstance(value, dict):
                     raise InvalidRequest("schema_shape")
+                meter.count(len(value))
+                for name in value:
+                    if isinstance(name, str):
+                        meter.text(name)
                 stack.extend((sub, depth + 1) for sub in value.values())
             elif key in PLAIN_KEYWORDS:
                 _check_data_caps(key, value)
@@ -189,7 +255,9 @@ def build_validator(schema: dict[str, Any] | None) -> CompiledSchema | None:
     if schema is None:
         return None
     try:
-        _walk(schema)
+        # Counted as it is walked, so the schema is written out (to measure it exactly) only
+        # once its values and characters are known to be within what the byte cap allows.
+        _walk(schema, SchemaMeter())
         text = json.dumps(schema, ensure_ascii=False, allow_nan=False)
         if len(text.encode("utf-8")) > MAX_SCHEMA_BYTES:
             raise InvalidRequest("schema_too_large")

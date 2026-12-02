@@ -153,7 +153,7 @@ def check_keyword_shapes(node: dict[str, Any]) -> None:
             names = [value] if isinstance(value, str) else value
             ok = (
                 isinstance(names, list)
-                and bool(names)
+                and 0 < len(names) <= len(TYPE_NAMES)  # longer lists repeat a name
                 and all(isinstance(n, str) and n in TYPE_NAMES for n in names)
                 and len(set(names)) == len(names)
             )
