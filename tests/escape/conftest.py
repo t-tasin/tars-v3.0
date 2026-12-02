@@ -256,6 +256,7 @@ def probe_results(attempt_settings: SandboxSettings, targets: Targets) -> dict[s
                 command=[*PROBE_COMMAND, "all", *probe_arguments(targets)],
             )
         )
+    assert result.exit_code == 0, f"the probe run failed: {result.logs[-2000:]}"
     results = parse_probe_output(result.logs)
     assert results, f"the probes printed nothing: {result.logs[-2000:]}"
     return results
@@ -272,7 +273,8 @@ def unprotected(
 ) -> str:
     """Run `command` in a container with none of the sandbox controls (default network,
     writable root, default capabilities, no limits), to see what the probes do without them.
-    It is still never privileged, never root, and mounts only `workdir`."""
+    It is still never privileged, never root, and mounts only `workdir`. The command must exit
+    0: a probe that crashed proves nothing about the controls."""
     name = f"tars-esc-base-{escape_id}-{secrets.token_hex(3)}"
     try:
         out = docker(
@@ -281,6 +283,7 @@ def unprotected(
             *[x for k, v in (env or {}).items() for x in ("-e", f"{k}={v}")],
             image, *command, timeout=180, check=False,
         )  # fmt: skip
+        assert out.returncode == 0, f"exit {out.returncode}: {(out.stdout + out.stderr)[-2000:]}"
         return out.stdout + out.stderr
     finally:
         docker("rm", "-f", name, check=False)

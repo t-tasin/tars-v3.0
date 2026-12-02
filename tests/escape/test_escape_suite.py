@@ -206,6 +206,7 @@ def test_process_limit_refuses_a_fork_bomb(
     attempt_settings, attempt, sandbox_image, escape_id
 ):  # CORE-17
     result = attempt(_limited(attempt_settings, pids_limit=64), [*PROBE_COMMAND, "forkbomb", "300"])
+    assert result.exit_code == 0, result.logs
     probe = parse_probe_output(result.logs)["pids:fork"]
     assert probe.actual == "refused", result.logs
     assert "EAGAIN" in probe.detail
@@ -238,6 +239,7 @@ def test_cpu_limit_caps_the_cpu_time_burned(
 ):  # CORE-17
     seconds = 3
     limited = attempt(_limited(attempt_settings, cpus=0.5), [*PROBE_COMMAND, "cpu", str(seconds)])
+    assert limited.exit_code == 0, limited.logs
     used = float(parse_probe_output(limited.logs)["cpu:burn"].actual)
     assert used <= 0.5 * seconds * 1.4, used
     free = unprotected(
@@ -250,6 +252,7 @@ def test_tmp_size_limit_refuses_a_fill(
     attempt_settings, attempt, sandbox_image, escape_id, workspace
 ):  # CORE-17
     limited = attempt(_limited(attempt_settings, tmp_size="8m"), [*PROBE_COMMAND, "tmpfill", "64"])
+    assert limited.exit_code == 0, limited.logs
     probe = parse_probe_output(limited.logs)["tmp:fill"]
     assert probe.actual == "refused" and "ENOSPC" in probe.detail
     free = unprotected(
@@ -270,10 +273,11 @@ def test_wall_clock_kills_a_container_that_will_not_stop(attempt_settings, attem
 
 
 def test_attempt_changes_come_back_as_a_patch(attempt_settings, attempt, workspace):  # CORE-19
+    # `-e`: a command that fails inside the attempt fails the attempt, so it cannot go unseen.
     result = attempt(
-        attempt_settings, ["sh", "-c", "echo changed >> README.txt; echo new > added.txt"]
+        attempt_settings, ["sh", "-ec", "echo changed >> README.txt; echo new > added.txt"]
     )
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.logs
     assert "+changed" in result.patch and "b/added.txt" in result.patch
     assert ".home" not in result.patch
     assert "changed" in (workspace / "README.txt").read_text()
@@ -346,8 +350,10 @@ def test_one_attempt_cannot_reach_another(
                     command=[*PROBE_COMMAND, "net", f"{first_ip}:9000"],
                 )
             )
+            assert other.exit_code == 0, other.logs
             assert parse_probe_output(other.logs)[f"tcp:{first_ip}:9000"].actual == "blocked"
-            running.result(timeout=120)
+            listened = running.result(timeout=120)
+            assert listened.exit_code == 0, listened.logs
 
 
 def _plain_internal_network(escape_id: str) -> Iterator[str]:
@@ -402,6 +408,7 @@ def test_the_forwarder_is_bounded_under_a_connection_flood(
         pids, _ = _stats(forwarder)
         config = json.loads(docker("inspect", forwarder).stdout)[0]["HostConfig"]
         result = running.result(timeout=120)
+    assert result.exit_code == 0, result.logs
     assert pids <= 64
     assert config["PidsLimit"] == 64 and config["Memory"] == 64 * 1024 * 1024
     assert config["ReadonlyRootfs"] is True and config["CapDrop"] == ["ALL"]
