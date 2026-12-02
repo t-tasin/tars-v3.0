@@ -137,56 +137,100 @@ def _varint(data: bytes, pos: int) -> tuple[int, int]:
     return value, pos
 
 
-def _has_link_extension(data: bytes, pos: int) -> bool:
-    """Whether the extensions after the entries (from `pos` to the trailing checksum) include
-    `link`, the mark of a split index."""
+class _BadIndex(Exception):
+    """The index cannot be read as a git index of a known shape."""
+
+
+def _extensions(data: bytes, pos: int) -> list[bytes]:
+    """The signatures of the extensions between the entries and the trailing checksum. They
+    must fill that space exactly."""
     end = len(data) - 20
-    while pos + 8 <= end:
-        if data[pos : pos + 4] == b"link":
-            return True
-        pos += 8 + int.from_bytes(data[pos + 4 : pos + 8], "big")
-    return False
+    signatures = []
+    while pos < end:
+        if pos + 8 > end:
+            raise _BadIndex("an extension header is cut short")
+        size = int.from_bytes(data[pos + 4 : pos + 8], "big")
+        signatures.append(data[pos : pos + 4])
+        pos += 8 + size
+    if pos != end:
+        raise _BadIndex("an extension runs past the end")
+    return signatures
+
+
+def _entries_of(data: bytes) -> tuple[set[str], bool, int]:
+    """The tracked paths, whether an entry had an empty name, and where the entries end."""
+    version = int.from_bytes(data[4:8], "big")
+    if version not in (2, 3, 4):
+        raise _BadIndex(f"version {version} is not one this reader knows")
+    count = int.from_bytes(data[8:12], "big")
+    pos, previous, paths, empty = 12, b"", set(), False
+    for _ in range(count):
+        start = pos
+        if pos + 62 > len(data) - 20:
+            raise _BadIndex("an entry is cut short")
+        mode = int.from_bytes(data[pos + 24 : pos + 28], "big")
+        flags = int.from_bytes(data[pos + 60 : pos + 62], "big")
+        pos += 62
+        if version >= 3 and flags & 0x4000:
+            pos += 2
+        if version == 4:
+            strip, pos = _varint(data, pos)
+            if strip > len(previous):
+                raise _BadIndex("an entry strips more of the previous name than it has")
+            end = data.index(b"\0", pos)
+            name = previous[: len(previous) - strip] + data[pos:end]
+            previous, pos = name, end + 1
+        else:
+            end = data.index(b"\0", pos)
+            name = data[pos:end]
+            pos = start + ((pos - start + len(name) + 8) & ~7)
+        if flags & 0xFFF != min(len(name), 0xFFF):
+            # git records the name's length in the flags; a mismatch means the entries are
+            # laid out differently (another object hash) or the file is damaged
+            raise _BadIndex("an entry's recorded name length does not match its name")
+        if pos > len(data) - 20:
+            raise _BadIndex("an entry runs into the checksum")
+        empty = empty or not name
+        if mode >> 12 != 0o16:
+            paths.add(os.fsdecode(name))
+    return paths, empty, pos
 
 
 def parse_index(data: bytes) -> set[str]:
-    """Paths tracked by a git index file (versions 2 to 4). Anything unreadable gives none.
+    """Paths tracked by a git index file: versions 2 to 4, SHA-1 object ids.
 
-    A split index raises `SandboxWorkDirError`: it keeps most entries in a shared index file
-    and lists only replacements here, some with empty names, so reading this file alone would
-    lose tracked paths. It is refused rather than resolved, so no second file is parsed."""
+    Anything else raises `SandboxWorkDirError`, because reading no tracked paths from an index
+    that exists would let a tracked file the baseline ignore rules match drop out of the patch
+    without a word: a file that is not an index, an unknown version, an entry or extension cut
+    short, a recorded name length that does not match (another object hash, such as a SHA-256
+    repository, lays entries out differently), and a trailing checksum that is neither the
+    SHA-1 of the content nor all zeros (`index.skipHash`).
+
+    A split index raises too: it keeps most entries in a shared index file and lists only
+    replacements here, some with empty names, so reading this file alone would lose tracked
+    paths. It is found by its `link` extension or by an empty entry name, and is refused
+    rather than resolved, so no second file is parsed."""
     try:
-        if data[:4] != b"DIRC":
-            return set()
-        version = int.from_bytes(data[4:8], "big")
-        count = int.from_bytes(data[8:12], "big")
-        pos, previous, paths, empty = 12, b"", set(), False
-        for _ in range(count):
-            start = pos
-            mode = int.from_bytes(data[pos + 24 : pos + 28], "big")
-            flags = int.from_bytes(data[pos + 60 : pos + 62], "big")
-            pos += 62
-            if version >= 3 and flags & 0x4000:
-                pos += 2
-            if version == 4:
-                strip, pos = _varint(data, pos)
-                end = data.index(b"\0", pos)
-                name = previous[: len(previous) - strip] + data[pos:end]
-                previous, pos = name, end + 1
-            else:
-                end = data.index(b"\0", pos)
-                name = data[pos:end]
-                pos = start + ((pos - start + len(name) + 8) & ~7)
-            empty = empty or not name
-            if mode >> 12 != 0o16:
-                paths.add(os.fsdecode(name))
-        if empty or _has_link_extension(data, pos):
-            raise SandboxWorkDirError(
-                "the repository uses a split index, which is not supported; run "
-                "`git update-index --no-split-index` in the checkout first"
-            )
-        return paths
-    except (ValueError, IndexError):
-        return set()
+        if len(data) < 32 or data[:4] != b"DIRC":
+            raise _BadIndex("it does not start like a git index")
+        trailer = data[-20:]
+        digest = hashlib.sha1(data[:-20]).digest()  # noqa: S324 - git's index checksum
+        if trailer != digest and trailer != b"\0" * 20:
+            raise _BadIndex("its checksum does not match (damaged, or not a SHA-1 repository)")
+        paths, empty, pos = _entries_of(data)
+        signatures = _extensions(data, pos)
+    except (ValueError, IndexError, _BadIndex) as e:
+        reason = str(e) if isinstance(e, _BadIndex) else "it is cut short or damaged"
+        raise SandboxWorkDirError(
+            f"the repository's index cannot be read ({reason}); the attempt is refused rather "
+            "than guess which paths are tracked"
+        ) from e
+    if empty or b"link" in signatures:
+        raise SandboxWorkDirError(
+            "the repository uses a split index, which is not supported; run "
+            "`git update-index --no-split-index` in the checkout first"
+        )
+    return paths
 
 
 def _read_small(dfd: int, name: str, limit: int) -> bytes | None:
@@ -204,8 +248,39 @@ def _read_small(dfd: int, name: str, limit: int) -> bytes | None:
         os.close(fd)
 
 
+def _read_index(git: int) -> bytes | None:
+    """The bytes of `.git/index`, or None when there is no index file. An index that exists
+    but is not a regular file, cannot be opened, or is over MAX_INDEX_BYTES raises."""
+    try:
+        fd = os.open("index", FILE_FLAGS, dir_fd=git)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise SandboxWorkDirError(
+            f"the repository's index cannot be opened ({os.strerror(e.errno or 0)})"
+        ) from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SandboxWorkDirError("the repository's index is not a regular file")
+        chunks, total = [], 0
+        while chunk := os.read(fd, 1 << 20):
+            total += len(chunk)
+            if total > MAX_INDEX_BYTES:
+                raise SandboxWorkDirError("the repository's index is larger than the limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def read_tracked_paths(root: Path) -> set[str]:
-    """Paths the caller's index tracks, read as data from `.git/index` (never through a link)."""
+    """Paths the caller's index tracks, read as data from `.git/index` (never through a link).
+
+    No `.git` directory, or no index file in it (a repository with nothing added yet), means
+    nothing is tracked. A `.git` that is a file (a linked worktree or a submodule points at its
+    git directory elsewhere) is not followed and also counts as nothing tracked. An index that
+    exists but cannot be read raises `SandboxWorkDirError` (see `parse_index`)."""
     try:
         top = os.open(root, DIR_FLAGS)
     except OSError:
@@ -216,12 +291,12 @@ def read_tracked_paths(root: Path) -> set[str]:
         except OSError:
             return set()
         try:
-            data = _read_small(git, "index", MAX_INDEX_BYTES)
+            data = _read_index(git)
         finally:
             os.close(git)
     finally:
         os.close(top)
-    return parse_index(data) if data else set()
+    return set() if data is None else parse_index(data)
 
 
 def snapshot(

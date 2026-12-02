@@ -1,6 +1,7 @@
 """What the host reads back from a work directory after an attempt, and what it leaves out."""
 
 import asyncio
+import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -234,9 +235,136 @@ async def test_an_attempt_over_a_split_index_is_refused_before_it_starts(
     assert not any(c[0] == "run" for c in fake_docker.calls())
 
 
-def test_a_damaged_index_gives_no_tracked_paths():
-    assert parse_index(b"not an index") == set()
-    assert parse_index(b"DIRC" + b"\0\0\0\2" + b"\0\0\0\5" + b"short") == set()
+def _signed(body: bytes) -> bytes:
+    return body + hashlib.sha1(body).digest()  # noqa: S324 - git's index checksum
+
+
+def _one_entry_index(name: bytes) -> bytes:
+    """A version 2 index with one regular-file entry, signed like git signs it."""
+    entry = b"\0" * 24 + (0o100644).to_bytes(4, "big") + b"\0" * 12 + b"\1" * 20
+    entry += len(name).to_bytes(2, "big") + name
+    entry += b"\0" * (8 - (len(entry) % 8))
+    return _signed(b"DIRC" + (2).to_bytes(4, "big") + (1).to_bytes(4, "big") + entry)
+
+
+def test_the_hand_built_index_is_read_like_one_git_wrote():
+    assert parse_index(_one_entry_index(b"a.txt")) == {"a.txt"}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"not an index",
+        b"DIRC" + b"\0\0\0\2" + b"\0\0\0\5" + b"short",
+        _signed(b"DIRC" + (5).to_bytes(4, "big") + (0).to_bytes(4, "big")),  # unknown version
+        _one_entry_index(b"a.txt")[:-25],  # truncated
+        _one_entry_index(b"a.txt")[:-20] + b"\x01" * 20,  # checksum does not match
+        _signed(_one_entry_index(b"a.txt")[:-20] + b"XTRA\0\0\0\x09abc"),  # extension cut short
+    ],
+    ids=["not-an-index", "short", "version-5", "truncated", "bad-checksum", "bad-extension"],
+)
+def test_an_index_that_cannot_be_read_is_refused(data: bytes):  # CORE-19
+    """Reading no tracked paths from it would drop ignored-but-tracked edits from the patch,
+    which is exactly the harm a split index caused; the attempt is refused instead."""
+    with pytest.raises(SandboxWorkDirError, match="index"):
+        parse_index(data)
+
+
+def test_a_damaged_index_on_disk_is_refused(tmp_repo: Path):
+    index = tmp_repo / ".git" / "index"
+    data = index.read_bytes()
+    index.write_bytes(data[: len(data) // 2])
+    with pytest.raises(SandboxWorkDirError, match="index"):
+        snapshot.read_tracked_paths(tmp_repo)
+
+
+def test_an_index_over_the_size_cap_is_refused(tmp_repo: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(snapshot, "MAX_INDEX_BYTES", 16)
+    with pytest.raises(SandboxWorkDirError, match="index"):
+        snapshot.read_tracked_paths(tmp_repo)
+
+
+def test_an_index_that_is_not_a_regular_file_is_refused(tmp_repo: Path):
+    index = tmp_repo / ".git" / "index"
+    index.unlink()
+    index.mkdir()
+    with pytest.raises(SandboxWorkDirError, match="index"):
+        snapshot.read_tracked_paths(tmp_repo)
+
+
+def test_the_index_of_a_sha256_repository_is_refused(tmp_path: Path):
+    repo = tmp_path / "sha256"
+    repo.mkdir()
+    _git(repo, "init", "-q", "--object-format=sha256")
+    (repo / "a.txt").write_text("a")
+    _git(repo, "add", "a.txt")
+    with pytest.raises(SandboxWorkDirError, match="index"):
+        snapshot.read_tracked_paths(repo)
+
+
+def test_the_index_of_a_sha256_repository_without_a_checksum_is_refused(tmp_path: Path):
+    """With `index.skipHash` the trailer is zeros, so only the entry layout can tell."""
+    repo = tmp_path / "sha256"
+    repo.mkdir()
+    _git(repo, "init", "-q", "--object-format=sha256")
+    for name in ("a.txt", "bb.txt", "ccc.txt"):
+        (repo / name).write_text(name)
+    _git(repo, "-c", "index.skipHash=true", "add", ".")
+    with pytest.raises(SandboxWorkDirError, match="index"):
+        snapshot.read_tracked_paths(repo)
+
+
+def test_an_entry_whose_recorded_name_length_differs_is_refused():
+    good = _one_entry_index(b"a.txt")[:-20]
+    flags_at = 12 + 60
+    bad = good[:flags_at] + (4).to_bytes(2, "big") + good[flags_at + 2 :]
+    with pytest.raises(SandboxWorkDirError, match="name length"):
+        parse_index(_signed(bad))
+
+
+def test_no_git_directory_or_no_index_means_nothing_is_tracked(tmp_path: Path):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert snapshot.read_tracked_paths(plain) == set()
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    _git(fresh, "init", "-q")
+    assert not (fresh / ".git" / "index").exists()
+    assert snapshot.read_tracked_paths(fresh) == set()
+
+
+def test_an_index_written_without_a_checksum_is_read(tmp_repo: Path):
+    (tmp_repo / "b.txt").write_text("b")
+    _git(tmp_repo, "-c", "index.skipHash=true", "add", "b.txt")
+    assert (tmp_repo / ".git" / "index").read_bytes()[-20:] == b"\0" * 20
+    expected = set(_git(tmp_repo, "ls-files").splitlines())
+    assert parse_index((tmp_repo / ".git" / "index").read_bytes()) == expected
+
+
+def test_a_split_index_is_found_by_its_link_extension_alone():
+    """Built by hand: real split indexes also hold an entry with an empty name, which would
+    hide whether the extension alone is noticed."""
+    plain = _one_entry_index(b"a.txt")[:-20]
+    data = _signed(plain + b"link" + (20).to_bytes(4, "big") + b"\0" * 20)
+    with pytest.raises(SandboxWorkDirError, match="split index"):
+        parse_index(data)
+
+
+def test_a_split_index_is_found_by_an_empty_entry_name_alone():
+    data = _one_entry_index(b"")
+    assert b"link" not in data
+    with pytest.raises(SandboxWorkDirError, match="split index"):
+        parse_index(data)
+
+
+async def test_an_attempt_over_a_damaged_index_is_refused_before_it_starts(
+    tmp_repo: Path, fake_docker: FakeDocker
+):  # CORE-19
+    index = tmp_repo / ".git" / "index"
+    index.write_bytes(index.read_bytes()[:40])
+    with pytest.raises(SandboxWorkDirError, match="index"):
+        await _run(fake_docker, tmp_repo, "echo two >> README.txt\n")
+    assert not any(c[0] == "run" for c in fake_docker.calls())
 
 
 async def test_a_symbolic_link_is_a_link_in_the_patch_and_its_target_is_not_read(
