@@ -8,10 +8,12 @@ prompt or completion, and an unexpected failure is an opaque 500.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import hmac
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -67,6 +69,16 @@ async def _read[M: BaseModel](request: Request, model: type[M]) -> M:
         raise gerr.InvalidRequest("body") from None
 
 
+def _freeze_long_lived_objects() -> None:
+    """Move every object alive when the service starts (modules, configuration, the gateway
+    and its wiring, all kept for the life of the process) out of the cyclic collector's
+    generations, after one collection so that no garbage is kept with them. A full
+    collection, which can run inside any request, then walks only what was made since, not
+    the whole of the process; the collector itself stays on throughout."""
+    gc.collect()
+    gc.freeze()
+
+
 def create_app(
     gateway: Gateway,
     service_tokens: Mapping[str, str],
@@ -81,7 +93,15 @@ def create_app(
         check_tokens_have_policies(service_tokens, policies)
     except Exception as exc:
         raise gerr.GatewayConfigError(str(exc)) from None
-    app = FastAPI(title="tars gateway", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        _freeze_long_lived_objects()
+        yield
+
+    app = FastAPI(
+        title="tars gateway", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan
+    )
 
     def authenticate(request: Request) -> ServicePolicy:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")

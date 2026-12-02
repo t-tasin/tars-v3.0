@@ -26,13 +26,9 @@ every step, including the scan for values that cannot be returned, is charged ag
 
 from __future__ import annotations
 
-import gc
 import json
 import math
 import re
-import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -309,43 +305,16 @@ def _finite_float(text: str) -> float:
 # used; otherwise every literal goes through the checking hooks above.
 _LONG_NUMBER_RUN = re.compile("[0-9.eE+]{" + str(MAX_NUMBER_CHARS + 1) + "}")
 
-# The cyclic garbage collector is paused while an output is parsed. Parsing builds a tree (no
-# cycles to collect), but each collection the allocations trigger walks every tracked object
-# in the process, so with it running the parse time grew with the size of the whole heap
-# (measured: 35 ms alone, 130 ms beside other live data, for the same 512 KiB). Pauses from
-# several threads are counted, and collection resumes only if it was on before the first.
-_gc_lock = threading.Lock()
-_gc_pauses = 0
-_gc_was_enabled = False
-
-
-@contextmanager
-def _gc_paused() -> Iterator[None]:
-    global _gc_pauses, _gc_was_enabled
-    with _gc_lock:
-        if _gc_pauses == 0:
-            _gc_was_enabled = gc.isenabled()
-            gc.disable()
-        _gc_pauses += 1
-    try:
-        yield
-    finally:
-        with _gc_lock:
-            _gc_pauses -= 1
-            if _gc_pauses == 0 and _gc_was_enabled:
-                gc.enable()
-
 
 def _parse(text: str) -> Any:
-    with _gc_paused():
-        if _LONG_NUMBER_RUN.search(text) is None:
-            return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
-        return json.loads(
-            text,
-            parse_constant=_reject_constant,
-            parse_float=_finite_float,
-            parse_int=_bounded_int,
-        )
+    if _LONG_NUMBER_RUN.search(text) is None:
+        return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+    return json.loads(
+        text,
+        parse_constant=_reject_constant,
+        parse_float=_finite_float,
+        parse_int=_bounded_int,
+    )
 
 
 _REFUSED = {

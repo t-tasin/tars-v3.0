@@ -302,3 +302,32 @@ async def test_a_schema_holding_a_non_finite_number_is_refused_at_the_door(
     )
     assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
     assert fake.requests == []
+
+
+async def test_the_service_freezes_what_it_holds_once_when_it_starts(monkeypatch):
+    """Objects alive when the service starts (modules, configuration, the wiring) live as long
+    as the process: they are moved out of the collector's generations once, at startup, so a
+    full collection during a request does not walk them."""
+    import gc
+
+    frozen: list[int] = []
+    monkeypatch.setattr(gc, "freeze", lambda: frozen.append(1))
+    app = create_app(Raising(RuntimeError("unused")), {"svc": digest(TOKEN)}, {"svc": POLICY})
+    assert frozen == []  # building the application is not starting it
+    async with app.router.lifespan_context(app):
+        assert frozen == [1]
+    assert frozen == [1]
+
+
+def test_importing_the_gateway_freezes_nothing():
+    import subprocess
+    import sys
+
+    code = (
+        "import gc\n"
+        "calls = []\n"
+        "gc.freeze = lambda: calls.append(1)\n"
+        "import tars.gateway.app, tars.gateway.service, tars.gateway.schema_check\n"
+        "raise SystemExit(len(calls))"
+    )
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0

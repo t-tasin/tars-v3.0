@@ -393,6 +393,49 @@ def test_parses_in_several_threads_leave_the_collector_on():
     assert errors == [] and gc.isenabled()
 
 
+def test_checking_never_turns_the_collector_off(monkeypatch):
+    """The collector is process-wide: checking many large answers at once must leave it on
+    for the rest of the process all the time, not only once the checks are over."""
+    changed: list[str] = []
+    for name in ("disable", "enable", "set_threshold", "freeze", "unfreeze"):
+        original = getattr(gc, name)
+
+        def record(*args, _name=name, _original=original):
+            changed.append(_name)
+            return _original(*args)
+
+        monkeypatch.setattr(gc, name, record)
+    validator = build_validator({"type": "object"})
+    answers = [fill("[]"), fill("0e0"), fill("[" * 29 + "1" + "]" * 29)]
+    stop = threading.Event()
+    samples: list[bool] = []
+    errors: list[BaseException] = []
+
+    def sample():
+        while not stop.is_set():
+            samples.append(gc.isenabled())
+            time.sleep(0.0005)
+
+    def work():
+        try:
+            for text in answers * 2:
+                check_output(validator, text, MAX_TOKENS)
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    sampler = threading.Thread(target=sample)
+    sampler.start()
+    workers = [threading.Thread(target=work) for _ in range(4)]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join()
+    stop.set()
+    sampler.join()
+    assert errors == [] and changed == []
+    assert len(samples) > 20 and all(samples)
+
+
 def test_a_number_run_inside_a_string_only_changes_the_parsing_route():
     text = json.dumps({"a": "1" * 100, "b": [1, 2.5, -3]})
     assert check_output(build_validator({"type": "object"}), text, MAX_TOKENS) == (
