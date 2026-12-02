@@ -45,6 +45,7 @@ from tars.sandbox.snapshot import (
 __all__ = [
     "SANDBOX_GID",
     "SANDBOX_UID",
+    "check_caller",
     "check_checkout_path",
     "check_work_dir",
     "prepare_work_dir",
@@ -124,6 +125,17 @@ def _open_checkout(path: Path) -> tuple[int, int]:
             "the work directory cannot be opened as a directory without following a link"
         ) from e
     return parent, top
+
+
+def check_caller() -> None:
+    """Refuse (`SandboxWorkDirError`) when this process runs as the sandbox user. The owner's
+    bits would then apply to the attempt for every entry the caller owns, private ones
+    included, and no mode could keep it out of them."""
+    if os.geteuid() == SANDBOX_UID:
+        raise SandboxWorkDirError(
+            f"this process runs as uid {SANDBOX_UID}, the user attempts run as, so they would "
+            "own its files, private ones included; the host service must not run as that user"
+        )
 
 
 PRIVATE = "private"  # the problem of a directory the walk was told not to enter
@@ -268,8 +280,10 @@ def prepare_work_dir(path: Path) -> list[SkippedPath]:
     with a git-like name (the attempt has no need to write them and the host never reads them
     back), and links (never followed, so nothing outside the checkout is reached through one).
     The list returned holds what was reported (bounded like the snapshot's skipped list); an
-    empty list means everything was prepared.
+    empty list means everything was prepared. A caller running as the sandbox user is refused
+    (`check_caller`).
     """
+    check_caller()
     parent, top = _open_checkout(path)
     try:
         st = os.fstat(parent)
@@ -342,7 +356,9 @@ def check_work_dir(path: Path) -> None:
     Not judged: links and special files (a link's own mode means nothing, and the attempt may
     replace either if their directory is writable), the git directory (the attempt does not
     need to write it), and everything mode bits do not show (see `writable_by_sandbox`). A
-    passed check is necessary for the attempt to change the tree, not sufficient."""
+    passed check is necessary for the attempt to change the tree, not sufficient. A caller
+    running as the sandbox user is refused (`check_caller`)."""
+    check_caller()
     parent, top = _open_checkout(path)
     try:
         os.close(parent)

@@ -418,3 +418,41 @@ def test_the_walk_has_a_directory_cap(checkout: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(snapshot, "MAX_DIRS", 2)
     with pytest.raises(SandboxWorkDirError, match="too many directories"):
         (prepare_work_dir if which == "prepare" else check_work_dir)(checkout)
+
+
+# ---- a caller that is itself the sandbox user ----
+
+
+@pytest.fixture
+def caller_is_sandbox_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The owner's bits would apply to the attempt for every entry the caller owns, so a 0600
+    `.env` would be the attempt's to read, and no mode could keep it out."""
+    monkeypatch.setattr(os, "geteuid", lambda: SANDBOX_UID)
+
+
+@pytest.mark.usefixtures("caller_is_sandbox_user")
+def test_prepare_refuses_a_caller_running_as_the_sandbox_user(checkout: Path):
+    (checkout / ".env").write_text("SECRET=1\n")
+    (checkout / ".env").chmod(0o600)
+    before = {p: _mode(p) for p in checkout.rglob("*")}
+    with pytest.raises(SandboxWorkDirError, match=f"uid {SANDBOX_UID}.*must not run as"):
+        prepare_work_dir(checkout)
+    assert {p: _mode(p) for p in checkout.rglob("*")} == before
+
+
+@pytest.mark.usefixtures("caller_is_sandbox_user")
+def test_check_refuses_a_caller_running_as_the_sandbox_user(checkout: Path):
+    with pytest.raises(SandboxWorkDirError, match=f"uid {SANDBOX_UID}.*must not run as"):
+        check_work_dir(checkout)
+
+
+async def test_an_attempt_by_a_caller_running_as_the_sandbox_user_is_refused_first(
+    checkout: Path, fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+):
+    prepare_work_dir(checkout)
+    monkeypatch.setattr(os, "geteuid", lambda: SANDBOX_UID)
+    with pytest.raises(SandboxWorkDirError, match="must not run as"):
+        await run_attempt(
+            fake_docker.settings, run_token=TOKEN, repo_dir=checkout, command=["true"]
+        )
+    assert fake_docker.calls() == []

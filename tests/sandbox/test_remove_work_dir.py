@@ -4,6 +4,7 @@ running as that user empties the tree first and the host removes what is left. H
 docker client plays the container: its script runs in the work directory as the host user."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -131,3 +132,13 @@ async def test_a_container_that_cannot_be_removed_is_an_error(tree: Path, fake_d
     fake_docker.removals_fail()
     with pytest.raises(SandboxEnvironmentError, match="could not be removed"):
         await remove_work_dir(fake_docker.settings, tree)
+
+
+async def test_a_caller_running_as_the_sandbox_user_is_refused_first(
+    tree: Path, fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(os, "geteuid", lambda: runner.SANDBOX_UID)
+    with pytest.raises(SandboxWorkDirError, match="must not run as"):
+        await remove_work_dir(fake_docker.settings, tree)
+    assert fake_docker.calls() == []
+    assert (tree / "top.txt").exists()  # noqa: ASYNC240

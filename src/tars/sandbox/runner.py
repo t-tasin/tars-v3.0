@@ -27,6 +27,7 @@ from tars.sandbox.snapshot import (
 )
 from tars.sandbox.workdir import (
     SANDBOX_UID,
+    check_caller,
     check_checkout_path,
     check_work_dir,
     prepare_work_dir,
@@ -706,7 +707,8 @@ async def remove_work_dir(s: SandboxSettings, work_dir: Path) -> list[SkippedPat
     10001 (on Linux the caller cannot empty a directory that user made with mode 0755).
 
     `work_dir` must pass the same path rules as `prepare_work_dir` (a plain absolute path to a
-    real directory, not a link); the engine must pass `check_engine`. A throwaway container
+    real directory, not a link); the engine must pass `check_engine`; the caller must not run
+    as the sandbox user (`check_caller`). A throwaway container
     runs as uid 10001 with no network, a read-only root, no capabilities and bounded resources
     and time (`docker_cleanup_args`); it makes what it owns removable and deletes what it can.
     It is removed by name afterwards on every path, a timeout included; if it cannot be
@@ -718,6 +720,7 @@ async def remove_work_dir(s: SandboxSettings, work_dir: Path) -> list[SkippedPat
     placed inside the tree after the attempt (the host removal would descend into it; the
     check before an attempt refuses one)."""
     s = s.checked()
+    check_caller()
     check_checkout_path(work_dir)
     _checked_mount_source(work_dir)
     await check_engine(s)
