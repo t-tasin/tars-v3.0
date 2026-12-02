@@ -301,6 +301,9 @@ async def test_a_schema_holding_a_non_finite_number_is_refused_at_the_door(
         "/v1/calls", content=body, headers={**auth(), "content-type": "application/json"}
     )
     assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    # "body" comes only from the request model; the validator built later would say
+    # "schema_number_not_finite"
+    assert r.json()["error"]["detail"]["reason"] == "body"
     assert fake.requests == []
 
 
