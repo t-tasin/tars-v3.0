@@ -337,21 +337,50 @@ def _read_index(git: int) -> bytes | None:
         os.close(fd)
 
 
+USE_A_FULL_CLONE = "use a full clone (with its own `.git` directory) as the work directory"
+
+
+def _open_git_dir(top: int) -> int | None:
+    """The caller's `.git` directory opened, or None when there is no `.git` at all. Anything
+    else that stands there is refused: only "the name does not exist" means "no repository"."""
+    try:
+        return os.open(".git", DIR_FLAGS, dir_fd=top)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        try:
+            st = os.stat(".git", dir_fd=top, follow_symlinks=False)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISREG(st.st_mode):
+            found = (
+                "`.git` is a file (a linked worktree or a submodule checkout), and the git "
+                "directory it names is not read"
+            )
+        elif st is not None and stat.S_ISLNK(st.st_mode):
+            found = "`.git` is a symbolic link, which is not followed"
+        else:
+            found = f"`.git` cannot be opened ({os.strerror(e.errno or 0)})"
+        raise SandboxWorkDirError(
+            f"the tracked paths cannot be read: {found}; {USE_A_FULL_CLONE}"
+        ) from e
+
+
 def read_tracked_paths(root: Path, *, deadline: float | None = None) -> set[str]:
     """Paths the caller's index tracks, read as data from `.git/index` (never through a link).
 
-    No `.git` directory, or no index file in it (a repository with nothing added yet), means
-    nothing is tracked. A `.git` that is a file (a linked worktree or a submodule points at its
-    git directory elsewhere) is not followed and also counts as nothing tracked. An index that
-    exists but cannot be read raises `SandboxWorkDirError` (see `parse_index`)."""
+    No `.git` at all, or no index file in the `.git` directory (a repository with nothing
+    added yet), means nothing is tracked. Anything else at `.git` raises
+    `SandboxWorkDirError`: a file (a linked worktree or a submodule names its git directory
+    elsewhere, which is not followed), a link, or a directory that cannot be opened. So does
+    an index that exists but cannot be read (see `parse_index`)."""
     try:
         top = os.open(root, DIR_FLAGS)
-    except OSError:
-        return set()
+    except OSError as e:
+        raise SandboxWorkDirError("work directory cannot be opened without following a link") from e
     try:
-        try:
-            git = os.open(".git", DIR_FLAGS, dir_fd=top)
-        except OSError:
+        git = _open_git_dir(top)
+        if git is None:
             return set()
         try:
             data = _read_index(git)

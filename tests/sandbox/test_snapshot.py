@@ -335,6 +335,44 @@ def test_no_git_directory_or_no_index_means_nothing_is_tracked(tmp_path: Path):
     assert snapshot.read_tracked_paths(fresh) == set()
 
 
+def test_a_linked_worktree_is_refused_not_read_as_nothing_tracked(tmp_repo: Path):
+    """Its `.git` is a file naming a git directory elsewhere. Read as "nothing tracked", a
+    tracked file that the baseline rules ignore would drop out of the patch."""
+    worktree = tmp_repo.parent / "linked"
+    _git(tmp_repo, "worktree", "add", "-q", str(worktree))
+    assert (worktree / ".git").is_file()
+    with pytest.raises(SandboxWorkDirError, match=r"`\.git` is a file.*full clone"):
+        snapshot.read_tracked_paths(worktree)
+
+
+def test_a_git_entry_that_is_a_link_is_refused(tmp_repo: Path, tmp_path: Path):
+    (tmp_repo / ".git").rename(tmp_path / "elsewhere.git")
+    (tmp_repo / ".git").symlink_to(tmp_path / "elsewhere.git")
+    with pytest.raises(SandboxWorkDirError, match=r"`\.git` is a symbolic link.*full clone"):
+        snapshot.read_tracked_paths(tmp_repo)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens a directory whatever its mode")
+def test_a_git_directory_that_cannot_be_opened_is_refused(tmp_repo: Path):
+    (tmp_repo / ".git").chmod(0)
+    try:
+        with pytest.raises(SandboxWorkDirError, match=r"`\.git` cannot be opened.*full clone"):
+            snapshot.read_tracked_paths(tmp_repo)
+    finally:
+        (tmp_repo / ".git").chmod(0o755)
+
+
+async def test_an_attempt_over_a_linked_worktree_is_refused_before_it_starts(
+    tmp_repo: Path, fake_docker: FakeDocker
+):
+    worktree = tmp_repo.parent / "linked"
+    _git(tmp_repo, "worktree", "add", "-q", str(worktree))
+    assert prepare_work_dir(worktree) == []
+    with pytest.raises(SandboxWorkDirError, match="full clone"):
+        await _run(fake_docker, worktree, "echo two >> README.txt\n")
+    assert not any(c[0] == "run" for c in fake_docker.calls())
+
+
 def test_an_index_written_without_a_checksum_is_read(tmp_repo: Path):
     (tmp_repo / "b.txt").write_text("b")
     _git(tmp_repo, "-c", "index.skipHash=true", "add", "b.txt")

@@ -153,12 +153,20 @@ async def test_nothing_outside_is_touched_through_a_link(
         fake_docker.sandbox_runs(LEGIT)
     else:
         fake_docker.sandbox_runs(script + "\n" + LEGIT)
-    result = await run_attempt(
-        fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
-    )
+    if case == "git-dir" and when == "before":
+        # the caller's own `.git` is a link: refused before the attempt, and not followed
+        with pytest.raises(SandboxWorkDirError, match="symbolic link"):
+            await run_attempt(
+                fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
+            )
+        assert not any(c[0] == "run" for c in fake_docker.calls())
+    else:
+        result = await run_attempt(
+            fake_docker.settings, run_token=TOKEN, repo_dir=tmp_repo, command=["true"]
+        )
+        assert "+changed" in result.patch
     assert _snapshot(outside) == before
     assert (outside / "sentinel.txt").read_text() == "keep"
-    assert "+changed" in result.patch
 
 
 async def test_a_work_directory_that_is_itself_a_link_is_refused(
