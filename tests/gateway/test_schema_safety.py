@@ -467,6 +467,41 @@ def test_an_output_number_beyond_the_literal_limit_is_a_schema_failure(literal):
     assert data is None and errors == ["output has a number that is too long"]
 
 
+@pytest.mark.parametrize(
+    "literal",
+    ["1.7976931348623159e308", "-1.7976931348623159e308", "1e400000", "-1e999", "1E+400"],
+    ids=["just-above-max", "just-below-min", "huge-exponent", "negative", "capital-e"],
+)
+def test_a_valid_number_beyond_the_double_range_has_its_own_refusal(literal):
+    data, errors = check_output(build_validator({"type": "object"}), '{"n": ' + literal + "}", 1000)
+    assert data is None and errors == ["output has a number out of range"]
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "01", "+1"])
+def test_number_spellings_json_does_not_allow_are_still_not_valid_json(literal):
+    data, errors = check_output(build_validator({"type": "object"}), '{"n": ' + literal + "}", 1000)
+    assert data is None and errors == ["output is not valid JSON"]
+
+
+def test_a_number_too_small_for_a_double_is_read_as_zero():
+    """The documented reading: a number is judged as the double the caller receives."""
+    schema = {"type": "object", "properties": {"n": {"exclusiveMinimum": 0}}}
+    assert check_output(build_validator({"type": "object"}), '{"n": 1e-99999}', 1000) == (
+        {"n": 0.0},
+        [],
+    )
+    assert check_output(build_validator(schema), '{"n": 1e-99999}', 1000)[1] == [
+        "/n: exclusiveMinimum constraint failed"
+    ]
+
+
+async def test_an_out_of_range_first_output_gets_the_single_retry(gw, fake):
+    fake.script = [result('{"a": 1e400}'), result('{"a": 1}')]
+    out = await gw.call(req(alias="fix-cheap", output_schema={"type": "object"}))
+    assert out.output == {"a": 1} and len(fake.requests) == 2
+    assert "output has a number out of range" in fake.requests[1].messages[-1]["content"]
+
+
 def test_output_numbers_at_the_literal_limit_are_accepted():
     nines = "9" * 40
     text = '{"a": ' + nines + ', "b": -' + nines + ', "c": 1.2345678901234567e-300}'

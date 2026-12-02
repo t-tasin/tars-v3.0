@@ -291,12 +291,20 @@ def _bounded_int(text: str) -> int:
     return int(text)
 
 
+class _NumberOutOfRange(Exception):
+    """A number in the output is valid JSON but beyond the range of a double."""
+
+
 def _finite_float(text: str) -> float:
+    """The double a number literal with a fraction or exponent reads as. A literal beyond the
+    double range (`1e400`, `1.7976931348623159e308`) is refused, since its value cannot be
+    returned; one too small for a double (`1e-99999`) reads as zero, which is the value the
+    caller receives and the value the schema judges (so `exclusiveMinimum: 0` refuses it)."""
     if len(text) - text.startswith("-") > MAX_NUMBER_CHARS:
         raise _NumberTooLong
     value = float(text)
     if not math.isfinite(value):  # "1e999" parses to infinity
-        raise ValueError(text)
+        raise _NumberOutOfRange
     return value
 
 
@@ -344,6 +352,8 @@ def check_output(
             data = _parse(text)
         except _NumberTooLong:
             return None, ["output has a number that is too long"]
+        except _NumberOutOfRange:
+            return None, ["output has a number out of range"]
         except RecursionError:  # the parser's own guard against deep nesting
             return None, ["output is nested too deeply"]
         except ValueError:
