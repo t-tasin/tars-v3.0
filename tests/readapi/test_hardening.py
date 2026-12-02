@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from tars.core.bus import EventBus
+from tars.core.events import Event
 from tars.readapi import stream as stream_module
 from tars.readapi.app import create_app
 from tars.readapi.stream import bus_listener
@@ -494,6 +495,93 @@ async def test_stream_ends_cleanly_after_its_lifetime_and_resumes_without_a_gap(
     async with open_stream(app, auth, last_event_id=got[-1]) as second:
         assert [e.seq for e in await second.take(2)] == missed
         assert second.nothing_pending()
+
+
+async def _idle_listener():
+    """A bus that never says anything: the streams under test only replay."""
+    await asyncio.Event().wait()
+    yield None  # pragma: no cover
+
+
+def _ids(chunks: list[str]) -> list[int]:
+    return [
+        int(line[4:]) for chunk in chunks for line in chunk.split("\n") if line.startswith("id: ")
+    ]
+
+
+async def test_stream_past_its_lifetime_ends_even_while_the_backlog_keeps_filling_pages(
+    readapi_db, monkeypatch
+):
+    ticker = Ticker()
+    page_size, reads, limit = 3, [], 40
+    seq = 0
+
+    async def endless_backlog(db, after, size, run_id=None):
+        nonlocal seq
+        reads.append(after)
+        ticker.now += 2000  # each page takes a while to send
+        if len(reads) > limit:  # keeps this test finite if the stream never stops
+            return []
+        rows = []
+        for _ in range(size):
+            seq += 1
+            rows.append((seq, Event(type="demo.tick", source="test", payload={})))
+        return rows
+
+    monkeypatch.setattr(stream_module, "events_after", endless_backlog)
+    hub = stream_module.StreamHub(_idle_listener)
+    slot = hub.reserve("cli")
+    chunks = [
+        c
+        async for c in stream_module.event_stream(
+            readapi_db,
+            hub,
+            slot,
+            after=0,
+            page_size=page_size,
+            max_stream_s=3600,
+            clock=ticker,
+        )
+    ]
+    assert len(reads) <= 3, f"kept reading pages after the lifetime ran out ({len(reads)} reads)"
+    ids = _ids(chunks)
+    assert ids == list(range(1, len(ids) + 1)) and len(ids) % page_size == 0
+    assert hub.slots_in_use == 0 and hub.subscribers == 0
+
+
+async def test_stream_cut_during_a_long_backlog_resumes_with_nothing_missed_or_repeated(
+    readapi_db, bus, listener
+):
+    sent = await publish_n(bus, 8)
+    ticker = Ticker()
+    hub = stream_module.StreamHub(listener)
+
+    def opened(after, clock):
+        return stream_module.event_stream(
+            readapi_db,
+            hub,
+            hub.reserve("cli"),
+            after=after,
+            page_size=3,
+            max_stream_s=3600,
+            catchup_s=0.05,
+            clock=clock,
+        )
+
+    # the lifetime runs out while the first page is being sent
+    readings = iter([1000.0])
+    first = [c async for c in opened(0, lambda: next(readings, 5000.0))]
+    first_ids = _ids(first)
+    assert first_ids == sent[:3]  # ended at the page boundary, not mid-page, not after all 8
+    assert hub.slots_in_use == 0
+
+    # reconnect from the last id received: the rest arrives once and in order
+    second = []
+    async for chunk in opened(first_ids[-1], ticker):
+        second.append(chunk)
+        if len(_ids(second)) == len(sent) - len(first_ids):
+            break
+    assert first_ids + _ids(second) == sent
 
 
 def test_default_stream_lifetime_is_one_hour_and_client_cap_ten():

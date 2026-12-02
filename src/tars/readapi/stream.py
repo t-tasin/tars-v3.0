@@ -231,8 +231,12 @@ async def event_stream(
 ) -> AsyncIterator[str]:
     """SSE text chunks. `after` is the cursor to resume from; None means "from now".
 
-    After `max_stream_s` the stream ends cleanly (once everything already written has been
-    sent), so a client that leaked or stalled lets go and reconnects with `Last-Event-ID`."""
+    After `max_stream_s` the stream ends cleanly, so a client that leaked or stalled lets go
+    and reconnects with `Last-Event-ID`. The limit is checked between pages, never inside one:
+    a page that was started is sent whole, so the last id the client saw is the point to resume
+    from. When the client is caught up, that is everything already written; when it is still
+    working through a backlog (a slow client, or events written as fast as they are read),
+    the stream ends after the page it was sending and the rest is sent on the next connection."""
     wake = hub.subscribe()
     started = clock()
     try:
@@ -249,6 +253,8 @@ async def event_stream(
                     last_write = time.monotonic()
                 if len(rows) < page_size:
                     break
+                if clock() - started >= max_stream_s:
+                    return  # still behind, but out of time: resume from the last id sent
             if clock() - started >= max_stream_s:
                 return
             idle = time.monotonic() - last_write
