@@ -307,13 +307,16 @@ def test_remove_work_dir_removes_what_an_attempt_created(
     attempt_settings, attempt, workspace
 ):  # CORE-19
     """On Linux the caller cannot empty a directory uid 10001 made with mode 0755 (shown first,
-    as the control); `remove_work_dir` removes the whole work directory anyway."""
+    as the control); `remove_work_dir` removes the whole work directory anyway, including a
+    directory the attempt closed to itself (mode 0000) and links it left pointing out."""
     result = attempt(
         attempt_settings,
         [
             "sh", "-ec",
             "mkdir -p deep/er/est; echo x > deep/er/est/f; mkdir -m 0700 closed;"
             " echo s > closed/s; (umask 077; mkdir -p hidden/inner; echo h > hidden/inner/h);"
+            " mkdir -p locked/in; echo l > locked/in/l; chmod 000 locked;"
+            " ln -s / root-link; ln -s /etc deep/etc-link; ln -s ../.. deep/up;"
             " echo c >> README.txt",
         ],
     )  # fmt: skip

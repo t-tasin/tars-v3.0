@@ -27,6 +27,7 @@ what it moved; such a process could change those modes itself.
 """
 
 import os
+import re
 import stat
 import time
 from collections.abc import Callable, Iterator
@@ -47,8 +48,10 @@ __all__ = [
     "SANDBOX_UID",
     "check_caller",
     "check_checkout_path",
+    "check_removable_work_dir",
     "check_work_dir",
     "prepare_work_dir",
+    "remove_tree",
 ]
 
 SANDBOX_UID = 10001
@@ -56,6 +59,9 @@ SANDBOX_GID = 10001
 # How many offending paths a refusal names; the rest are counted.
 NAMED_IN_ERROR = 5
 PARENT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+# The kernel's list of this process's mounts (Linux); the most of it that is read.
+MOUNTINFO = "/proc/self/mountinfo"
+MAX_MOUNTINFO_BYTES = 4 * 1024 * 1024
 
 
 def _sandbox_bits(uid: int, gid: int, mode: int) -> int:
@@ -256,6 +262,15 @@ def _chmod_dir(fd: int) -> str:
     return ""
 
 
+def _require_private_parent(parent: int, why: str) -> None:
+    st = os.fstat(parent)
+    if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
+        raise SandboxWorkDirError(
+            "the work directory's parent must belong to this user and be closed to group and "
+            f"others (mode 0700), {why}"
+        )
+
+
 def prepare_work_dir(path: Path) -> list[SkippedPath]:
     """Make an existing checkout writable by the sandbox user, without root, where its owner
     already lets others read.
@@ -286,12 +301,7 @@ def prepare_work_dir(path: Path) -> list[SkippedPath]:
     check_caller()
     parent, top = _open_checkout(path)
     try:
-        st = os.fstat(parent)
-        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
-            raise SandboxWorkDirError(
-                "the work directory's parent must belong to this user and be closed to group "
-                "and others (mode 0700), because the files inside become writable by others"
-            )
+        _require_private_parent(parent, "because the files inside become writable by others")
         problems: list[SkippedPath] = []
         dropped = 0
 
@@ -402,6 +412,198 @@ def check_work_dir(path: Path) -> None:
             raise SandboxWorkDirError(_refusal(count, groups))
     finally:
         os.close(top)
+
+
+def _mounts_below(path: Path) -> list[str]:
+    """Mount points strictly inside `path`, from the kernel's list. A bind mount of a directory
+    on the same file system keeps its device number, so only this list shows it. Where there is
+    no such list (not Linux) the empty list is returned: there every mount has its own device,
+    which the walks see."""
+    try:
+        with open(MOUNTINFO, "rb") as f:
+            data = f.read(MAX_MOUNTINFO_BYTES + 1)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise SandboxWorkDirError(
+            f"the list of mounts cannot be read ({os.strerror(e.errno or 0)})"
+        ) from e
+    if len(data) > MAX_MOUNTINFO_BYTES:
+        raise SandboxWorkDirError("the list of mounts is larger than the limit")
+    prefix = os.fsencode(os.path.realpath(path)).rstrip(b"/") + b"/"
+    found = []
+    for line in data.splitlines():
+        fields = line.split(b" ")
+        if len(fields) < 5:
+            continue
+        point = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8) & 0xFF]), fields[4])
+        if point.startswith(prefix):
+            found.append(os.fsdecode(point[len(prefix) :]))
+    return found
+
+
+def check_removable_work_dir(path: Path) -> None:
+    """Refuse (`SandboxWorkDirError`) a path that is not a work directory, before anything in
+    it is removed. Besides the path rules and the caller check, two cheap signs must hold:
+    its parent is what `prepare_work_dir` requires (this user's, mode 0700), and the sandbox
+    user may write to it by owner and mode bits, as `check_work_dir` requires of every work
+    directory an attempt ran in. A home directory or a repository root in the wrong place, or
+    one never prepared, fails one of them; such a tree holds nothing uid 10001 made, so the
+    caller can remove it without help if that is really meant. A mount point inside it (from
+    the kernel's list of mounts, where there is one) is refused too."""
+    check_caller()
+    parent, top = _open_checkout(path)
+    try:
+        _require_private_parent(parent, "as for prepare_work_dir; a path elsewhere is not removed")
+        root = os.fstat(top)
+        if not writable_by_sandbox(root.st_uid, root.st_gid, root.st_mode, is_dir=True):
+            raise SandboxWorkDirError(
+                f"this is not a work directory: uid {SANDBOX_UID} cannot write to it, so no "
+                "attempt ran in it; nothing was removed"
+            )
+    finally:
+        os.close(top)
+        os.close(parent)
+    if mounts := _mounts_below(path):
+        named = ", ".join(repr(m) for m in mounts[:NAMED_IN_ERROR])
+        raise SandboxWorkDirError(
+            f"a mount point is inside the work directory ({named}); unmount it first, or its "
+            "contents would be removed with the work directory; nothing was removed"
+        )
+
+
+REPLACED_BY_LINK = (
+    "the work directory is no longer a directory (it was replaced by a link); nothing was "
+    "removed through the link"
+)
+
+
+class _StopRemoving(Exception):
+    """A bound was reached while removing: the rest is left in place."""
+
+
+def remove_tree(path: Path) -> list[SkippedPath]:
+    """Remove a work directory on the host, by descriptor: never through a link, never into
+    another file system (a mount point is reported and left), and within the snapshot's
+    bounds (read when called): MAX_ENTRIES entries looked at, MAX_DEPTH levels, and
+    SNAPSHOT_TIMEOUT_S of wall clock. Past a bound the rest is left in place and the reason
+    is reported against the work directory (path "").
+
+    Returns what was left, bounded like the snapshot's skipped list; an empty list means the
+    work directory is gone."""
+    problems: list[SkippedPath] = []
+    dropped = 0
+    deadline = time.monotonic() + limits.SNAPSHOT_TIMEOUT_S
+    seen = 0
+
+    def report(where: str, reason: str) -> None:
+        nonlocal dropped
+        if len(problems) < limits.MAX_SKIPPED:
+            problems.append(SkippedPath(where, reason))
+        else:
+            dropped += 1
+
+    def failed(where: str, e: OSError) -> None:
+        report(where, f"cannot remove ({os.strerror(e.errno or 0)})")
+
+    def clear(dfd: int, rel: str, depth: int, device: int) -> bool:
+        """Empty one directory; True if nothing is left in it."""
+        nonlocal seen
+        names = []
+        with os.scandir(dfd) as it:
+            while (item := next(it, None)) is not None:
+                seen += 1
+                if seen > limits.MAX_ENTRIES:
+                    raise _StopRemoving(
+                        f"it holds more than {limits.MAX_ENTRIES} entries; the rest is left"
+                    )
+                if time.monotonic() >= deadline:
+                    raise _StopRemoving("removing it took too much time; the rest is left")
+                names.append(item.name)
+        empty = True
+        for name in names:
+            where = f"{rel}/{name}" if rel else name
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                failed(where, e)
+                empty = False
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    failed(where, e)
+                    empty = False
+                continue
+            if st.st_dev != device:
+                report(where, "on another file system (a mount point); not entered or removed")
+                empty = False
+                continue
+            if depth + 1 > limits.MAX_DEPTH:
+                report(where, f"nested deeper than {limits.MAX_DEPTH} directories; left")
+                empty = False
+                continue
+            try:
+                fd = os.open(name, DIR_FLAGS, dir_fd=dfd)
+            except OSError as e:
+                failed(where, e)
+                empty = False
+                continue
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                    report(where, "changed while being removed; left")
+                    empty = False
+                    continue
+                inner = clear(fd, where, depth + 1, device)
+            finally:
+                os.close(fd)
+            if not inner:
+                empty = False
+                continue
+            try:
+                os.rmdir(name, dir_fd=dfd)
+            except OSError as e:
+                failed(where, e)
+                empty = False
+        return empty
+
+    try:
+        parent = os.open(path.parent, PARENT_OPEN_FLAGS)
+    except OSError as e:
+        return [SkippedPath("", f"its parent cannot be opened ({os.strerror(e.errno or 0)})")]
+    try:
+        try:
+            top = os.open(path.name, DIR_FLAGS, dir_fd=parent)
+        except OSError as e:
+            if os.path.islink(path):
+                return [SkippedPath("", REPLACED_BY_LINK)]
+            return [SkippedPath("", f"cannot open ({os.strerror(e.errno or 0)})")]
+        try:
+            emptied = clear(top, "", 0, _device(top))
+        except _StopRemoving as stop:
+            report("", str(stop))
+            emptied = False
+        except OSError as e:
+            report("", f"cannot list ({os.strerror(e.errno or 0)})")
+            emptied = False
+        finally:
+            os.close(top)
+        if emptied:
+            try:
+                os.rmdir(path.name, dir_fd=parent)
+            except OSError as e:
+                failed("", e)
+    finally:
+        os.close(parent)
+    if dropped:
+        problems.append(SkippedPath("", f"{dropped} further paths are not listed"))
+    return problems
 
 
 def _refusal(count: int, groups: dict[str, list[str]]) -> str:

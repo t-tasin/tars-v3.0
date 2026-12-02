@@ -23,7 +23,8 @@ case "$sub" in
     for a in "$@"; do
       case "$a" in
         -d) exit 0 ;;
-        type=bind,src=*,dst=/work) work="${a#type=bind,src=}"; work="${work%,dst=/work}" ;;
+        type=bind,src=*,dst=/work|type=bind,src=*,dst=/work,*)
+          work="${a#type=bind,src=}"; work="${work%%,dst=/work*}" ;;
       esac
     done
     if [ -f "$state/fake_edit" ]; then cat "$state/fake_edit" >> "$work/README.txt"; fi
