@@ -6,7 +6,14 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from tars.gateway.config import Usage
 from tars.gateway.errors import InvalidRequest
@@ -16,6 +23,8 @@ MAX_TOKENS = 128_000
 MAX_TEXTS = 256
 MAX_TEXT_CHARS = 100_000
 MAX_PROMPT_CHARS = 200_000
+MAX_MESSAGES = 2_000
+MAX_TOOLS = 256
 
 
 def _decimal(value: object) -> object:
@@ -31,13 +40,39 @@ Money = Annotated[Decimal, BeforeValidator(_decimal), Field(ge=0, allow_inf_nan=
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _no_more_fields_than_the_model_has(cls, data: object) -> object:
+        """Refuse, as one error, a body with more fields than the model has. Each unknown
+        field is otherwise its own error: 8 MiB of them is over half a million errors, made
+        before the request could be refused. Within the count, unknown fields are each named
+        as before."""
+        if isinstance(data, dict) and len(data) > len(cls.model_fields):
+            raise ValueError("more fields than the request has")
+        return data
+
+
+def _at_most(cap: int, reason: str) -> BeforeValidator:
+    """Refuse a list longer than `cap` with `InvalidRequest(reason)`, before any item is
+    checked. Left to the item checks, 8 MiB of invalid items is one error per item: about
+    four million errors and over a gigabyte for one request."""
+
+    def check(value: object) -> object:
+        if isinstance(value, list) and len(value) > cap:
+            raise InvalidRequest(reason)
+        return value
+
+    return BeforeValidator(check)
+
 
 class GatewayRequest(_Strict):
     purpose: str = Field(min_length=1, max_length=200)
     run_id: UUID | None = None
     alias: str = Field(min_length=1, max_length=100)
     system_prompt_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    messages: list[dict[str, Any]] = Field(min_length=1)
+    messages: Annotated[
+        list[dict[str, Any]], _at_most(MAX_MESSAGES, "too_many_messages"), Field(min_length=1)
+    ]
     output_schema: dict[str, Any] | None = None
     cache_policy: Literal["none", "stable_prefix"] = "none"
     batch: bool = False
@@ -47,7 +82,9 @@ class GatewayRequest(_Strict):
     allow_upper_tier: bool = False
     # Provider-side tools are never allowed; the field exists so a request that carries
     # some is refused with a typed error rather than as an unknown field.
-    tools: list[dict[str, Any]] = Field(default_factory=list)
+    tools: Annotated[list[dict[str, Any]], _at_most(MAX_TOOLS, "too_many_tools")] = Field(
+        default_factory=list
+    )
 
     @field_validator("output_schema")
     @classmethod

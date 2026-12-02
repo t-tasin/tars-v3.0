@@ -236,6 +236,27 @@ async def test_a_body_over_the_limit_is_refused_unread(raw):
     assert r.status_code == 400 and r.json()["error"]["detail"]["reason"] == "body_too_large"
 
 
+def refusal(r: httpx.Response) -> tuple[int, str, str]:
+    return r.status_code, r.json()["error"]["code"], r.json()["error"]["detail"]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("field", "count", "reason"),
+    [("messages", 2_001, "too_many_messages"), ("tools", 257, "too_many_tools")],
+)
+async def test_a_list_over_its_cap_is_refused_with_its_own_reason(raw, fake, field, count, reason):
+    body = {**BODY, field: [{"role": "user", "content": "x"}] * count}
+    r = await raw.post("/v1/calls", json=body, headers=auth())
+    assert refusal(r) == (400, "invalid_request", reason)
+    assert fake.requests == []
+
+
+async def test_a_body_with_many_unknown_fields_is_one_refusal(raw, fake):
+    body = {**BODY, **{f"x{i}": 1 for i in range(100_000)}}
+    r = await raw.post("/v1/calls", json=body, headers=auth())
+    assert refusal(r) == (400, "invalid_request", "body") and fake.requests == []
+
+
 async def test_tokens_are_kept_only_as_digests(gw):
     for bad in (TOKEN, digest(TOKEN).upper(), digest(TOKEN)[:-1]):
         with pytest.raises(gerr.GatewayConfigError):
