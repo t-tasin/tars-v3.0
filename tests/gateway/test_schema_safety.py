@@ -557,3 +557,28 @@ def test_the_request_parser_refuses_schema_numbers_the_gateway_cannot_use(schema
     ).replace('"SCHEMA"', schema_text)
     with pytest.raises(ValidationError):
         GatewayRequest.model_validate_json(body)
+
+
+def test_a_float_in_a_schema_is_limited_by_value_not_by_the_length_of_its_literal():
+    """The request parser converts a schema's numbers before any check sees the text, so a
+    long float literal is accepted as the double it rounds to; integers are held to 40
+    digits by value, and a float must be finite."""
+    from tars.gateway.schemas import GatewayRequest
+
+    def schema_of(literal: str) -> dict:
+        body = json.dumps(
+            {
+                "purpose": "core.smoke",
+                "alias": "fix-cheap",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_cost_usd": "1",
+                "max_tokens": 10,
+                "output_schema": "SCHEMA",
+            }
+        ).replace('"SCHEMA"', '{"const": ' + literal + "}")
+        return GatewayRequest.model_validate_json(body).output_schema
+
+    schema = schema_of("1." + "1" * 1000)
+    assert schema == {"const": 1.1111111111111112} and build_validator(schema)
+    with pytest.raises(ValidationError):
+        schema_of("1" * 41)

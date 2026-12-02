@@ -13,15 +13,33 @@ gateway fetch anything, run for long, or recurse without bound. This module
 - applies the schema with the gateway's own metered evaluator (`schema_eval`, Draft 2020-12
   semantics for the allowed keywords), whose work is counted as it is done and stops at a
   fixed budget, and which never formats the output or the schema;
-- bounds the model's output in bytes before it is parsed, refuses a number literal longer
-  than `MAX_NUMBER_CHARS` without converting it, and turns any failure of the checking itself
-  into an ordinary schema failure.
+- bounds the model's output in bytes before it is parsed, refuses a number literal in it
+  longer than `MAX_NUMBER_CHARS` without converting it, and turns any failure of the checking
+  itself into an ordinary schema failure.
 
-Cost of checking one output, end to end (the bound the gateway relies on): the encoding of
-the text (C, linear), `json.loads` (C, linear in practice; its cost per byte was measured for
-the costliest shapes and is what `MAX_OUTPUT_BYTES` was chosen from), and the evaluator, whose
-every step, including the scan for values that cannot be returned, is charged against
-`VALIDATION_BUDGET`. Nothing is serialised again: the value returned is the value checked.
+Numbers are limited differently in the two inputs. In an output, by the length of the
+literal, before it is converted. In a schema, by value only, because the request parser has
+already turned the text into numbers: an integer must be below 10**40 in size (the same 40
+digits), and a float must be finite; a float literal of any length is accepted as the
+double it rounds to (`1.<a thousand digits>` is read as `1.1111111111111112`), and costs the
+parser no more than its length.
+
+Cost of checking one output, end to end (the bound the gateway relies on), all bounded by
+`MAX_OUTPUT_BYTES` and none of it charged to the budget except the last:
+- the encoding of the text for its size (C, linear: under 1 ms at the cap);
+- the search for a long run of number characters (a C regular expression, linear: about
+  1 to 6 ms at the cap on ordinary text, up to about 18 ms on text dense with long floats,
+  and up to about 28 ms on text built to defeat it, runs of 40 number characters each
+  followed by one other character);
+- the parse: the parser is C, but every number with a fraction or exponent goes through a
+  Python hook (`_finite_float`), and so does every integer once a long run was found
+  (`_bounded_int`), so 512 KiB of numbers takes up to about 40 ms; other shapes stay under
+  about 30 ms;
+- the evaluator, whose every step, including the scan for values that cannot be returned,
+  is charged against `VALIDATION_BUDGET` (at most about 0.1 s).
+Nothing is serialised again: the value returned is the value checked. The cyclic garbage
+collector is left on throughout; the service freezes what it holds at startup (see the
+application), so a full collection inside a check walks only objects made since then.
 """
 
 from __future__ import annotations
@@ -341,7 +359,14 @@ def check_output(
     validator: CompiledSchema, text: str, max_tokens: int
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """The parsed output and no errors, or no output and error lines that name the failing
-    place and rule only (never the offending value, which is model text). Never raises."""
+    place and rule only (never the offending value, which is model text). Never raises.
+
+    The budget covers the scan of the whole value as well as the schema's keywords, and the
+    scan charges two steps for every array and object. An output made of very many small
+    containers (about 150,000, for example 512 KiB of `[]` or of short one-element nests)
+    therefore spends the budget before any keyword is applied, and is refused as "output is
+    too large for the schema" whatever the schema, even `{"type": "object"}`. The caller
+    cannot predict this from the schema; like any schema failure it gets the one retry."""
     try:
         if len(text) > MAX_OUTPUT_BYTES:  # every character is at least one byte
             return None, ["output is too long"]

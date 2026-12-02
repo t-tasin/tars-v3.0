@@ -90,10 +90,13 @@ MAX_FAILURES = 5
 BUDGET_EXCEEDED = "validation_budget_exceeded"
 NOT_JSON = "value_not_json"
 TOO_DEEP = "value_too_deep"
-# The longest number literal (digits, point and exponent; the sign is not counted) accepted.
-# Every finite double's shortest text fits in 23 characters ("2.2250738585072014e-308"
-# without its sign), and integers up to 39 digits cover 128-bit values, so ordinary numbers
-# pass. Longer integers make arithmetic cost grow with the square of their length.
+# The longest number literal (digits, point and exponent; the sign is not counted) accepted
+# in a model's output, checked on the text before it is converted. Every finite double's
+# shortest text fits in 23 characters ("2.2250738585072014e-308" without its sign), and
+# integers up to 39 digits cover 128-bit values, so ordinary numbers pass. Longer integers
+# make arithmetic cost grow with the square of their length. Integers in a schema, and any
+# integer the evaluator is given, are held to the same size by value (below 10**40); a float
+# in a schema arrives already converted, so it is limited by value only (it must be finite).
 MAX_NUMBER_CHARS = 40
 _INT_LIMIT = 10**MAX_NUMBER_CHARS
 TYPE_NAMES = frozenset({"null", "boolean", "object", "array", "string", "number", "integer"})
