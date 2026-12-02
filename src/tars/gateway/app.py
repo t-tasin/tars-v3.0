@@ -74,9 +74,21 @@ def _freeze_long_lived_objects() -> None:
     and its wiring, all kept for the life of the process) out of the cyclic collector's
     generations, after one collection so that no garbage is kept with them. A full
     collection, which can run inside any request, then walks only what was made since, not
-    the whole of the process; the collector itself stays on throughout."""
+    the whole of the process; the collector itself stays on throughout.
+
+    Only the first start in a process freezes. At a later one (a second application, or the
+    same one started again, as tests do) the objects alive include whatever earlier work
+    left, such as an earlier application and its gateway: frozen, they would never be
+    collected."""
+    global _frozen
+    if _frozen:
+        return
+    _frozen = True
     gc.collect()
     gc.freeze()
+
+
+_frozen = False
 
 
 def create_app(

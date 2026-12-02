@@ -354,19 +354,30 @@ async def test_a_schema_holding_a_non_finite_number_is_refused_at_the_door(
     assert fake.requests == []
 
 
-async def test_the_service_freezes_what_it_holds_once_when_it_starts(monkeypatch):
-    """Objects alive when the service starts (modules, configuration, the wiring) live as long
-    as the process: they are moved out of the collector's generations once, at startup, so a
-    full collection during a request does not walk them."""
-    import gc
+def test_the_process_freezes_what_it_holds_once_however_often_a_service_starts():
+    """Objects alive when the service first starts (modules, configuration, the wiring) live
+    as long as the process: they are moved out of the collector's generations once, so a full
+    collection during a request does not walk them. A later start in the same process (a
+    second application, or the same one started again) freezes nothing more: what it would
+    freeze then includes whatever earlier work left alive, which would never be collected."""
+    import subprocess
+    import sys
 
-    frozen: list[int] = []
-    monkeypatch.setattr(gc, "freeze", lambda: frozen.append(1))
-    app = create_app(Raising(RuntimeError("unused")), {"svc": digest(TOKEN)}, {"svc": POLICY})
-    assert frozen == []  # building the application is not starting it
-    async with app.router.lifespan_context(app):
-        assert frozen == [1]
-    assert frozen == [1]
+    code = (
+        "import asyncio, gc\n"
+        "calls = []\n"
+        "gc.freeze = lambda: calls.append(1)\n"
+        "from tars.gateway.app import create_app\n"
+        "async def main():\n"
+        "    first, second = create_app(object(), {}, {}), create_app(object(), {}, {})\n"
+        "    assert calls == [], calls  # building an application is not starting it\n"
+        "    for app in (first, second, first):\n"
+        "        async with app.router.lifespan_context(app):\n"
+        "            assert calls == [1], calls\n"
+        "asyncio.run(main())\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, check=False)
+    assert done.returncode == 0, done.stderr.decode()[-2000:]
 
 
 def test_importing_the_gateway_freezes_nothing():
