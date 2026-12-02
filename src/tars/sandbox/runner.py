@@ -53,10 +53,14 @@ MIN_GIT = (2, 32)
 # resolver when that resolver is on a loopback address (CVE-2024-29018), so a name lookup
 # could carry data out. 25.0.5 is the first release of a current line with the fix.
 MIN_ENGINE = (25, 0, 5)
-# Exactly three dot-separated ASCII numbers of at most four digits, no leading zero, no
-# suffix of any kind: pre-releases (`-rc1`, `-RC1`, `-dev`, ...), distribution builds
-# (`-0ubuntu1`) and `+` build metadata are all refused, so a patched backport is refused too.
-ENGINE_RE = re.compile(r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})", re.ASCII)
+# Exactly three dot-separated ASCII numbers of at most four digits, no leading zero, then at
+# most a `+` and build metadata of ASCII letters, digits and dots (Debian's own package reports
+# `26.1.5+dfsg1`). A hyphen suffix of any kind is refused: pre-releases (`-rc1`, `-RC1`,
+# `-dev`, ...) and distribution builds (`-0ubuntu1`), so a patched backport is refused too.
+ENGINE_RE = re.compile(
+    r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})(?:\+[A-Za-z0-9][A-Za-z0-9.]*)?",
+    re.ASCII,
+)
 # Every git invocation on the host is killed (with its process group) after this long.
 GIT_TIMEOUT_S = 60
 # The container's home is its own memory-backed directory, not a path in the work directory,
@@ -356,7 +360,7 @@ def _engine_version(raw: bytes) -> tuple[int, int, int] | str:
     line = next((x for x in raw.decode(errors="replace").splitlines() if x[:1] == "{"), "")
     try:
         server = json.loads(line) if line else None
-    except ValueError:
+    except (ValueError, RecursionError):  # nesting deeper than the parser can follow
         return "no answer that can be read"
     components = server.get("Components") if isinstance(server, dict) else None
     if not isinstance(components, list):
@@ -379,9 +383,14 @@ async def check_engine(s: SandboxSettings) -> tuple[int, int, int]:
     """The Docker Engine version behind `s.docker_bin`; refuses (`SandboxEnvironmentError`)
     anything that does not report a Docker `Engine` component whose version is a plain
     `MAJOR.MINOR.PATCH` (see ENGINE_RE) of MIN_ENGINE or newer: an older engine, any version
-    with a suffix, podman (its client and its Docker-compatible API name no `Engine`
+    with a hyphen suffix, podman (its client and its Docker-compatible API name no `Engine`
     component), malformed output, or an engine that cannot be asked. One floor for every
-    line: a patched older line or a distribution's backport is refused too."""
+    line: a patched older line or a distribution's backport is refused too.
+
+    A `+` build (`26.1.5+dfsg1`) is compared by its three numbers only. That trusts the
+    number: it assumes a distribution build numbered at or above the floor carries the
+    upstream fixes up to that number, since a rebuild that dropped a released security fix
+    while keeping the release's number is not plausible."""
     floor = ".".join(map(str, MIN_ENGINE))
     code, out, _ = await _docker_raw(
         s, "version", "--format", "{{json .Server}}", limit_s=30, cap=65536

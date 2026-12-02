@@ -254,7 +254,12 @@ REFUSED_ENGINES = {
     "26.0.0-preview": _server("26.0.0-preview"),
     "26.0.0-tp1": _server("26.0.0-tp1"),
     "distribution build": _server("26.1.3-0ubuntu1~24.04.1"),
-    "plus suffix": _server("25.0.5+dfsg"),
+    "old with build metadata": _server("20.10.24+dfsg1"),  # Debian bookworm's own package
+    "empty build metadata": _server("25.0.5+"),
+    "build metadata with a hyphen": _server("25.0.5+dfsg-1"),
+    "build metadata with an underscore": _server("25.0.5+dfsg_1"),
+    "build metadata then a pre-release": _server("25.0.5+b1-rc1"),
+    "two plus signs": _server("25.0.5++1"),
     "fullwidth digits": _server("\uff12\uff15.0.5"),
     "v prefix": _server("v25.0.5"),
     "two parts": _server("25.0"),
@@ -275,6 +280,8 @@ REFUSED_ENGINES = {
     "null": "null",  # `podman version` without a remote server
     "not json": "not json",
     "empty": "",
+    "unclosed nesting": '{"Components": ' + "[" * 60_000,
+    "deep nesting": '{"Components": ' + "[" * 30_000 + "]" * 30_000 + "}",
 }
 
 
@@ -290,7 +297,10 @@ async def test_an_engine_that_is_old_or_not_docker_is_refused_before_anything_is
     assert [c[0] for c in fake_docker.calls()] == ["version"]
 
 
-@pytest.mark.parametrize("version", ["25.0.5", "25.0.10", "26.1.0", "29.4.2", "100.0.0"])
+@pytest.mark.parametrize(
+    "version",
+    ["25.0.5", "25.0.10", "26.1.0", "29.4.2", "100.0.0", "26.1.5+dfsg1", "25.0.5+b1.2"],
+)
 async def test_a_current_docker_engine_is_accepted(
     tmp_repo: Path, fake_docker: FakeDocker, version: str
 ):  # CORE-17
