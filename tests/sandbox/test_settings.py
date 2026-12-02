@@ -58,6 +58,7 @@ def test_defaults_are_the_documented_values():
         {"docker_bin": "sh"},
         {"docker_bin": "docker --privileged"},
         {"docker_bin": ""},
+        {"docker_bin": "podman"},
         {"labels": ("a b=c",)},
         {"labels": ("k=v,x=y",)},
         {"labels": ("=v",)},
@@ -90,7 +91,7 @@ def test_an_unpinned_image_needs_the_explicit_switch():
         SandboxSettings(image="--privileged", allow_unpinned_image=True)
 
 
-@pytest.mark.parametrize("docker_bin", ["docker", "podman", "/usr/bin/docker"])
+@pytest.mark.parametrize("docker_bin", ["docker", "/usr/bin/docker"])
 def test_accepted_docker_binaries(docker_bin):
     assert SandboxSettings(image=GOOD, docker_bin=docker_bin).docker_bin == docker_bin
 

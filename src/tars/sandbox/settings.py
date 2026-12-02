@@ -75,7 +75,9 @@ class SandboxSettings(BaseModel):
     forwarder_image: str = SOCAT_DIGEST
     # Each attempt gets a random /28 inside this /16 for its own internal network.
     subnet_pool: str = "10.89.0.0/16"
-    # The docker client to run: an absolute path, or `docker` / `podman` found on PATH.
+    # The docker client to run: an absolute path, or `docker` found on PATH. Only Docker Engine
+    # is supported (the network options are Docker's own); the runner asks the engine what it
+    # is before every attempt and refuses anything else.
     docker_bin: str = "docker"
     # Extra `key=value` labels put on everything the runner creates, so it can be found again.
     labels: tuple[str, ...] = ()
@@ -166,8 +168,8 @@ class SandboxSettings(BaseModel):
     @field_validator("docker_bin")
     @classmethod
     def _docker_bin(cls, v: str) -> str:
-        if v not in ("docker", "podman") and not (v.startswith("/") and "\0" not in v):
-            raise ValueError("docker_bin is an absolute path, docker or podman")
+        if v != "docker" and not (v.startswith("/") and "\0" not in v):
+            raise ValueError("docker_bin is an absolute path or docker (podman is not supported)")
         return v
 
     @field_validator("labels")
