@@ -678,6 +678,12 @@ def docker_cleanup_args(s: SandboxSettings, *, name: str, work_dir: Path) -> lis
     ]  # fmt: skip
 
 
+REPLACED_BY_LINK = (
+    "the work directory is no longer a directory (it was replaced by a link); nothing was "
+    "removed through the link"
+)
+
+
 def _remove_tree(work_dir: Path) -> list[SkippedPath]:
     """Remove the tree on the host, never following a link: `shutil.rmtree` works by
     descriptor on this platform (it refuses to run where it cannot). Returns what could not be
@@ -691,8 +697,13 @@ def _remove_tree(work_dir: Path) -> list[SkippedPath]:
         nonlocal dropped
         where = os.path.relpath(os.fspath(path), work_dir)
         reason = os.strerror(exc.errno or 0) if isinstance(exc, OSError) else type(exc).__name__
+        if where == "." and os.path.islink(work_dir):
+            # rmtree refuses a top that is a link with an error that carries no errno
+            where, reason = "", REPLACED_BY_LINK
+        else:
+            reason = f"cannot remove ({reason})"
         if len(problems) < MAX_SKIPPED:
-            problems.append(SkippedPath(where, f"cannot remove ({reason})"))
+            problems.append(SkippedPath(where, reason))
         else:
             dropped += 1
 

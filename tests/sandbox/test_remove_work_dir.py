@@ -142,3 +142,18 @@ async def test_a_caller_running_as_the_sandbox_user_is_refused_first(
         await remove_work_dir(fake_docker.settings, tree)
     assert fake_docker.calls() == []
     assert (tree / "top.txt").exists()  # noqa: ASYNC240
+
+
+async def test_a_work_directory_replaced_by_a_link_is_reported_as_such(
+    tree: Path, tmp_path: Path, fake_docker: FakeDocker
+):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    fake_docker.sandbox_runs(f'mv "{tree}" "{tree}.old" && ln -s "{outside}" "{tree}"\n')
+    problems = await remove_work_dir(fake_docker.settings, tree)
+    assert [p.path for p in problems] == [""]
+    assert "is no longer a directory" in problems[0].reason, problems
+    assert "Undefined error" not in problems[0].reason
+    assert (outside / "keep.txt").read_text() == "keep"
+    assert tree.is_symlink()  # noqa: ASYNC240
