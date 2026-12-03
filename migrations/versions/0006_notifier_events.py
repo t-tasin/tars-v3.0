@@ -6,13 +6,13 @@ more: it still cannot update or delete an event. Readers that follow one event t
 notifier follows `alert.raised`) use an index on the type and the sequence number.
 
 Revision ID: 0006
-Revises: 0004
+Revises: 0005
 """
 
 from alembic import op
 
 revision = "0006"
-down_revision = "0004"
+down_revision = "0005"
 branch_labels = None
 depends_on = None
 
