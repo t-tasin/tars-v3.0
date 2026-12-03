@@ -6,8 +6,8 @@ Checks model output against source material before it is relied on.
 
 ## Events in
 
-none yet
+none
 
 ## Events out
 
-none yet
+- `grounding.check_recorded`: one per check, with check type, verdict, attempt and output reference.
