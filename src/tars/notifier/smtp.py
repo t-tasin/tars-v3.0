@@ -234,8 +234,20 @@ class SmtpSender:
                 return sock
 
             def data(self, msg: Any) -> Any:
-                state["data_started"] = True  # from here the message may reach the server
-                return super().data(msg)
+                state["awaiting_go_ahead"] = True
+                try:
+                    return super().data(msg)
+                finally:
+                    state["awaiting_go_ahead"] = False
+
+            def getreply(self) -> Any:
+                reply = super().getreply()
+                # The message is sent only after the server answers DATA with 354; from
+                # then on it may reach the server, so a failure has an unknown outcome.
+                if state.get("awaiting_go_ahead") and reply[0] == 354:
+                    state["awaiting_go_ahead"] = False
+                    state["data_started"] = True
+                return reply
 
         options: dict[str, Any] = {"timeout": OPERATION_TIMEOUT_SECONDS}
         if self._implicit_tls:

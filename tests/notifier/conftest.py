@@ -56,7 +56,7 @@ class FakeSmtpServer:
     refuse_data: bool = False
     refuse_marker: str | None = None  # refuse (5xx) a message whose text contains this
     quit_reply: str | None = None  # answer QUIT with this instead of 221
-    stall: str | None = None  # "ehlo", "auth" or "data": stop answering at that point
+    stall: str | None = None  # "ehlo", "auth", "data_command" or "data": stop answering there
     stall_ehlo_index: int = 1  # which EHLO of a connection the "ehlo" stall applies to
     gate: asyncio.Event = field(default_factory=asyncio.Event)
     stalled: threading.Event = field(default_factory=threading.Event)
@@ -178,6 +178,11 @@ def _start(kind: str, cert: Cert | None) -> Iterator[FakeSmtpServer]:
             if state.stall == "auth":
                 await _stall(state)
             return await super().smtp_AUTH(arg)
+
+        async def smtp_DATA(self, arg):  # noqa: N802 (aiosmtpd hook name)
+            if state.stall == "data_command":  # before the 354 that invites the message
+                await _stall(state)
+            return await super().smtp_DATA(arg)
 
         def connection_lost(self, exc):
             state.connection_lost.set()

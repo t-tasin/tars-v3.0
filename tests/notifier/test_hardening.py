@@ -288,7 +288,7 @@ async def test_credit_warnings_go_out_lowest_threshold_first_then_alerts_in_orde
 # A send past its deadline is stopped in every mode ---------------------------------------
 
 
-@pytest.mark.parametrize("stage", ["ehlo", "auth", "data"])
+@pytest.mark.parametrize("stage", ["ehlo", "auth", "data_command", "data"])
 @pytest.mark.parametrize("kind", ["starttls", "implicit"])
 async def test_the_deadline_stops_a_stalled_send_in_every_mode(kind, stage, request):
     server = request.getfixturevalue(
@@ -300,7 +300,8 @@ async def test_the_deadline_stops_a_stalled_send_in_every_mode(kind, stage, requ
     with pytest.raises(SmtpDeliveryError) as caught:
         await asyncio.wait_for(sender.send(message(), OWNER), 15)
     assert "TimeoutError" in str(caught.value)
-    # Only a message whose data was already on the wire may have been delivered.
+    # Only a message whose data was already on the wire may have been delivered: a server
+    # that never answered DATA with 354 was never sent the message.
     assert caught.value.outcome_unknown is (stage == "data")
     # The connection in use was closed, so the worker cannot finish the send afterwards.
     assert server.stalled.is_set()
