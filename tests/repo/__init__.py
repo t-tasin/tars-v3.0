@@ -101,10 +101,10 @@ def grep_tracked(
 
 
 def files_containing(root: Path, needle: str) -> set[Path]:
-    """Files under root whose text contains the needle."""
+    """Source and text files under root whose text contains the needle (not compiled files)."""
     found: set[Path] = set()
     for path in root.rglob("*"):
-        if not path.is_file():
+        if not path.is_file() or "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
             continue
         try:
             if needle in path.read_text():

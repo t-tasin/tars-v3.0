@@ -116,3 +116,12 @@ def test_guard_flags_sdk_import_in_sibling_named_module(tmp_path):
     inside.parent.mkdir(parents=True)
     inside.write_text("import anthropic\n")
     assert provider_sdk_offenders(tmp_path) == [sibling]
+
+
+def test_files_containing_skips_compiled_and_cache_files(tmp_path):
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    (cache / "a.cpython-312.pyc").write_text("has needle here")
+    (tmp_path / "b.pyc").write_text("has needle here")
+    (tmp_path / "c.py").write_text("has needle here")
+    assert files_containing(tmp_path, "needle") == {tmp_path / "c.py"}
