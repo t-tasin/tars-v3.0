@@ -1,0 +1,17 @@
+# Network for the sandbox's egress forwarders. Agent containers, their private internal
+# networks and their forwarders are all started (and removed) by the runner, one set per
+# attempt; Compose declares only the bridge on which a forwarder, and nothing else, can reach
+# the model gateway.
+#
+# Create it once (`docker compose -f deploy/compose.sandbox.yml up --no-start` does not apply:
+# a project without services creates nothing), or declare it from the gateway's own
+# Compose file with the same name:
+#
+#   docker network create tars_sandbox_upstream
+#
+# Set the runner's `gateway_address` (the value of TARS_GATEWAY_TAILNET_IP) and
+# `gateway_port`; the forwarder image is `alpine/socat`, pinned by digest in the runner.
+networks:
+  sandbox_upstream:
+    name: ${TARS_SANDBOX_UPSTREAM:-tars_sandbox_upstream}
+    driver: bridge
