@@ -138,10 +138,12 @@ def _usd(value: object) -> str:
 
 
 def _day(value: object) -> str:
-    try:
-        return datetime.fromisoformat(str(value)).strftime("%Y-%m-%d")
-    except ValueError:
-        return one_line(value, 40)
+    if isinstance(value, str) and len(value) <= MAX_REDACT_STRING:
+        try:
+            return datetime.fromisoformat(value).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return _text(value, 40)
 
 
 def _percent(threshold: Decimal) -> str:
@@ -185,44 +187,71 @@ def _render_credit(row: NotificationRow, line_order: Sequence[str]) -> EmailMess
         "Spend by budget line:",
     ]
     for line, usd in _ordered_lines(payload["by_line"], line_order):
-        lines.append(f"  {one_line(line, 60)}: {_usd(usd)}")
+        lines.append(f"  {_text(line, 60)}: {_usd(usd)}")
     subject = f"TARS credit at {_percent(threshold)}% for cycle starting {cycle_start}"
     return _message(subject, lines)
 
 
-def _bounded(value: object, budget: list[int], depth: int = 0) -> object:
+def _bounded(value: object, budget: list[int], depth: int = 0, limit: int = MAX_ITEMS) -> object:
     """A copy of the value to hand to redaction, with the structure bounded and no value split.
 
     The structure is cut before redaction (depth, items per container, and a total of
-    `MAX_REDACT_NODES` values and `MAX_REDACT_CHARS` characters), and a cut drops whole items
-    and leaves a visible marker. A string is never cut: it is passed whole when it is at most
-    `MAX_REDACT_STRING` characters, so the redactor sees every credential in full, and above
-    that it is replaced entirely by a marker. A key is passed whole when it is at most
-    `MAX_REDACT_KEY` characters (the redactor decides from the whole name whether the value
-    under it is a secret); a longer key is not shown, and the value under it is withheld.
-    Only after redaction is anything shortened for display, and then only the redacted text.
+    `MAX_REDACT_NODES` values and `MAX_REDACT_CHARS` characters), and every cut leaves a
+    visible marker: a container with more than `limit` items keeps `limit` of them and then
+    a marker, and one that runs out of budget stops with a marker. A string is never cut: it
+    is passed whole when it is at most `MAX_REDACT_STRING` characters, so the redactor sees
+    every credential in full, and above that it is replaced entirely by a marker. A key is
+    passed whole when it is at most `MAX_REDACT_KEY` characters (the redactor decides from
+    the whole name whether the value under it is a secret); a longer key is not shown, and
+    the value under it is withheld. Anything that is not text, a number, a boolean, None, a
+    mapping or a list is turned into text first (a set is treated as a list). Only after
+    redaction is anything shortened for display, and then only the redacted text.
     """
     budget[0] -= 1
     if budget[0] < 0 or depth > MAX_DEPTH:
         return TRUNCATED
-    if isinstance(value, dict | list | tuple):
-        if isinstance(value, dict):
-            out: dict[str, object] = {}
-            for index, (key, item) in enumerate(islice(value.items(), MAX_ITEMS + 1)):
-                name = str(key)
-                if len(name) > MAX_REDACT_KEY:
-                    out[f"[key too long: {len(name)} characters]#{index}"] = "[REDACTED:key]"
-                else:
-                    budget[1] -= len(name)
-                    out[name] = _bounded(item, budget, depth + 1)
-            return out
-        return [_bounded(v, budget, depth + 1) for v in islice(value, MAX_ITEMS + 1)]
-    if isinstance(value, str):
-        if len(value) > MAX_REDACT_STRING:
-            return f"[value too long, omitted: {len(value)} characters]"
-        budget[1] -= len(value)
-        return value if budget[1] >= 0 else TRUNCATED
-    return value
+    if isinstance(value, set | frozenset):
+        value = list(islice(value, limit + 1))
+    if isinstance(value, dict):
+        out: dict[str, object] = {}
+        for index, (key, item) in enumerate(islice(value.items(), limit + 1)):
+            if index >= limit or budget[0] <= 0 or budget[1] <= 0:
+                out[TRUNCATED] = "more items omitted"
+                break
+            name = str(key)
+            if len(name) > MAX_REDACT_KEY:
+                out[f"[key too long: {len(name)} characters]#{index}"] = "[REDACTED:key]"
+            else:
+                budget[1] -= len(name)
+                out[name] = _bounded(item, budget, depth + 1)
+        return out
+    if isinstance(value, list | tuple):
+        items: list[object] = []
+        for index, item in enumerate(islice(value, limit + 1)):
+            if index >= limit or budget[0] <= 0 or budget[1] <= 0:
+                items.append(TRUNCATED)
+                break
+            items.append(_bounded(item, budget, depth + 1))
+        return items
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    if isinstance(value, bytes | bytearray | memoryview) and len(value) > MAX_REDACT_STRING:
+        return f"[value too long, omitted: {len(value)} bytes]"
+    text = value if isinstance(value, str) else str(value)
+    if len(text) > MAX_REDACT_STRING:
+        return f"[value too long, omitted: {len(text)} characters]"
+    budget[1] -= len(text)
+    return text if budget[1] >= 0 else TRUNCATED
+
+
+def _redacted_whole(value: object) -> object:
+    """The value after redaction of the whole of it (never a fragment), within the caps."""
+    return redact_obj(_bounded(value, [MAX_REDACT_NODES, MAX_REDACT_CHARS]))
+
+
+def _text(value: object, limit: int = MAX_VALUE_CHARS) -> str:
+    """Event text for a line of the email: redacted whole first, then shortened to show."""
+    return one_line(_redacted_whole(value), limit)
 
 
 def _fields(payload: dict[str, Any], skip: tuple[str, ...] = ("kind",)) -> list[str]:
@@ -232,6 +261,7 @@ def _fields(payload: dict[str, Any], skip: tuple[str, ...] = ("kind",)) -> list[
     bounded = _bounded(
         {k: v for k, v in islice(((k, payload[k]) for k in payload if k not in skip), MAX_FIELDS)},
         budget,
+        limit=MAX_FIELDS,
     )
     shown = redact_obj(bounded)
     lines = [f"{one_line(k, 60)}: {one_line(v)}" for k, v in shown.items()]
@@ -258,7 +288,7 @@ _EXTRA: dict[str, Callable[[dict[str, Any]], list[str]]] = {
 
 def _render_alert(row: NotificationRow, kind: str) -> EmailMessage:
     payload = row.payload if isinstance(row.payload, dict) else {}
-    name = safe_kind(kind)
+    name = safe_kind(_redacted_whole(kind))
     headline = ALERT_HEADLINES.get(kind)
     lines = [headline or "An alert was raised that has no message of its own.", ""]
     lines.append(f"Alert kind: {name}")

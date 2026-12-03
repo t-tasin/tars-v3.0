@@ -383,3 +383,117 @@ def test_the_characters_handed_to_redaction_are_bounded():
         payload = {f"f{i}": ["z" * 1_900] * 20 for i in range(60)}
         body_of(alert_row("something_new", payload))
     assert seen and max(seen) <= 25_000
+
+
+# Fix round: nothing silently dropped, every shown text redacted whole ----------------------
+
+
+def test_thirty_top_level_fields_are_all_shown():
+    payload = {f"f{i:02d}": "v" for i in range(30)}
+    body = body_of(alert_row("something_new", payload))
+    assert all(f"f{i:02d}: v" in body for i in range(30))
+
+
+def test_a_container_over_the_item_limit_leaves_a_marker_and_keeps_exactly_the_limit():
+    body = body_of(alert_row("something_new", {"items": list(range(25))}))
+    assert "19" in body and "20" not in body.replace("20,", "")  # 20 items: 0..19
+    assert "[truncated]" in body
+    exact = body_of(alert_row("something_new", {"items": list(range(20))}))
+    assert "[truncated]" not in exact
+
+
+def test_a_dict_over_the_item_limit_leaves_a_marker():
+    body = body_of(alert_row("something_new", {"d": {f"k{i:02d}": i for i in range(25)}}))
+    assert "[truncated]" in body and "k24" not in body
+
+
+def test_an_exhausted_character_budget_by_keys_stops_the_container_with_a_marker():
+    wide = {f"{'k' * 190}{i:03d}": 1 for i in range(20)}
+    payload = {f"g{i}": dict(wide) for i in range(12)}
+    body = body_of(alert_row("something_new", payload))
+    assert "[truncated]" in body
+    assert len(body) < 60_000
+
+
+@pytest.mark.parametrize("field", ["cycle_end", "cycle_start", "projected_exhaustion"])
+def test_a_key_in_a_credit_date_field_is_never_partly_shown(field):
+    body = body_of(threshold_row(0.75, **{field: FAKE_KEY}))
+    assert leaked(body, size=16) == []
+
+
+def test_a_key_as_a_budget_line_name_is_never_partly_shown():
+    row = threshold_row(0.75, by_line={FAKE_KEY: "1.00"})
+    assert leaked(body_of(row), size=16) == []
+
+
+def test_a_key_in_the_credit_subject_cycle_start_is_never_partly_shown():
+    row = threshold_row(0.75, cycle_start=FAKE_KEY)
+    row = NotificationRow(
+        id=row.id, kind=row.kind, threshold=row.threshold, cycle_start=None, payload=row.payload
+    )
+    assert leaked(render(row)["Subject"], size=16) == []
+
+
+@pytest.mark.parametrize(
+    "field", ["charging_start", "charging_end", "proposed_start", "proposed_end"]
+)
+def test_a_key_in_a_boundary_date_field_is_never_partly_shown(field):
+    payload = {**BOUNDARY_PAYLOAD, field: FAKE_KEY}
+    assert leaked(body_of(alert_row("cycle_boundary_unconfirmed", payload)), size=16) == []
+
+
+def test_a_key_as_an_alert_kind_is_never_partly_shown_in_subject_or_body():
+    message = render(alert_row(FAKE_KEY, {"a": 1}))
+    assert leaked(message["Subject"], size=16) == []
+    assert leaked(message.get_content(), size=16) == []
+
+
+def test_ten_megabytes_of_bytes_return_quickly_with_a_marker():
+    import time
+
+    start = time.monotonic()
+    body = body_of(alert_row("something_new", {"blob": b"A" * 10_000_000}))
+    assert time.monotonic() - start < 2
+    assert "omitted" in body or "[truncated]" in body
+    assert len(body) < 5_000
+
+
+def test_a_set_and_other_objects_are_shown_as_text_not_passed_whole():
+    class Odd:
+        def __str__(self) -> str:
+            return "odd-" + FAKE_KEY
+
+    body = body_of(alert_row("something_new", {"s": {1, 2}, "o": Odd(), "t": frozenset({"x"})}))
+    assert leaked(body, size=16) == []
+    assert "1" in body and "x" in body
+
+
+def _bounded_for_test(value):
+    from tars.notifier.render import MAX_REDACT_CHARS, MAX_REDACT_NODES, _bounded
+
+    return _bounded(value, [MAX_REDACT_NODES, MAX_REDACT_CHARS])
+
+
+def test_bounded_keeps_exactly_the_item_limit_and_marks_the_cut():
+    from tars.notifier.render import MAX_ITEMS, TRUNCATED
+
+    out = _bounded_for_test({"l": list(range(MAX_ITEMS + 5)), "d": {i: 1 for i in range(30)}})
+    assert out["l"][:MAX_ITEMS] == list(range(MAX_ITEMS)) and out["l"][MAX_ITEMS] == TRUNCATED
+    assert len(out["l"]) == MAX_ITEMS + 1
+    assert TRUNCATED in out["d"] and len(out["d"]) == MAX_ITEMS + 1
+    assert _bounded_for_test({"l": list(range(MAX_ITEMS))})["l"] == list(range(MAX_ITEMS))
+
+
+def test_bounded_stops_a_container_once_the_character_budget_is_spent_by_keys():
+    from tars.notifier.render import MAX_REDACT_CHARS, MAX_REDACT_NODES, TRUNCATED, _bounded
+
+    wide = {f"{'k' * 150}{i:03d}": 1 for i in range(20)}
+    out = _bounded(wide, [MAX_REDACT_NODES, 500])
+    assert TRUNCATED in out and len(out) < 20
+    assert MAX_REDACT_CHARS > 500
+
+
+def test_bounded_turns_bytes_sets_and_objects_into_text_before_redaction():
+    out = _bounded_for_test({"b": b"abc", "s": {1}, "o": object(), "big": b"A" * 10_000_000})
+    assert isinstance(out["b"], str) and out["s"] == [1] and isinstance(out["o"], str)
+    assert out["big"].startswith("[value too long, omitted")
