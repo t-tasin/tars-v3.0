@@ -1,0 +1,42 @@
+{
+  "_note": "documentation-shaped fixture, not recorded",
+  "data": [
+    {
+      "starting_at": "2031-03-10T00:00:00Z",
+      "ending_at": "2031-03-11T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": "claude-haiku-5-5",
+        "workspace_id": "wrkspc_TEST_tars",
+        "api_key_id": null,
+        "actor": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "101.900000",
+        "list_amount": "101.900000",
+        "requests": null
+      }
+    },
+    {
+      "starting_at": "2031-03-10T00:00:00Z",
+      "ending_at": "2031-03-11T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": "claude-sonnet-5-5",
+        "workspace_id": "wrkspc_TEST_tars",
+        "api_key_id": null,
+        "actor": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "5.000000",
+        "list_amount": "5.000000",
+        "requests": null
+      }
+    }
+  ],
+  "has_more": false,
+  "next_page": null,
+  "data_refreshed_at": "2031-03-11T04:00:00Z"
+}
