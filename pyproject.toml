@@ -25,9 +25,12 @@ dependencies = [
 [project.scripts]
 tars-admin = "tars.ops.admin:cli"
 tars-creditmon = "tars.creditmon.main:cli"
+tars-notifier = "tars.notifier.main:cli"
 
 [dependency-groups]
 dev = [
+    "aiosmtpd>=1.4.6",
+    "cryptography>=50.0.2",
     "hypothesis>=6.170.27",
     "pytest",
     "pytest-asyncio",
